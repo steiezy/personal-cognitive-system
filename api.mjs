@@ -161,7 +161,9 @@ export async function handleApi(request, env) {
         'SELECT id,created_at,text,category,attachments FROM messages WHERE owner_id=? AND ready=1 ORDER BY created_at,id'
       ).bind(owner).all();
       const messages = rows.results.map(publicMessage);
-      return json({ messages: pathname === '/api/search' ? rankMessages(messages, query) : messages });
+      if (pathname === '/api/search') return json({ messages: rankMessages(messages, query) });
+      const draftScope = await sha256(new TextEncoder().encode('journal-drafts/' + owner));
+      return json({ messages, draftScope });
     }
     const image = pathname.match(/^\/api\/images\/([^/]+)\/([^/]+)$/);
     if (image && request.method === 'GET') return await serveImage(env, owner, image[1], image[2]);
