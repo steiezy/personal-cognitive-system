@@ -31,6 +31,7 @@ async function fixture(t) {
     data,
     async start() {
       const child = spawn(process.execPath, ['local.mjs'], {
+        cwd: new URL('../', import.meta.url),
         env: { ...process.env, PORT: '0', JOURNAL_DATA: data },
         stdio: ['ignore', 'pipe', 'pipe']
       });

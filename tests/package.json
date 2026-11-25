@@ -1,0 +1,16 @@
+{
+  "name": "shiji-journal-tests",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "test": "npm run test:api && npm run test:browser",
+    "test:api": "npm --prefix .. run build && node --test local.test.mjs search.test.mjs",
+    "test:browser": "node browser.cjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "devDependencies": {
+    "playwright": "1.65.1"
+  }
+}

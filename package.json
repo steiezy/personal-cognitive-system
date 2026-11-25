@@ -6,14 +6,13 @@
   "scripts": {
     "build": "node build.mjs",
     "start": "node build.mjs && node local.mjs",
-    "test": "node build.mjs && node --test test/local.test.mjs test/search.test.mjs",
-    "test:browser": "node tests/browser.cjs"
+    "test": "npm --prefix tests run test:api",
+    "test:browser": "npm --prefix tests run test:browser"
   },
   "engines": {
     "node": ">=22.13"
   },
   "devDependencies": {
-    "esbuild": "0.25.12",
-    "playwright": "1.65.1"
+    "esbuild": "0.25.12"
   }
 }
