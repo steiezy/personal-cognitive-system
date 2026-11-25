@@ -1,0 +1,436 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const HOME = "随手聊";
+const icons = {
+  chat:'<path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 3V6a2 2 0 0 1 2-2Z"/><path d="M7 9h10M7 13h7"/>',
+  search:'<circle cx="10.5" cy="10.5" r="6.7"/><path d="m15.4 15.4 5 5"/>',
+  folder:'<path d="M3 8V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  folders:'<path d="M3 7V5a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v1"/><path d="M5 9h5l2 2h7a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z"/>',
+  image:'<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8.5" r="1.4"/><path d="m4 17 5-5 3 3 3-4 5 6"/>',
+  down:'<path d="m7 10 5 5 5-5"/>',
+  close:'<path d="m6 6 12 12M18 6 6 18"/>',
+  send:'<path d="M12 19V5m-6 6 6-6 6 6"/>',
+  locate:'<circle cx="12" cy="12" r="6"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/><circle cx="12" cy="12" r="1"/>'
+};
+function drawIcon(host, name) {
+  host.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24">' + icons[name] + "</svg>";
+}
+document.querySelectorAll("[data-icon]").forEach(el => drawIcon(el, el.dataset.icon));
+function node(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+function icon(name, cls) {
+  const el = node("span", cls);
+  drawIcon(el, name);
+  return el;
+}
+function address(view, fields = {}) {
+  const params = new URLSearchParams();
+  for (const [name, value] of Object.entries(fields)) if (value) params.set(name, value);
+  const qs = params.toString();
+  return "#" + view + (qs ? "?" + qs : "");
+}
+function routeInfo() {
+  const hash = location.hash.slice(1);
+  const split = hash.indexOf("?");
+  const path = split < 0 ? hash : hash.slice(0, split);
+  return {view:["search","categories","timeline"].includes(path) ? path : "chat", params:new URLSearchParams(split < 0 ? "" : hash.slice(split + 1))};
+}
+function uuid() {
+  if (globalThis.crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 15) | 64;
+  b[8] = (b[8] & 63) | 128;
+  const hex = Array.from(b, n => n.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join("-");
+}
+async function request(path, options) {
+  const res = await fetch(path, options);
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const message = typeof data?.error === "string" ? data.error : data?.error?.message;
+    throw new Error(message || (res.status === 401 ? "请先登录后再试。" : "请求失败，请稍后重试。"));
+  }
+  if (!data) throw new Error("收到的内容格式有误，请重新打开应用。");
+  return data;
+}
+
+let messages = [];
+let loaded = false;
+let loading = false;
+let currentRoute = 0;
+let previousView = "";
+let searchRequest;
+const drafts = new Map();
+function draftFor(category) {
+  if (!drafts.has(category)) drafts.set(category, {id:uuid(), category, text:"", photos:[], busy:false, status:"", error:false});
+  return drafts.get(category);
+}
+function chatCategory() { return routeInfo().params.get("category") || HOME }
+function currentDraft() { return draftFor(chatCategory()) }
+function byDate(a,b) { return Date.parse(a.createdAt) - Date.parse(b.createdAt) || String(a.id).localeCompare(String(b.id)) }
+function groups() {
+  const grouped = new Map();
+  for (const m of messages) {
+    if (!grouped.has(m.category)) grouped.set(m.category, []);
+    grouped.get(m.category).push(m);
+  }
+  return [...grouped.entries()].sort((a,b) => byDate(b[1].at(-1), a[1].at(-1)));
+}
+const day = new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"long",day:"numeric"});
+const time = new Intl.DateTimeFormat("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false});
+function dateOf(m) { return new Date(m.createdAt) }
+function refreshRecent() {
+  const list = groups().slice(0, 10);
+  $("recent-section").hidden = list.length === 0;
+  $("recent-chats").replaceChildren(...list.map(([name]) => {
+    const a = node("a","",name); a.href = address("chat",{category:name}); return a;
+  }));
+}
+function empty(title, body, symbol) {
+  $("content").classList.add("empty");
+  const fragment = document.createDocumentFragment();
+  fragment.append(icon(symbol, "empty-mark"), node("h2","empty-title",title));
+  if (body) fragment.append(node("p","empty-desc",body));
+  $("content").replaceChildren(fragment);
+}
+function backLink(label, href) {
+  const a = $("back");
+  a.hidden = !label;
+  if (label) { a.href=href; a.textContent=label; }
+}
+function imageUrl(raw) {
+  try {
+    const url = new URL(raw, location.origin);
+    if (url.origin === location.origin && ["http:","https:"].includes(url.protocol)) return url.href;
+  } catch {}
+  return "";
+}
+function photoGrid(images) {
+  const grid = node("div", "photo-grid" + (images.length > 1 ? " multi" : ""));
+  for (const photo of images) {
+    const src=imageUrl(photo.url);
+    if (!src) continue;
+    const name=photo.name || "照片";
+    const button=node("button","photo-open");
+    button.type="button"; button.setAttribute("aria-label","放大查看 "+name);
+    const img=node("img");
+    img.src=src; img.alt=name; img.loading="lazy"; img.decoding="async";
+    button.append(img);
+    button.addEventListener("click",()=>{
+      $("photo-title").textContent=name; $("full-photo").src=src; $("full-photo").alt=name;
+      $("photo-dialog").showModal();
+    });
+    grid.append(button);
+  }
+  return grid;
+}
+function richText(text) {
+  const block = node("p","message-text");
+  const pattern = /https?:\/\/[^\s<>“”‘’"，。！？，；、（）【】《》]+/giu;
+  let pos=0;
+  for (const match of text.matchAll(pattern)) {
+    block.append(document.createTextNode(text.slice(pos,match.index)));
+    let raw = match[0].replace(/[.,;!?]+$/u, "");
+    while (raw.endsWith(")") && (raw.match(/\)/g)||[]).length > (raw.match(/\(/g)||[]).length) raw=raw.slice(0,-1);
+    try {
+      const url = new URL(raw);
+      const a = node("a","",raw); a.href=url.href; a.target="_blank"; a.rel="noopener noreferrer"; block.append(a);
+    } catch { block.append(document.createTextNode(raw)); }
+    pos = match.index + raw.length;
+  }
+  block.append(document.createTextNode(text.slice(pos)));
+  return block;
+}
+function messageElement(m, context, originQuery="") {
+  const {view,params}=routeInfo();
+  const marked=context==="chat" && view==="chat" && params.get("id")===m.id;
+  const article=node("article","message" + (marked?" located":""));
+  article.dataset.id=m.id;
+  if (marked) article.tabIndex=-1;
+  const metadata=node("div","meta");
+  const stamp=node("time","",time.format(dateOf(m))); stamp.dateTime=m.createdAt;
+  metadata.append(node("span","",context==="search"?m.category:"你"), document.createTextNode("·"), stamp);
+  if (context==="search") metadata.append(document.createTextNode("· "+day.format(dateOf(m))));
+  if (marked) metadata.append(node("span","marked","已定位"));
+  article.append(metadata);
+  if (m.text) article.append(richText(m.text));
+  if (m.images?.length) article.append(photoGrid(m.images));
+  if (context!=="chat") {
+    const jump=node("a","jump");
+    jump.href=address("chat",{category:m.category,id:m.id,from:context,q:originQuery});
+    jump.append(icon("locate"),document.createTextNode("定位到这条消息")); article.append(jump);
+    article.addEventListener("click",event=>{
+      if (!event.target.closest("a,button") && !window.getSelection()?.toString()) location.hash=jump.hash;
+    });
+  }
+  return article;
+}
+function appendMessages(list,context) {
+  const fragment=document.createDocumentFragment();
+  let lastDay="";
+  for (const m of list) {
+    const label=day.format(dateOf(m));
+    if (label!==lastDay) { fragment.append(node("h2","date-separator",label)); lastDay=label; }
+    fragment.append(messageElement(m,context));
+  }
+  $("content").append(fragment);
+}
+function placeAtEnd() { const box=$("scrollbox"); box.scrollTop=box.scrollHeight; }
+function locate(id,run) {
+  const msg=[...$("content").querySelectorAll(".message")].find(el=>el.dataset.id===id);
+  if (!msg) { $("notice").textContent="没有找到这条原始消息。"; return; }
+  const place=()=>{ if(run===currentRoute) msg.scrollIntoView({block:"center",behavior:"instant"}); };
+  msg.focus({preventScroll:true}); place();
+  // Reserve a second positioning pass for layout changes from already in-flight images.
+  for (const img of $("content").querySelectorAll("img")) {
+    if (!img.complete && img.getBoundingClientRect().top < msg.getBoundingClientRect().bottom) img.addEventListener("load",place,{once:true});
+  }
+}
+async function showSearch(q,run) {
+  if (!q) { empty("搜索之前的聊天","输入记得的词、链接，或换一种说法来找。","search"); return; }
+  empty("正在查找","","search");
+  searchRequest=new AbortController();
+  try {
+    const data=await request("/api/search?q="+encodeURIComponent(q),{signal:searchRequest.signal});
+    if (run!==currentRoute) return;
+    const results=data.messages || [];
+    if (!results.length) { empty("没有找到相关消息","试试原话中的关键词，或缩短搜索内容。","search"); return; }
+    $("content").classList.remove("empty");
+    $("content").replaceChildren(node("p","result-count","找到 "+results.length+" 条相关消息"));
+    for (const m of results) $("content").append(messageElement(m,"search",q));
+  } catch(error) {
+    if (run===currentRoute && error.name!=="AbortError") empty("搜索暂时不可用",error.message+" 可以再点一次查找。","search");
+  }
+}
+function renderPage() {
+  const run=++currentRoute;
+  searchRequest?.abort();
+  const {view,params}=routeInfo(), category=params.get("category")||HOME;
+  const nav = view==="timeline"?"categories":view;
+  for (const a of document.querySelectorAll("[data-nav]")) {
+    if(a.dataset.nav===nav) a.setAttribute("aria-current","page"); else a.removeAttribute("aria-current");
+  }
+  const title=view==="categories"?"大类":view==="search"?"搜索聊天":category;
+  $("page-title").textContent=title; document.title=title+" · 拾记";
+  $("where").textContent=({chat:"拾记 / 对话",categories:"拾记 / 时间线",timeline:"大类 / 时间线",search:"拾记 / 查找"})[view];
+  $("compose-zone").hidden=view!=="chat";
+  $("search-panel").hidden=view!=="search";
+  document.querySelector(".search-shortcut").hidden=view==="search";
+  $("content").classList.remove("empty"); $("content").replaceChildren();
+  $("scrollbox").scrollTop=0;
+  backLink("");
+  if (view==="chat") {
+    syncComposer();
+    if (params.get("from")==="search") backLink("返回搜索",address("search",{q:params.get("q")}));
+    else if (params.get("from")==="timeline") backLink("返回时间线",address("timeline",{category}));
+    else if (category!==HOME) backLink("查看时间线",address("timeline",{category}));
+  }
+  if (!loaded && view!=="search") {
+    empty(loading?"正在读取聊天":"暂时无法读取聊天","","chat"); previousView=view; return;
+  }
+  if (view==="categories") {
+    const all=groups();
+    if (!all.length) { empty("还没有大类","发送第一条消息后，它所在的大类会出现在这里。","folders"); }
+    else {
+      const groupList=node("div","category-list");
+      for (const [name,list] of all) {
+        const a=node("a","category-row"); a.href=address("timeline",{category:name});
+        const info=node("div","category-info"); info.append(node("strong","",name),node("small","",day.format(dateOf(list.at(-1)))));
+        a.append(icon("folder","folder-icon"),info,node("span","count",list.length+" 条")); groupList.append(a);
+      }
+      $("content").append(groupList);
+    }
+  } else if (view==="search") {
+    const q=params.get("q")||""; $("query").value=q;
+    void showSearch(q,run);
+    if (previousView!=="search" && !q) $("query").focus({preventScroll:true});
+  } else {
+    const list=messages.filter(m=>m.category===category);
+    if(view==="timeline") backLink("进入对话",address("chat",{category}));
+    if(!list.length) {
+      if(view==="chat") empty("此刻有什么想留下？","把原话、链接和照片放在同一条消息里。","chat");
+      else empty("这里还没有记录","在这个大类的对话里发送第一条消息。","folder");
+    } else {
+      appendMessages(view==="timeline"?[...list].reverse():list,view);
+      requestAnimationFrame(()=>{
+        if (run!==currentRoute || view!=="chat") return;
+        if(params.get("id")) locate(params.get("id"),run); else placeAtEnd();
+      });
+    }
+  }
+  previousView=view;
+}
+async function loadMessages() {
+  if (loading) return;
+  loading=true; $("global-error").hidden=true;
+  if(!loaded) renderPage();
+  try {
+    const data=await request("/api/messages");
+    if (!Array.isArray(data.messages)) throw new Error("无法读取消息列表。");
+    messages=data.messages.sort(byDate); loaded=true; refreshRecent();
+  } catch (error) {
+    $("global-error-text").textContent=error.message || "暂时无法连接。"; $("global-error").hidden=false;
+  } finally { loading=false; renderPage(); }
+}
+
+const MB=1024*1024;
+const acceptedImages=new Set(["image/jpeg","image/png","image/webp","image/gif"]);
+function setDraftStatus(draft, message, error=false) {
+  draft.status=message; draft.error=error;
+  if(routeInfo().view==="chat" && currentDraft()===draft) {
+    $("draft-status").textContent=message; $("draft-status").classList.toggle("error",error);
+  }
+}
+function sizeTextarea() {
+  const area=$("message-text");
+  area.style.height="auto";
+  area.style.height=Math.min(area.scrollHeight+2,Math.min(innerHeight*.28,170))+"px";
+}
+function updateButtons(draft) {
+  $("send").disabled=draft.busy || !loaded || (!draft.text.trim() && !draft.photos.length);
+  $("send").querySelector("span").textContent=draft.busy?"发送中":"发送";
+  $("message-text").readOnly=draft.busy;
+  $("attach").disabled=draft.busy;
+  $("choose-category").disabled=draft.busy;
+}
+function markEdited(draft) {
+  if(draft.attempted) { draft.id=uuid(); draft.attempted=false; }
+  setDraftStatus(draft,""); updateButtons(draft);
+}
+function drawDraftPhotos(draft) {
+  const target=$("draft-images");
+  target.hidden=draft.photos.length===0;
+  target.replaceChildren(...draft.photos.map(photo=>{
+    const thumb=node("div","draft-thumb");
+    const img=node("img"); img.src=photo.preview; img.alt=photo.file.name || "待发送的照片";
+    const remove=node("button","remove-photo","×"); remove.type="button"; remove.disabled=draft.busy;
+    remove.setAttribute("aria-label","移除 "+(photo.file.name || "照片"));
+    remove.addEventListener("click",()=>{
+      if(draft.busy) return;
+      draft.photos=draft.photos.filter(p=>p!==photo); URL.revokeObjectURL(photo.preview);
+      markEdited(draft); drawDraftPhotos(draft);
+    });
+    thumb.append(img,remove); return thumb;
+  }));
+}
+function syncComposer() {
+  const draft=currentDraft();
+  $("message-text").value=draft.text; $("draft-category").textContent=draft.category;
+  setDraftStatus(draft,draft.status,draft.error); drawDraftPhotos(draft); updateButtons(draft);
+  requestAnimationFrame(sizeTextarea);
+}
+function addFiles(files) {
+  const draft=currentDraft();
+  if(draft.busy || !files.length) return;
+  if(files.some(f=>!acceptedImages.has(f.type))) return setDraftStatus(draft,"支持 JPG、PNG、WebP 和 GIF 照片。",true);
+  if(draft.photos.length+files.length>6) return setDraftStatus(draft,"每条消息最多添加 6 张照片。",true);
+  if(files.some(f=>!f.size || f.size>8*MB)) return setDraftStatus(draft,"照片须有内容，每张最多 8 MB。",true);
+  const bytes=draft.photos.reduce((sum,p)=>sum+p.file.size,0)+files.reduce((sum,f)=>sum+f.size,0);
+  if(bytes+new Blob([draft.text]).size+8192>20*MB) return setDraftStatus(draft,"这条消息太大了，请分开发送照片。",true);
+  for(const file of files) draft.photos.push({file,preview:URL.createObjectURL(file)});
+  markEdited(draft); drawDraftPhotos(draft);
+}
+async function sendMessage(event) {
+  event.preventDefault();
+  const initialCategory=chatCategory(), draft=draftFor(initialCategory);
+  if(routeInfo().view!=="chat" || draft.busy || !loaded || (!draft.text.trim() && !draft.photos.length)) return;
+  draft.busy=true; draft.attempted=true; updateButtons(draft); drawDraftPhotos(draft);
+  setDraftStatus(draft,"正在保存…");
+  try {
+    const form=new FormData();
+    form.append("id",draft.id); form.append("category",draft.category); form.append("text",draft.text);
+    for(const photo of draft.photos) form.append("images",photo.file,photo.file.name||"照片");
+    const data=await request("/api/messages",{method:"POST",body:form});
+    const m=data.message;
+    if(!m?.id || typeof m.category!=="string" || !m.createdAt) throw new Error("暂时无法确认保存结果，请重试。");
+    messages=messages.filter(item=>item.id!==m.id).concat(m).sort(byDate); refreshRecent();
+    for(const photo of draft.photos) URL.revokeObjectURL(photo.preview);
+    drafts.delete(initialCategory);
+    if(routeInfo().view==="chat" && chatCategory()===initialCategory) {
+      const next=address("chat",{category:m.category===HOME?null:m.category});
+      if(location.hash!==next) location.hash=next;
+      else renderPage();
+    } else renderPage();
+    $("notice").textContent="消息已保存到"+m.category+"。";
+  } catch(error) {
+    draft.busy=false;
+    setDraftStatus(draft,error.message || "保存失败。内容还在输入框里，可以重试。",true);
+    if(routeInfo().view==="chat" && currentDraft()===draft) { updateButtons(draft); drawDraftPhotos(draft); }
+  }
+}
+function openCategories() {
+  const draft=currentDraft();
+  $("category-name").value=draft.category;
+  const names=[...new Set([HOME,draft.category,...groups().map(([name])=>name)])];
+  $("choices").replaceChildren(...names.map(name=>{
+    const b=node("button","",name); b.type="button";
+    b.addEventListener("click",()=>{ $("category-name").value=name; $("category-form").requestSubmit(); });
+    return b;
+  }));
+  $("category-dialog").showModal(); $("category-name").select();
+}
+
+$("category-form").addEventListener("submit",event=>{
+  event.preventDefault();
+  const name=$("category-name").value.trim();
+  if(!name) { $("category-name").focus(); return; }
+  const draft=currentDraft();
+  if(!draft.busy) { draft.category=name; $("draft-category").textContent=name; markEdited(draft); }
+  $("category-dialog").close(); $("message-text").focus();
+});
+$("choose-category").addEventListener("click",openCategories);
+document.querySelectorAll("[data-close]").forEach(b=>b.addEventListener("click",()=>$(b.dataset.close).close()));
+for(const dialog of document.querySelectorAll("dialog")) dialog.addEventListener("click",e=>{
+  if(e.target!==dialog) return;
+  const r=dialog.getBoundingClientRect();
+  if(e.clientX<r.left || e.clientX>r.right || e.clientY<r.top || e.clientY>r.bottom) dialog.close();
+});
+$("photo-dialog").addEventListener("close",()=>$("full-photo").removeAttribute("src"));
+$("composer").addEventListener("submit",sendMessage);
+$("attach").addEventListener("click",()=>$("file-picker").click());
+$("file-picker").addEventListener("change",event=>{
+  addFiles([...event.target.files]); event.target.value="";
+});
+$("message-text").addEventListener("input",event=>{
+  const draft=currentDraft(); draft.text=event.target.value; markEdited(draft); sizeTextarea();
+});
+$("message-text").addEventListener("keydown",event=>{
+  if((event.ctrlKey||event.metaKey) && event.key==="Enter" && !event.isComposing) {
+    event.preventDefault(); $("composer").requestSubmit();
+  }
+});
+$("message-text").addEventListener("paste",event=>{
+  const data=event.clipboardData;
+  if(!data?.files.length || currentDraft().busy) return;
+  event.preventDefault(); addFiles([...data.files]);
+  const extra=data.getData("text/plain");
+  if(extra) {
+    const area=event.target;
+    area.setRangeText(extra,area.selectionStart,area.selectionEnd,"end");
+    area.dispatchEvent(new Event("input"));
+  }
+});
+let dragDepth=0;
+for(const type of ["dragenter","dragover","dragleave","drop"]) {
+  document.addEventListener(type,event=>{
+    if(!event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    if(routeInfo().view!=="chat") return;
+    if(type==="dragenter") dragDepth++;
+    if(type==="dragleave") dragDepth=Math.max(0,dragDepth-1);
+    if(type==="drop") { dragDepth=0; addFiles([...event.dataTransfer.files]); }
+    $("composer").classList.toggle("dragging",dragDepth>0);
+  });
+}
+$("search-form").addEventListener("submit",event=>{
+  event.preventDefault(); const dest=address("search",{q:$("query").value.trim()});
+  if(location.hash===dest) renderPage(); else location.hash=dest;
+});
+$("retry-load").addEventListener("click",loadMessages);
+window.addEventListener("hashchange",renderPage);
+void loadMessages();

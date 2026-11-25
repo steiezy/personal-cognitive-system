@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f8f8f3">
+  <meta name="color-scheme" content="light">
+  <title>拾记 · 随手聊</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#chat" aria-label="拾记，回到随手聊">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i></span>
+      <span>拾记</span>
+    </a>
+    <nav class="primary-nav" aria-label="主导航">
+      <a href="#chat" data-nav="chat"><i data-icon="chat"></i><span>随手聊</span></a>
+      <a href="#search" data-nav="search"><i data-icon="search"></i><span>搜索聊天</span></a>
+      <a href="#categories" data-nav="categories"><i data-icon="folders"></i><span>大类</span></a>
+    </nav>
+    <section class="recent" id="recent-section" hidden>
+      <h2>最近对话</h2>
+      <div id="recent-chats"></div>
+    </section>
+  </aside>
+  <main class="workspace">
+    <header class="page-header">
+      <div>
+        <p class="where" id="where">对话</p>
+        <h1 id="page-title">随手聊</h1>
+      </div>
+      <div class="header-tools">
+        <a id="back" class="subtle-button" hidden></a>
+        <a class="search-shortcut" href="#search" title="搜索聊天" aria-label="搜索聊天"><i data-icon="search"></i></a>
+      </div>
+    </header>
+    <div id="global-error" class="error-banner" role="alert" hidden>
+      <span id="global-error-text"></span><button id="retry-load" type="button">重试</button>
+    </div>
+    <section id="search-panel" class="search-panel" hidden>
+      <form id="search-form" class="search-form" role="search">
+        <i data-icon="search"></i>
+        <input id="query" type="search" aria-label="搜索聊天" placeholder="用自己的话找一段聊天" autocomplete="off" maxlength="500">
+        <button type="submit" class="solid">查找</button>
+      </form>
+    </section>
+    <section class="scrollbox" id="scrollbox" aria-label="内容">
+      <div class="content" id="content"></div>
+    </section>
+    <section class="compose-zone" id="compose-zone">
+      <form id="composer" class="composer">
+        <div id="draft-images" class="draft-images" hidden></div>
+        <label class="sr-only" for="message-text">消息内容</label>
+        <textarea id="message-text" rows="2" placeholder="写下此刻的想法，或粘贴链接、照片…" maxlength="100000"></textarea>
+        <div class="compose-controls">
+          <button type="button" class="attach" id="attach" title="添加照片" aria-label="添加照片"><i data-icon="image"></i></button>
+          <input id="file-picker" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+          <button type="button" class="category-button" id="choose-category" title="选择或创建大类">
+            <i data-icon="folder"></i><span id="draft-category">随手聊</span><i data-icon="down"></i>
+          </button>
+          <button type="submit" id="send" class="send" aria-label="发送" disabled><i data-icon="send"></i><span>发送</span></button>
+        </div>
+      </form>
+      <p id="draft-status" class="status" role="status"></p>
+    </section>
+  </main>
+  <dialog id="category-dialog">
+    <form id="category-form" class="dialog-form">
+      <div class="dialog-head"><h2>选择大类</h2><button type="button" data-close="category-dialog" class="icon-button" aria-label="关闭"><i data-icon="close"></i></button></div>
+      <label for="category-name">已有大类或新名称</label>
+      <input id="category-name" maxlength="80" required autocomplete="off">
+      <div class="choices" id="choices"></div>
+      <button class="solid" type="submit">使用这个大类</button>
+    </form>
+  </dialog>
+  <dialog id="photo-dialog" class="photo-dialog">
+    <div class="dialog-head"><span id="photo-title">照片</span><button type="button" data-close="photo-dialog" class="icon-button" aria-label="关闭照片"><i data-icon="close"></i></button></div>
+    <img id="full-photo" alt="">
+  </dialog>
+  <div id="notice" class="sr-only" role="status" aria-live="polite"></div>
+</body>
+</html>
