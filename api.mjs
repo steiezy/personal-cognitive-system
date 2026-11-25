@@ -100,7 +100,7 @@ function publicMessage(row) {
 async function saveMessage(request, env, owner) {
   const form = await parseForm(request);
   const id = field(form, 'id').toLowerCase();
-  const text = field(form, 'text');
+  const text = field(form, 'text').replaceAll('\r\n', '\n');
   const category = field(form, 'category').trim() || '随手聊';
   const images = form.getAll('images');
   if (!UUID.test(id)) throw new InvalidRequest(400, '消息标识无效，请重新打开输入框。');
@@ -117,7 +117,7 @@ async function saveMessage(request, env, owner) {
   ).bind(owner, id, new Date().toISOString(), text, category, manifest).run();
   const row = await env.DB.prepare('SELECT * FROM messages WHERE owner_id=? AND id=?')
     .bind(owner, id).first();
-  if (row.text !== text || row.category !== category || row.attachments !== manifest) {
+  if (row.text.replaceAll('\r\n', '\n') !== text || row.category !== category || row.attachments !== manifest) {
     throw new InvalidRequest(409, '这条消息的内容已变化，请作为新消息发送。');
   }
   if (row.ready) return json({ message: publicMessage(row) });

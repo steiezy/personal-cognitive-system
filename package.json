@@ -3,7 +3,17 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "scripts": {"build": "node build.mjs", "start": "node local.mjs"},
-  "engines": {"node": ">=22.13"},
-  "devDependencies": {"esbuild": "0.25.12"}
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node build.mjs && node local.mjs",
+    "test": "node build.mjs && node --test test/local.test.mjs test/search.test.mjs",
+    "test:browser": "node tests/browser.cjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "playwright": "1.65.1"
+  }
 }
