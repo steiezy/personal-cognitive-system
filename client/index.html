@@ -7,7 +7,7 @@
   <meta name="color-scheme" content="light">
   <title>拾记 · 随手聊</title>
   <link rel="stylesheet" href="/style.css">
-  <script defer src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -53,11 +53,11 @@
       <form id="composer" class="composer">
         <div id="draft-images" class="draft-images" hidden></div>
         <label class="sr-only" for="message-text">消息内容</label>
-        <textarea id="message-text" rows="2" placeholder="写下此刻的想法，或粘贴链接、照片…" maxlength="100000"></textarea>
+        <textarea id="message-text" rows="2" readonly placeholder="写下此刻的想法，或粘贴链接、照片…" maxlength="100000"></textarea>
         <div class="compose-controls">
-          <button type="button" class="attach" id="attach" title="添加照片" aria-label="添加照片"><i data-icon="image"></i></button>
+          <button type="button" class="attach" id="attach" disabled title="添加照片" aria-label="添加照片"><i data-icon="image"></i></button>
           <input id="file-picker" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-          <button type="button" class="category-button" id="choose-category" title="选择或创建大类">
+          <button type="button" class="category-button" id="choose-category" disabled title="选择或创建大类">
             <i data-icon="folder"></i><span id="draft-category">随手聊</span><i data-icon="down"></i>
           </button>
           <button type="submit" id="send" class="send" aria-label="发送" disabled><i data-icon="send"></i><span>发送</span></button>

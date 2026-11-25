@@ -1,4 +1,4 @@
-"use strict";
+import {openDraftStore} from "./drafts.js";
 
 const $ = (id) => document.getElementById(id);
 const HOME = "随手聊";
@@ -65,10 +65,14 @@ let loading = false;
 let currentRoute = 0;
 let previousView = "";
 let searchRequest;
+let draftScope = "";
+let draftStore;
 const drafts = new Map();
-function draftFor(category) {
-  if (!drafts.has(category)) drafts.set(category, {id:uuid(), category, text:"", photos:[], busy:false, status:"", error:false});
-  return drafts.get(category);
+function draftFor(routeCategory) {
+  if (!drafts.has(routeCategory)) {
+    drafts.set(routeCategory, {routeCategory, id:uuid(), category:routeCategory, text:"", photos:[], busy:false, status:"", error:false});
+  }
+  return drafts.get(routeCategory);
 }
 function chatCategory() { return routeInfo().params.get("category") || HOME }
 function currentDraft() { return draftFor(chatCategory()) }
@@ -272,6 +276,13 @@ async function loadMessages() {
   try {
     const data=await request("/api/messages");
     if (!Array.isArray(data.messages)) throw new Error("无法读取消息列表。");
+    const scope = typeof data.draftScope === "string" && /^[0-9a-f]{64}$/.test(data.draftScope) ? data.draftScope : "";
+    if (scope !== draftScope) {
+      for (const draft of drafts.values()) releaseDraftPhotos(draft);
+      drafts.clear();
+      draftScope = scope;
+      draftStore = scope ? await restoreDrafts(scope, data.messages) : null;
+    }
     messages=data.messages.sort(byDate); loaded=true; refreshRecent();
   } catch (error) {
     $("global-error-text").textContent=error.message || "暂时无法连接。"; $("global-error").hidden=false;
@@ -280,10 +291,53 @@ async function loadMessages() {
 
 const MB=1024*1024;
 const acceptedImages=new Set(["image/jpeg","image/png","image/webp","image/gif"]);
+function hasDraftContent(draft) {
+  return draft.text.length > 0 || draft.photos.length > 0 || draft.category !== draft.routeCategory;
+}
+function previewPhoto(file) {
+  return {file, preview:URL.createObjectURL(file)};
+}
+function releaseDraftPhotos(draft) {
+  for (const photo of draft.photos) URL.revokeObjectURL(photo.preview);
+}
+async function restoreDrafts(scope, savedMessages) {
+  try {
+    const store = await openDraftStore(scope, uuid);
+    void store.removeExpired().catch(() => {});
+    const savedIds = new Set(savedMessages.map(message => message.id));
+    for (const {routeCategory,id,category,text,files,attempted} of await store.getAll()) {
+      if (savedIds.has(id)) {
+        void store.remove(routeCategory).catch(() => {});
+        continue;
+      }
+      Object.assign(draftFor(routeCategory), {id,category,text,photos:files.map(previewPhoto),attempted});
+    }
+    return store;
+  } catch {
+    return null;
+  }
+}
+function renderDraftStatus(draft) {
+  if (routeInfo().view !== "chat" || drafts.get(chatCategory()) !== draft) return;
+  const warning = hasDraftContent(draft) && (!draftStore || draft.storageError);
+  $("draft-status").textContent = draft.status || (warning ? "此设备无法保存草稿，刷新后可能丢失。" : "");
+  $("draft-status").classList.toggle("error", draft.error || (!draft.status && warning));
+}
 function setDraftStatus(draft, message, error=false) {
   draft.status=message; draft.error=error;
-  if(routeInfo().view==="chat" && currentDraft()===draft) {
-    $("draft-status").textContent=message; $("draft-status").classList.toggle("error",error);
+  renderDraftStatus(draft);
+}
+async function persistDraft(draft) {
+  if (!draftStore) return;
+  const {routeCategory,id,category,text,photos,attempted} = draft;
+  const save = hasDraftContent(draft)
+    ? draftStore.put({routeCategory,id,category,text,files:photos.map(photo => photo.file),attempted})
+    : draftStore.remove(routeCategory);
+  draft.pendingSave = save;
+  const failed = await save.then(() => false, () => true);
+  if (draft.pendingSave === save) {
+    draft.storageError = failed;
+    renderDraftStatus(draft);
   }
 }
 function sizeTextarea() {
@@ -294,13 +348,14 @@ function sizeTextarea() {
 function updateButtons(draft) {
   $("send").disabled=draft.busy || !loaded || (!draft.text.trim() && !draft.photos.length);
   $("send").querySelector("span").textContent=draft.busy?"发送中":"发送";
-  $("message-text").readOnly=draft.busy;
-  $("attach").disabled=draft.busy;
-  $("choose-category").disabled=draft.busy;
+  $("message-text").readOnly=draft.busy || !loaded;
+  $("attach").disabled=draft.busy || !loaded;
+  $("choose-category").disabled=draft.busy || !loaded;
 }
 function markEdited(draft) {
   if(draft.attempted) { draft.id=uuid(); draft.attempted=false; }
   setDraftStatus(draft,""); updateButtons(draft);
+  void persistDraft(draft);
 }
 function drawDraftPhotos(draft) {
   const target=$("draft-images");
@@ -321,35 +376,39 @@ function drawDraftPhotos(draft) {
 function syncComposer() {
   const draft=currentDraft();
   $("message-text").value=draft.text; $("draft-category").textContent=draft.category;
-  setDraftStatus(draft,draft.status,draft.error); drawDraftPhotos(draft); updateButtons(draft);
+  renderDraftStatus(draft); drawDraftPhotos(draft); updateButtons(draft);
   requestAnimationFrame(sizeTextarea);
 }
 function addFiles(files) {
   const draft=currentDraft();
-  if(draft.busy || !files.length) return;
+  if(draft.busy || !loaded || !files.length) return;
   if(files.some(f=>!acceptedImages.has(f.type))) return setDraftStatus(draft,"支持 JPG、PNG、WebP 和 GIF 照片。",true);
   if(draft.photos.length+files.length>6) return setDraftStatus(draft,"每条消息最多添加 6 张照片。",true);
   if(files.some(f=>!f.size || f.size>8*MB)) return setDraftStatus(draft,"照片须有内容，每张最多 8 MB。",true);
   const bytes=draft.photos.reduce((sum,p)=>sum+p.file.size,0)+files.reduce((sum,f)=>sum+f.size,0);
   if(bytes+new Blob([draft.text]).size+8192>20*MB) return setDraftStatus(draft,"这条消息太大了，请分开发送照片。",true);
-  for(const file of files) draft.photos.push({file,preview:URL.createObjectURL(file)});
+  draft.photos.push(...files.map(previewPhoto));
   markEdited(draft); drawDraftPhotos(draft);
 }
 async function sendMessage(event) {
   event.preventDefault();
   const initialCategory=chatCategory(), draft=draftFor(initialCategory);
   if(routeInfo().view!=="chat" || draft.busy || !loaded || (!draft.text.trim() && !draft.photos.length)) return;
+  const store = draftStore;
+  const headers = draftScope ? {"x-journal-draft-scope":draftScope} : undefined;
   draft.busy=true; draft.attempted=true; updateButtons(draft); drawDraftPhotos(draft);
   setDraftStatus(draft,"正在保存…");
   try {
+    await persistDraft(draft);
     const form=new FormData();
     form.append("id",draft.id); form.append("category",draft.category); form.append("text",draft.text);
     for(const photo of draft.photos) form.append("images",photo.file,photo.file.name||"照片");
-    const data=await request("/api/messages",{method:"POST",body:form});
+    const data=await request("/api/messages",{method:"POST",headers,body:form});
     const m=data.message;
-    if(!m?.id || typeof m.category!=="string" || !m.createdAt) throw new Error("暂时无法确认保存结果，请重试。");
+    if(m?.id!==draft.id || typeof m.category!=="string" || !m.createdAt) throw new Error("暂时无法确认保存结果，请重试。");
     messages=messages.filter(item=>item.id!==m.id).concat(m).sort(byDate); refreshRecent();
-    for(const photo of draft.photos) URL.revokeObjectURL(photo.preview);
+    await store?.remove(initialCategory).catch(() => {});
+    releaseDraftPhotos(draft);
     drafts.delete(initialCategory);
     if(routeInfo().view==="chat" && chatCategory()===initialCategory) {
       const next=address("chat",{category:m.category===HOME?null:m.category});
@@ -380,7 +439,7 @@ $("category-form").addEventListener("submit",event=>{
   const name=$("category-name").value.trim();
   if(!name) { $("category-name").focus(); return; }
   const draft=currentDraft();
-  if(!draft.busy) { draft.category=name; $("draft-category").textContent=name; markEdited(draft); }
+  if(!draft.busy && draft.category!==name) { draft.category=name; $("draft-category").textContent=name; markEdited(draft); }
   $("category-dialog").close(); $("message-text").focus();
 });
 $("choose-category").addEventListener("click",openCategories);
