@@ -45,7 +45,8 @@ const BUCKET = {
 const port = Number(process.env.PORT || 4783);
 const server = http.createServer(async (incoming,outgoing) => {
   const host = incoming.headers.host;
-  if (!["127.0.0.1:"+port,"localhost:"+port].includes(host)) {
+  const listeningPort = server.address().port;
+  if (!["127.0.0.1:"+listeningPort,"localhost:"+listeningPort].includes(host)) {
     outgoing.writeHead(403).end(); return;
   }
   try {
@@ -63,4 +64,4 @@ const server = http.createServer(async (incoming,outgoing) => {
     outgoing.end();
   }
 });
-server.listen(port,"127.0.0.1",() => console.log("Journal ready at http://127.0.0.1:"+port));
+server.listen(port,"127.0.0.1",() => console.log("Journal ready at http://127.0.0.1:"+server.address().port));
