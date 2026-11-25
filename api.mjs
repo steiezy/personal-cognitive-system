@@ -66,6 +66,10 @@ async function sha256(input) {
   return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
 }
 
+function draftScopeFor(owner) {
+  return sha256(new TextEncoder().encode('journal-drafts/' + owner));
+}
+
 async function attachmentsFor(files, owner) {
   if (files.length > 6) throw new InvalidRequest(413, '每条消息最多可附 6 张图片。');
   if (!files.length) return [];
@@ -151,6 +155,10 @@ export async function handleApi(request, env) {
     if (!owner) return json({ error: '请先登录，再打开自己的记录。' }, 401);
     const { pathname, searchParams } = new URL(request.url);
     if (pathname === '/api/messages' && request.method === 'POST') {
+      const expectedScope = request.headers.get('x-journal-draft-scope');
+      if (expectedScope !== null && expectedScope !== await draftScopeFor(owner)) {
+        throw new InvalidRequest(409, '当前账号已切换。请切回原账号，再发送这份草稿。');
+      }
       return await saveMessage(request, env, owner);
     }
     if (request.method === 'GET' && (pathname === '/api/messages' || pathname === '/api/search')) {
@@ -162,7 +170,7 @@ export async function handleApi(request, env) {
       ).bind(owner).all();
       const messages = rows.results.map(publicMessage);
       if (pathname === '/api/search') return json({ messages: rankMessages(messages, query) });
-      const draftScope = await sha256(new TextEncoder().encode('journal-drafts/' + owner));
+      const draftScope = await draftScopeFor(owner);
       return json({ messages, draftScope });
     }
     const image = pathname.match(/^\/api\/images\/([^/]+)\/([^/]+)$/);
