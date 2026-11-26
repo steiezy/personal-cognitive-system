@@ -12,7 +12,7 @@ const data = process.env.JOURNAL_DATA || path.join(here, "data");
 await mkdir(data, {recursive: true});
 const sqlite = new DatabaseSync(path.join(data, "journal.sqlite"));
 sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-const migrations = ["0000_journal.sql", "0001_related_records.sql", "0002_continue_record.sql"];
+const migrations = ["0000_journal.sql", "0001_related_records.sql", "0002_continue_record.sql", "0003_course_chapters.sql"];
 for (const [index, filename] of migrations.entries()) {
   const version = index + 1;
   if (sqlite.prepare("PRAGMA user_version").get().user_version >= version) continue;

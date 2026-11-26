@@ -192,7 +192,8 @@ test('R18 旧库升级：旧消息与图片可读并可作为原文，重启后�
   await first.stop();
   const db = new DatabaseSync(path.join(data, 'journal.sqlite'));
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+    // 第四阶段新增 0003_course_chapters.sql，升级目标版本随之变为 4。
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
     const row = db.prepare('SELECT parent_id FROM messages WHERE owner_id=? AND id=?').get('local-owner', continuationId);
     assert.equal(row.parent_id, oldId);
   } finally {

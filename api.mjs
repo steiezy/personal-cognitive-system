@@ -109,6 +109,7 @@ function publicMessage(row) {
     category: row.category,
     createdAt: row.created_at,
     ...(row.parent_id && { parentId: row.parent_id }),
+    ...(row.chapter_id && { chapterId: row.chapter_id }),
     images: JSON.parse(row.attachments).map((image, i) => ({
       name: image.name, url: '/api/images/' + row.id + '/' + i
     }))
@@ -127,29 +128,36 @@ async function saveMessage(request, env, owner) {
   const text = field(form, 'text').replaceAll('\r\n', '\n');
   const category = field(form, 'category').trim() || '随手聊';
   const parentId = field(form, 'parentId').toLowerCase() || null;
+  const chapterId = field(form, 'chapterId').toLowerCase() || null;
   const images = form.getAll('images');
   if (!UUID.test(id)) throw new InvalidRequest(400, '消息标识无效，请重新打开输入框。');
   if (parentId && (!UUID.test(parentId) || parentId === id)) {
     throw new InvalidRequest(400, '引用的原消息标识无效。');
   }
+  if (form.has('chapterId') && !UUID.test(chapterId ?? '')) throw new InvalidRequest(400, '章节标识无效。');
   if (!text.trim() && !images.length) throw new InvalidRequest(400, '先写点内容或选择一张图片。');
   if (text.length > 100000) throw new InvalidRequest(413, '消息文字超过 10 万字符。');
   if (category.length > 120) throw new InvalidRequest(400, '大类名称最多 120 个字符。');
+  if (chapterId) {
+    const chapter = await env.DB.prepare('SELECT id FROM chapters WHERE owner_id=? AND id=?')
+      .bind(owner, chapterId).first();
+    if (!chapter) throw new InvalidRequest(404, '找不到这个章节。');
+  }
   const attachments = await attachmentsFor(images, owner);
   const manifest = JSON.stringify(attachments);
   // Reserve the exact input before writing blobs. Retries with the same ID
   // resume this row; simultaneous different inputs cannot replace it.
   await env.DB.prepare(
-    'INSERT INTO messages (owner_id,id,created_at,text,category,attachments,parent_id) ' +
-    'SELECT ?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS (' +
+    'INSERT INTO messages (owner_id,id,created_at,text,category,attachments,parent_id,chapter_id) ' +
+    'SELECT ?,?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS (' +
     'SELECT 1 FROM messages WHERE owner_id=? AND id=? AND ready=1) ' +
     'ON CONFLICT(owner_id,id) DO NOTHING'
-  ).bind(owner, id, new Date().toISOString(), text, category, manifest, parentId, parentId, owner, parentId).run();
+  ).bind(owner, id, new Date().toISOString(), text, category, manifest, parentId, chapterId, parentId, owner, parentId).run();
   const row = await env.DB.prepare('SELECT * FROM messages WHERE owner_id=? AND id=?')
     .bind(owner, id).first();
   if (!row) throw new InvalidRequest(404, '找不到可以引用的原消息。');
   if (row.text.replaceAll('\r\n', '\n') !== text || row.category !== category ||
-      row.attachments !== manifest || row.parent_id !== parentId) {
+      row.attachments !== manifest || row.parent_id !== parentId || row.chapter_id !== chapterId) {
     throw new InvalidRequest(409, '这条消息的内容已变化，请作为新消息发送。');
   }
   if (row.ready) return savedMessage(env, owner, row, 200);
@@ -181,6 +189,51 @@ async function serveImage(env, owner, id, position) {
   } });
 }
 
+async function listCourses(db, owner) {
+  const { results } = await db.prepare(
+    'SELECT c.id, c.title, h.id AS chapter_id, h.title AS chapter_title, h.position FROM courses c ' +
+    'LEFT JOIN chapters h ON h.owner_id=c.owner_id AND h.course_id=c.id ' +
+    'WHERE c.owner_id=? ORDER BY c.title,c.id,h.position'
+  ).bind(owner).all();
+  const courses = new Map();
+  for (const row of results) {
+    if (!courses.has(row.id)) courses.set(row.id, { id: row.id, title: row.title, chapters: [] });
+    if (row.chapter_id) courses.get(row.id).chapters.push({
+      id: row.chapter_id, title: row.chapter_title, position: row.position
+    });
+  }
+  return [...courses.values()];
+}
+
+async function createCourseEntry(request, db, owner, courseId) {
+  const data = await request.json().catch(() => null);
+  const id = typeof data?.id === 'string' ? data.id.toLowerCase() : '';
+  const title = typeof data?.title === 'string' ? data.title.trim() : '';
+  if (!UUID.test(id)) throw new InvalidRequest(400, '标识无效，请重新打开表单。');
+  if (!title || title.length > 120) throw new InvalidRequest(400, '标题须有 1 到 120 个字符。');
+  if (courseId) {
+    if (!UUID.test(courseId)) throw new InvalidRequest(404, '找不到这门课程。');
+    await db.prepare(
+      'INSERT INTO chapters (owner_id,id,course_id,title,position) ' +
+      'SELECT c.owner_id,?,c.id,?,COALESCE((' +
+      'SELECT MAX(position) FROM chapters WHERE owner_id=c.owner_id AND course_id=c.id),0)+1 ' +
+      'FROM courses c WHERE c.owner_id=? AND c.id=? ON CONFLICT(owner_id,id) DO NOTHING'
+    ).bind(id, title, owner, courseId).run();
+  } else {
+    await db.prepare('INSERT INTO courses (owner_id,id,title) VALUES (?,?,?) ON CONFLICT(owner_id,id) DO NOTHING')
+      .bind(owner, id, title).run();
+  }
+  const entry = await db.prepare(courseId
+    ? 'SELECT title,course_id,position FROM chapters WHERE owner_id=? AND id=?'
+    : 'SELECT title FROM courses WHERE owner_id=? AND id=?'
+  ).bind(owner, id).first();
+  if (!entry || (courseId && entry.course_id !== courseId)) throw new InvalidRequest(404, '找不到这门课程。');
+  if (entry.title !== title) throw new InvalidRequest(409, '这份表单已用于保存另一个标题。');
+  return json(courseId
+    ? { chapter: { id, title, position: entry.position } }
+    : { course: { id, title, chapters: [] } });
+}
+
 export async function handleApi(request, env) {
   try {
     const owner = request.headers.get('oai-authenticated-user-id');
@@ -189,6 +242,11 @@ export async function handleApi(request, env) {
     if (pathname === '/api/messages' && request.method === 'POST') {
       await requireAccountScope(request, owner, '当前账号已切换。请切回原账号，再发送这份草稿。');
       return await saveMessage(request, env, owner);
+    }
+    const course = pathname.match(/^\/api\/courses\/([^/]+)\/chapters$/);
+    if (request.method === 'POST' && (pathname === '/api/courses' || course)) {
+      await requireAccountScope(request, owner, '当前账号已切换。请刷新后再操作。');
+      return await createCourseEntry(request, env.DB, owner, course?.[1].toLowerCase());
     }
     const pair = pathname.match(/^\/api\/related-records\/([^/]+)\/([^/]+)$/);
     if (pair && request.method === 'PUT') {
@@ -208,13 +266,13 @@ export async function handleApi(request, env) {
       if (pathname === '/api/search' && !query) return json({ messages: [] });
       if (query.length > 2000) throw new InvalidRequest(400, '搜索文字最多 2000 个字符。');
       const rows = await env.DB.prepare(
-        'SELECT id,created_at,text,category,attachments,parent_id FROM messages WHERE owner_id=? AND ready=1 ORDER BY created_at,id'
+        'SELECT id,created_at,text,category,attachments,parent_id,chapter_id FROM messages WHERE owner_id=? AND ready=1 ORDER BY created_at,id'
       ).bind(owner).all();
       const messages = rows.results.map(publicMessage);
       if (pathname === '/api/search') return json({ messages: rankMessages(messages, query) });
       const draftScope = await draftScopeFor(owner);
       const relatedRecords = await optionalRelatedRecords(() => listRelatedRecords(env.DB, owner), []);
-      return json({ messages, draftScope, relatedRecords });
+      return json({ messages, draftScope, relatedRecords, courses: await listCourses(env.DB, owner) });
     }
     const image = pathname.match(/^\/api\/images\/([^/]+)\/([^/]+)$/);
     if (image && request.method === 'GET') return await serveImage(env, owner, image[1], image[2]);

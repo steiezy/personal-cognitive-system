@@ -3,6 +3,7 @@ import {openDraftStore} from "./drafts.js";
 const $ = (id) => document.getElementById(id);
 const HOME = "随手聊";
 const icons = {
+  book:'<path d="M12 5v15M12 5C9 3 5 3 2 4v15c3-1 7-1 10 1 3-2 7-2 10-1V4c-3-1-7-1-10 1Z"/>',
   chat:'<path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 3V6a2 2 0 0 1 2-2Z"/><path d="M7 9h10M7 13h7"/>',
   search:'<circle cx="10.5" cy="10.5" r="6.7"/><path d="m15.4 15.4 5 5"/>',
   folder:'<path d="M3 8V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
@@ -38,7 +39,7 @@ function routeInfo() {
   const hash = location.hash.slice(1);
   const split = hash.indexOf("?");
   const path = split < 0 ? hash : hash.slice(0, split);
-  return {view:["search","categories","timeline"].includes(path) ? path : "chat", params:new URLSearchParams(split < 0 ? "" : hash.slice(split + 1))};
+  return {view:["search","categories","timeline","courses","course"].includes(path) ? path : "chat", params:new URLSearchParams(split < 0 ? "" : hash.slice(split + 1))};
 }
 function uuid() {
   if (globalThis.crypto.randomUUID) return crypto.randomUUID();
@@ -62,6 +63,8 @@ async function request(path, options) {
 let messages = [];
 let messagesById = new Map();
 let relatedRecords = new Map();
+let courses = [];
+let chaptersById = new Map();
 let loaded = false;
 let loading = false;
 let currentRoute = 0;
@@ -71,13 +74,27 @@ let draftScope = "";
 let draftStore;
 const drafts = new Map();
 function draftFor(routeCategory) {
-  if (!drafts.has(routeCategory)) {
-    drafts.set(routeCategory, {routeCategory, id:uuid(), category:routeCategory, text:"", photos:[], parentId:null, busy:false, status:"", error:false});
+  const key=JSON.stringify(routeCategory);
+  if (!drafts.has(key)) {
+    const chapterId=Array.isArray(routeCategory) ? routeCategory[0] : null;
+    const defaultCategory=chapterId ? HOME : routeCategory;
+    drafts.set(key, {key, routeCategory, chapterId, defaultCategory, id:uuid(), category:defaultCategory, text:"", photos:[], parentId:null, busy:false, status:"", error:false});
   }
-  return drafts.get(routeCategory);
+  return drafts.get(key);
 }
-function chatCategory() { return routeInfo().params.get("category") || HOME }
-function currentDraft() { return draftFor(chatCategory()) }
+function currentDraft() {
+  const {params}=routeInfo();
+  const chapterId=params.get("chapter");
+  return draftFor(chapterId ? [chapterId] : params.get("category") || HOME);
+}
+function setCourses(list) {
+  courses=[...list].sort((a,b)=>a.title.localeCompare(b.title,"zh-CN") || a.id.localeCompare(b.id));
+  chaptersById=new Map(courses.flatMap(course=>course.chapters.map(chapter=>[chapter.id,{chapter,course}])));
+}
+function messageAddress(message, fields={}) {
+  const chapter=chaptersById.has(message.chapterId) ? message.chapterId : null;
+  return address("chat",{category:chapter ? null : message.category,chapter,id:message.id,...fields});
+}
 function byDate(a,b) { return Date.parse(a.createdAt) - Date.parse(b.createdAt) || String(a.id).localeCompare(String(b.id)) }
 function groups() {
   const grouped = new Map();
@@ -169,7 +186,7 @@ function relatedByMessage() {
 function recordLink(message, label, sourceId) {
   const link=node("a","",label);
   const source=sourceId===message.id ? null : sourceId;
-  link.href=address("chat",{category:message.category,id:message.id,from:source && "related",source});
+  link.href=messageAddress(message,{from:source && "related",source});
   return link;
 }
 function referencePreview(message) {
@@ -255,6 +272,12 @@ function messageElement(m, context, originQuery="", related=[]) {
   metadata.append(node("span","",context==="search"?m.category:"你"), document.createTextNode("·"), stamp);
   if (context==="search") metadata.append(document.createTextNode("· "+day.format(dateOf(m))));
   if (marked) metadata.append(node("span","marked","已定位"));
+  const membership=chaptersById.get(m.chapterId);
+  if (membership && !params.has("chapter") && context!=="course") {
+    const chapterLink=node("a","",membership.chapter.title);
+    chapterLink.href=address("course",{course:membership.course.id});
+    metadata.append(chapterLink);
+  }
   article.append(metadata);
   const parent=messagesById.get(m.parentId);
   if (parent) {
@@ -275,7 +298,9 @@ function messageElement(m, context, originQuery="", related=[]) {
     article.append(panel);
   } else {
     const jump=node("a","jump");
-    jump.href=address("chat",{category:m.category,id:m.id,from:context,q:originQuery});
+    jump.href=context==="course"
+      ? messageAddress(m,{from:context})
+      : address("chat",{category:m.category,id:m.id,from:context,q:originQuery});
     jump.append(icon("locate"),document.createTextNode("定位到这条消息")); article.append(jump);
     article.addEventListener("click",event=>{
       if (!event.target.closest("a,button") && !window.getSelection()?.toString()) location.hash=jump.hash;
@@ -283,7 +308,7 @@ function messageElement(m, context, originQuery="", related=[]) {
   }
   return article;
 }
-function appendMessages(list,context) {
+function appendMessages(list,context,target=$("content")) {
   const fragment=document.createDocumentFragment();
   const byMessage=context==="chat" ? relatedByMessage() : new Map();
   let lastDay="";
@@ -292,7 +317,7 @@ function appendMessages(list,context) {
     if (label!==lastDay) { fragment.append(node("h2","date-separator",label)); lastDay=label; }
     fragment.append(messageElement(m,context,"",byMessage.get(m.id)));
   }
-  $("content").append(fragment);
+  target.append(fragment);
 }
 function placeAtEnd() { const box=$("scrollbox"); box.scrollTop=box.scrollHeight; }
 function locate(id,run) {
@@ -321,35 +346,131 @@ async function showSearch(q,run) {
     if (run===currentRoute && error.name!=="AbortError") empty("搜索暂时不可用",error.message+" 可以再点一次查找。","search");
   }
 }
+function courseEntryForm(course) {
+  const form=node("form","course-form");
+  const label=node("label","",course?"章节标题":"课程名称");
+  label.htmlFor="course-entry-title";
+  const input=node("input");
+  input.id=label.htmlFor; input.required=true; input.maxLength=120; input.autocomplete="off";
+  const submit=node("button","solid",course?"添加章节":"创建课程");
+  submit.type="submit";
+  const fields=node("div","course-fields");
+  fields.append(input,submit);
+  const status=node("p","course-status");
+  status.setAttribute("role","alert");
+  form.append(label,fields,status);
+  let previousTitle, id;
+  form.addEventListener("submit",async event=>{
+    event.preventDefault();
+    if (submit.disabled) return;
+    const title=input.value.trim();
+    if (!title) {
+      status.textContent="请输入"+label.textContent+"。";
+      input.focus();
+      return;
+    }
+    if (title!==previousTitle) { id=uuid(); previousTitle=title; }
+    const scope=draftScope;
+    submit.disabled=true; input.readOnly=true; status.textContent="";
+    try {
+      const data=await request(course ? "/api/courses/"+course.id+"/chapters" : "/api/courses",{
+        method:"POST",
+        headers:{"content-type":"application/json",...scope && {"x-journal-draft-scope":scope}},
+        body:JSON.stringify({id,title})
+      });
+      if (scope!==draftScope) return;
+      if (course) {
+        const chapter=data.chapter;
+        setCourses(courses.map(item=>item.id===course.id ? {
+          ...item,
+          chapters:item.chapters.filter(existing=>existing.id!==chapter.id).concat(chapter)
+            .sort((a,b)=>a.position-b.position)
+        } : item));
+      } else if (!courses.some(item=>item.id===data.course.id)) {
+        setCourses(courses.concat(data.course));
+      }
+      if (form.isConnected && !course) location.hash=address("course",{course:id});
+      else if (["courses","course"].includes(routeInfo().view)) renderPage();
+    } catch (error) {
+      status.textContent=error.message;
+    } finally {
+      submit.disabled=false; input.readOnly=false;
+    }
+  });
+  return form;
+}
+function showCourses() {
+  const list=node("div","category-list");
+  for (const course of courses) {
+    const link=node("a","category-row");
+    link.href=address("course",{course:course.id});
+    link.append(icon("book","folder-icon"),node("strong","course-name",course.title),
+      node("span","count",course.chapters.length+" 章"));
+    list.append(link);
+  }
+  $("content").append(courseEntryForm(),list);
+}
+function showCourse(course) {
+  const content=$("content");
+  content.append(courseEntryForm(course));
+  const byChapter=new Map(course.chapters.map(chapter=>[chapter.id,[]]));
+  for (const message of messages) byChapter.get(message.chapterId)?.push(message);
+  for (const chapter of course.chapters) {
+    const section=node("section","course-chapter");
+    const heading=node("div","chapter-heading");
+    const write=node("a","subtle-button","从本章接着记");
+    write.href=address("chat",{chapter:chapter.id});
+    heading.append(node("h2","",chapter.title),write);
+    section.append(heading);
+    const notes=byChapter.get(chapter.id);
+    if (notes.length) appendMessages(notes,"course",section);
+    else section.append(node("p","chapter-empty","本章还没有笔记。"));
+    content.append(section);
+  }
+}
 function renderPage() {
   const run=++currentRoute;
   searchRequest?.abort();
   const {view,params}=routeInfo(), category=params.get("category")||HOME;
-  const nav = view==="timeline"?"categories":view;
+  const chapterChat=view==="chat" && params.has("chapter");
+  const membership=chapterChat ? chaptersById.get(params.get("chapter")) : null;
+  const course=view==="course" ? courses.find(item=>item.id===params.get("course")) : membership?.course;
+  const nav=view==="timeline" ? "categories" : view==="course" || chapterChat ? "courses" : view;
   for (const a of document.querySelectorAll("[data-nav]")) {
     if(a.dataset.nav===nav) a.setAttribute("aria-current","page"); else a.removeAttribute("aria-current");
   }
-  const title=view==="categories"?"大类":view==="search"?"搜索聊天":category;
+  const title=({categories:"大类",search:"搜索聊天",courses:"课程",course:course?.title || "课程"})[view] ||
+    (chapterChat ? membership?.chapter.title || "章节" : category);
   $("page-title").textContent=title; document.title=title+" · 拾记";
-  $("where").textContent=({chat:"拾记 / 对话",categories:"拾记 / 时间线",timeline:"大类 / 时间线",search:"拾记 / 查找"})[view];
-  $("compose-zone").hidden=view!=="chat";
+  $("where").textContent=chapterChat
+    ? course?.title || "课程"
+    : ({chat:"拾记 / 对话",categories:"拾记 / 时间线",timeline:"大类 / 时间线",search:"拾记 / 查找",courses:"拾记 / 学习",course:"课程 / 复习"})[view];
+  $("compose-zone").hidden=view!=="chat" || (chapterChat && !membership);
   $("search-panel").hidden=view!=="search";
   document.querySelector(".search-shortcut").hidden=view==="search";
   $("content").classList.remove("empty"); $("content").replaceChildren();
   $("scrollbox").scrollTop=0;
   backLink("");
-  if (view==="chat") {
+  if (view==="course" || (chapterChat && !membership)) backLink("返回课程列表",address("courses"));
+  if (!$("compose-zone").hidden) {
     syncComposer();
     const relationSource=params.get("from")==="related" && messagesById.get(params.get("source"));
     if (params.get("from")==="search") backLink("返回搜索",address("search",{q:params.get("q")}));
     else if (params.get("from")==="timeline") backLink("返回时间线",address("timeline",{category}));
-    else if (relationSource) backLink("返回原来的记录",address("chat",{category:relationSource.category,id:relationSource.id}));
+    else if (relationSource) backLink("返回原来的记录",messageAddress(relationSource));
+    else if (membership) backLink("返回课程复习",address("course",{course:course.id}));
     else if (category!==HOME) backLink("查看时间线",address("timeline",{category}));
   }
   if (!loaded && view!=="search") {
     empty(loading?"正在读取聊天":"暂时无法读取聊天","","chat"); previousView=view; return;
   }
-  if (view==="categories") {
+  if (view==="courses") showCourses();
+  else if (view==="course") {
+    if (course) showCourse(course);
+    else empty("找不到这门课程","","book");
+  } else if (chapterChat && !membership) {
+    empty("找不到这个章节","","book");
+  } else if (view==="categories") {
     const all=groups();
     if (!all.length) { empty("还没有大类","发送第一条消息后，它所在的大类会出现在这里。","folders"); }
     else {
@@ -366,10 +487,13 @@ function renderPage() {
     void showSearch(q,run);
     if (previousView!=="search" && !q) $("query").focus({preventScroll:true});
   } else {
-    const list=messages.filter(m=>m.category===category);
+    const list=membership
+      ? messages.filter(m=>m.chapterId===membership.chapter.id)
+      : messages.filter(m=>m.category===category);
     if(view==="timeline") backLink("进入对话",address("chat",{category}));
     if(!list.length) {
-      if(view==="chat") empty("此刻有什么想留下？","把原话、链接和照片放在同一条消息里。","chat");
+      if(membership) empty("本章还没有笔记","在下方写下这章的想法。","book");
+      else if(view==="chat") empty("此刻有什么想留下？","把原话、链接和照片放在同一条消息里。","chat");
       else empty("这里还没有记录","在这个大类的对话里发送第一条消息。","folder");
     } else {
       appendMessages(view==="timeline"?[...list].reverse():list,view);
@@ -397,6 +521,7 @@ async function loadMessages() {
     }
     const records=Array.isArray(data.relatedRecords) ? data.relatedRecords : [];
     relatedRecords=new Map(records.map(record=>[record.newId,record]));
+    setCourses(data.courses || []);
     messages=data.messages.sort(byDate);
     messagesById=new Map(messages.map(message=>[message.id,message]));
     loaded=true; refreshRecent();
@@ -408,7 +533,7 @@ async function loadMessages() {
 const MB=1024*1024;
 const acceptedImages=new Set(["image/jpeg","image/png","image/webp","image/gif"]);
 function hasDraftContent(draft) {
-  return draft.text.length > 0 || draft.photos.length > 0 || draft.category !== draft.routeCategory || Boolean(draft.parentId);
+  return draft.text.length > 0 || draft.photos.length > 0 || draft.category !== draft.defaultCategory || Boolean(draft.parentId);
 }
 function previewPhoto(file) {
   return {file, preview:URL.createObjectURL(file)};
@@ -434,7 +559,7 @@ async function restoreDrafts(scope, savedMessages) {
   }
 }
 function renderDraftStatus(draft) {
-  if (routeInfo().view !== "chat" || drafts.get(chatCategory()) !== draft) return;
+  if ($("compose-zone").hidden || routeInfo().view !== "chat" || currentDraft() !== draft) return;
   const warning = hasDraftContent(draft) && (!draftStore || draft.storageError);
   $("draft-status").textContent = draft.status || (warning ? "此设备无法保存草稿，刷新后可能丢失。" : "");
   $("draft-status").classList.toggle("error", draft.error || (!draft.status && warning));
@@ -514,8 +639,9 @@ function addFiles(files) {
 }
 async function sendMessage(event) {
   event.preventDefault();
-  const initialCategory=chatCategory(), draft=draftFor(initialCategory);
-  if(routeInfo().view!=="chat" || draft.busy || !loaded || (!draft.text.trim() && !draft.photos.length)) return;
+  if ($("compose-zone").hidden || routeInfo().view!=="chat") return;
+  const draft=currentDraft();
+  if(draft.busy || !loaded || (!draft.text.trim() && !draft.photos.length)) return;
   const store = draftStore;
   const headers = draftScope ? {"x-journal-draft-scope":draftScope} : undefined;
   draft.busy=true; draft.attempted=true; updateButtons(draft); drawDraftPhotos(draft);
@@ -525,26 +651,30 @@ async function sendMessage(event) {
     const form=new FormData();
     form.append("id",draft.id); form.append("category",draft.category); form.append("text",draft.text);
     if (draft.parentId) form.append("parentId",draft.parentId);
+    if (draft.chapterId) form.append("chapterId",draft.chapterId);
     for(const photo of draft.photos) form.append("images",photo.file,photo.file.name||"照片");
     const data=await request("/api/messages",{method:"POST",headers,body:form});
     const m=data.message;
-    if(m?.id!==draft.id || typeof m.category!=="string" || !m.createdAt || (m.parentId ?? null)!==draft.parentId) {
+    if(m?.id!==draft.id || typeof m.category!=="string" || !m.createdAt ||
+      (m.parentId ?? null)!==draft.parentId || (m.chapterId ?? null)!==draft.chapterId) {
       throw new Error("暂时无法确认保存结果，请重试。");
     }
-    await store?.remove(initialCategory).catch(() => {});
-    if (drafts.get(initialCategory)!==draft) return;
+    await store?.remove(draft.routeCategory).catch(() => {});
+    if (drafts.get(draft.key)!==draft) return;
     if (data.relatedRecord) relatedRecords.set(m.id,data.relatedRecord);
     messages=messages.filter(item=>item.id!==m.id).concat(m).sort(byDate);
     messagesById.set(m.id,m);
     refreshRecent();
     releaseDraftPhotos(draft);
-    drafts.delete(initialCategory);
-    if(routeInfo().view==="chat" && chatCategory()===initialCategory) {
-      const next=address("chat",{category:m.category===HOME?null:m.category});
+    const stillComposing=routeInfo().view==="chat" && currentDraft()===draft;
+    drafts.delete(draft.key);
+    if(stillComposing) {
+      const next=draft.chapterId ? address("chat",{chapter:draft.chapterId})
+        : address("chat",{category:m.category===HOME?null:m.category});
       if(location.hash!==next) location.hash=next;
       else renderPage();
     } else renderPage();
-    $("notice").textContent="消息已保存到"+m.category+"。";
+    $("notice").textContent=draft.chapterId ? "笔记已保存。" : "消息已保存到"+m.category+"。";
   } catch(error) {
     draft.busy=false;
     setDraftStatus(draft,error.message || "保存失败。内容还在输入框里，可以重试。",true);
@@ -609,7 +739,7 @@ for(const type of ["dragenter","dragover","dragleave","drop"]) {
   document.addEventListener(type,event=>{
     if(!event.dataTransfer?.types.includes("Files")) return;
     event.preventDefault();
-    if(routeInfo().view!=="chat") return;
+    if(routeInfo().view!=="chat" || $("compose-zone").hidden) return;
     if(type==="dragenter") dragDepth++;
     if(type==="dragleave") dragDepth=Math.max(0,dragDepth-1);
     if(type==="drop") { dragDepth=0; addFiles([...event.dataTransfer.files]); }
