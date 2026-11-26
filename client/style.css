@@ -57,6 +57,13 @@ h1 { margin:0; color:var(--ink); font-family:"STSong","Songti SC","SimSun",Georg
 .marked { margin-left:auto; color:var(--pine); font-weight:650 }
 .message-text { margin:.65rem 0 0; font-size:1rem; line-height:1.8; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text }
 .message-text a:hover { text-decoration-thickness:2px }
+.continue-record { min-height:44px; margin-top:.65rem }
+.record-reference,.draft-reference { border-inline-start:3px solid #88a07e; border-radius:.35rem; background:#f1f5ed; padding:.35rem .6rem; font-size:.88rem }
+.record-reference { display:block; min-height:44px; margin-top:.55rem }
+.draft-reference { display:flex; align-items:center; justify-content:space-between; gap:.5rem; margin-bottom:.55rem }
+.draft-reference>div { min-width:0 }
+.draft-reference button { flex-shrink:0; min-height:44px }
+.reference-preview { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted) }
 .related-records:not(:empty) { display:grid; gap:.55rem; margin-top:.8rem }
 .related-card { padding:.68rem .8rem; border:1px solid var(--line); border-radius:.65rem; background:#f8faf5; overflow-wrap:anywhere }
 .related-title { margin:0; color:var(--deep); font-size:.9rem }

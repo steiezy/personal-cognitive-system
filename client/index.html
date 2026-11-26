@@ -51,6 +51,10 @@
     </section>
     <section class="compose-zone" id="compose-zone">
       <form id="composer" class="composer">
+        <div id="draft-reference" class="draft-reference" hidden>
+          <div><strong>引用原文</strong><span id="draft-reference-preview" class="reference-preview"></span></div>
+          <button id="cancel-reference" type="button" class="subtle-button">取消引用</button>
+        </div>
         <div id="draft-images" class="draft-images" hidden></div>
         <label class="sr-only" for="message-text">消息内容</label>
         <textarea id="message-text" rows="2" readonly placeholder="写下此刻的想法，或粘贴链接、照片…" maxlength="100000"></textarea>
