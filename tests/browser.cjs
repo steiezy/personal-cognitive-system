@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { spawn, execFileSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const { mkdtemp, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
@@ -24,7 +24,6 @@ const photos = [
 let browser, server, data, url;
 
 before(async () => {
-  execFileSync(process.execPath, ["build.mjs"], { cwd: project, stdio: "inherit" });
   data = await mkdtemp(path.join(tmpdir(), "shiji-browser-"));
   server = spawn(process.execPath, ["local.mjs"], {
     cwd: project,
