@@ -57,6 +57,47 @@ function containsPhrase(text, phrase) {
   return false;
 }
 
+function clueIn(body, aliases) {
+  let match;
+  for (const alias of aliases) {
+    if ((!match || alias.length > match.length) && containsPhrase(body, alias)) match = alias;
+  }
+  return match;
+}
+
+function relatedBody(text) {
+  return normalize(text.replace(/https?:\/\/[^\s<>“”‘’"，。！？，；、（）【】《》]+/giu, ' '));
+}
+
+export function relatedTopics(text) {
+  const body = relatedBody(text);
+  return families.flatMap(aliases => {
+    const newClue = clueIn(body, aliases);
+    return newClue ? [{ aliases, newClue }] : [];
+  });
+}
+
+export function findRelatedRecord(topics, candidates) {
+  let best = null;
+  let bestCount = 0;
+  for (const candidate of candidates) {
+    const oldBody = relatedBody(candidate.text);
+    const shared = topics.flatMap(({ aliases, newClue }) => {
+      const oldClue = clueIn(oldBody, aliases);
+      return oldClue ? [{ topic: aliases[0], newClue, oldClue }] : [];
+    });
+    if (shared.length > bestCount) {
+      // A specific shared alias takes precedence over shorter clues such as “输小”.
+      const clue = shared.reduce((a, b) =>
+        a.newClue.length + a.oldClue.length >= b.newClue.length + b.oldClue.length ? a : b);
+      best = { oldId: candidate.id, ...clue };
+      bestCount = shared.length;
+      if (bestCount === topics.length) break;
+    }
+  }
+  return best;
+}
+
 // Returns original records so callers can link to the exact message.
 export function rankMessages(messages, query) {
   const phrase = normalize(query).replace(/^[\s“”"‘’'？！?！。]+|[\s“”"‘’'？！?！。]+$/gu, '');

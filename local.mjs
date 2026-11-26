@@ -12,11 +12,18 @@ const data = process.env.JOURNAL_DATA || path.join(here, "data");
 await mkdir(data, {recursive: true});
 const sqlite = new DatabaseSync(path.join(data, "journal.sqlite"));
 sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-if (sqlite.prepare("PRAGMA user_version").get().user_version === 0) {
+const migrations = ["0000_journal.sql", "0001_related_records.sql"];
+for (const [index, filename] of migrations.entries()) {
+  const version = index + 1;
+  if (sqlite.prepare("PRAGMA user_version").get().user_version >= version) continue;
+  const migration = await readFile(path.join(here, "drizzle", filename), "utf8");
   sqlite.exec("BEGIN IMMEDIATE");
   try {
-    sqlite.exec(await readFile(path.join(here,"drizzle/0000_journal.sql"),"utf8"));
-    sqlite.exec("PRAGMA user_version = 1; COMMIT");
+    if (sqlite.prepare("PRAGMA user_version").get().user_version < version) {
+      sqlite.exec(migration);
+      sqlite.exec("PRAGMA user_version = " + version);
+    }
+    sqlite.exec("COMMIT");
   } catch (error) { sqlite.exec("ROLLBACK"); throw error; }
 }
 const DB = {
