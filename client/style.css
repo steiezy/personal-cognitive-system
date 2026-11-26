@@ -57,6 +57,16 @@ h1 { margin:0; color:var(--ink); font-family:"STSong","Songti SC","SimSun",Georg
 .marked { margin-left:auto; color:var(--pine); font-weight:650 }
 .message-text { margin:.65rem 0 0; font-size:1rem; line-height:1.8; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text }
 .message-text a:hover { text-decoration-thickness:2px }
+.related-records:not(:empty) { display:grid; gap:.55rem; margin-top:.8rem }
+.related-card { padding:.68rem .8rem; border:1px solid var(--line); border-radius:.65rem; background:#f8faf5; overflow-wrap:anywhere }
+.related-title { margin:0; color:var(--deep); font-size:.9rem }
+.related-clue { margin:.35rem 0 0; color:var(--muted); font-size:.88rem; line-height:1.6 }
+.related-links,.related-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.25rem .75rem }
+.related-links a { display:inline-flex; align-items:center; min-height:44px; color:var(--pine); font-size:.88rem }
+.related-actions button { min-height:44px }
+.related-actions button:disabled { opacity:.65 }
+.related-status { margin:.35rem 0 0; color:var(--danger); font-size:.88rem }
+.related-status:empty { margin:0 }
 .photo-grid { display:flex; gap:.55rem; flex-wrap:wrap; margin-top:.78rem }
 .photo-open { padding:0; border:0; border-radius:.55rem; background:transparent; max-width:100%; cursor:zoom-in }
 .photo-open img { display:block; width:auto; max-width:min(100%,345px); max-height:285px; border-radius:.55rem; object-fit:contain; background:#f2f3ed }

@@ -1,5 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "entries": [{"idx":0,"version":"6","when":1795564800000,"tag":"0000_journal","breakpoints":true}]
+  "entries": [
+    {"idx":0,"version":"6","when":1795564800000,"tag":"0000_journal","breakpoints":true},
+    {"idx":1,"version":"6","when":1795651200000,"tag":"0001_related_records","breakpoints":true}
+  ]
 }

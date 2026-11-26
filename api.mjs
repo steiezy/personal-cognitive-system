@@ -1,4 +1,5 @@
 import { rankMessages } from './search.mjs';
+import { decideRelatedRecord, listRelatedRecords, suggestRelatedRecord } from './related.mjs';
 
 const MIB = 1024 * 1024;
 const MAX_REQUEST = 20 * MIB;
@@ -16,6 +17,15 @@ function json(data, status = 200) {
     status,
     headers: { 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' }
   });
+}
+
+async function optionalRelatedRecords(operation, fallback) {
+  try {
+    return await operation();
+  } catch (error) {
+    console.error('journal_related_records_error', error instanceof Error ? error.name : 'unknown');
+    return fallback;
+  }
 }
 
 async function parseForm(request) {
@@ -70,6 +80,13 @@ function draftScopeFor(owner) {
   return sha256(new TextEncoder().encode('journal-drafts/' + owner));
 }
 
+async function requireAccountScope(request, owner, message) {
+  const expectedScope = request.headers.get('x-journal-draft-scope');
+  if (expectedScope !== null && expectedScope !== await draftScopeFor(owner)) {
+    throw new InvalidRequest(409, message);
+  }
+}
+
 async function attachmentsFor(files, owner) {
   if (files.length > 6) throw new InvalidRequest(413, '每条消息最多可附 6 张图片。');
   if (!files.length) return [];
@@ -97,6 +114,12 @@ function publicMessage(row) {
   };
 }
 
+async function savedMessage(env, owner, row, status) {
+  const message = publicMessage(row);
+  const relatedRecord = await optionalRelatedRecords(() => suggestRelatedRecord(env.DB, owner, row), null);
+  return json(relatedRecord ? { message, relatedRecord } : { message }, status);
+}
+
 async function saveMessage(request, env, owner) {
   const form = await parseForm(request);
   const id = field(form, 'id').toLowerCase();
@@ -120,7 +143,7 @@ async function saveMessage(request, env, owner) {
   if (row.text.replaceAll('\r\n', '\n') !== text || row.category !== category || row.attachments !== manifest) {
     throw new InvalidRequest(409, '这条消息的内容已变化，请作为新消息发送。');
   }
-  if (row.ready) return json({ message: publicMessage(row) });
+  if (row.ready) return savedMessage(env, owner, row, 200);
   for (let i = 0; i < attachments.length; i++) {
     const attachment = attachments[i];
     await env.BUCKET.put(attachment.key, await images[i].arrayBuffer(), {
@@ -130,7 +153,7 @@ async function saveMessage(request, env, owner) {
   // Only complete messages enter timelines and search or expose their images.
   await env.DB.prepare('UPDATE messages SET ready=1 WHERE owner_id=? AND id=?')
     .bind(owner, id).run();
-  return json({ message: publicMessage(row) }, 201);
+  return savedMessage(env, owner, row, 201);
 }
 
 async function serveImage(env, owner, id, position) {
@@ -155,11 +178,21 @@ export async function handleApi(request, env) {
     if (!owner) return json({ error: '请先登录，再打开自己的记录。' }, 401);
     const { pathname, searchParams } = new URL(request.url);
     if (pathname === '/api/messages' && request.method === 'POST') {
-      const expectedScope = request.headers.get('x-journal-draft-scope');
-      if (expectedScope !== null && expectedScope !== await draftScopeFor(owner)) {
-        throw new InvalidRequest(409, '当前账号已切换。请切回原账号，再发送这份草稿。');
-      }
+      await requireAccountScope(request, owner, '当前账号已切换。请切回原账号，再发送这份草稿。');
       return await saveMessage(request, env, owner);
+    }
+    const pair = pathname.match(/^\/api\/related-records\/([^/]+)\/([^/]+)$/);
+    if (pair && request.method === 'PUT') {
+      const [, newId, oldId] = pair;
+      if (!UUID.test(newId) || !UUID.test(oldId)) throw new InvalidRequest(404, '找不到这条相关记录。');
+      await requireAccountScope(request, owner, '当前账号已切换。请刷新后再操作。');
+      const data = await request.json().catch(() => null);
+      if (data?.decision !== 'accepted' && data?.decision !== 'ignored') {
+        throw new InvalidRequest(400, '请选择接受或忽略。');
+      }
+      const relatedRecord = await decideRelatedRecord(env.DB, owner, newId.toLowerCase(), oldId.toLowerCase(), data.decision);
+      if (!relatedRecord) throw new InvalidRequest(404, '找不到这条相关记录。');
+      return json({ relatedRecord });
     }
     if (request.method === 'GET' && (pathname === '/api/messages' || pathname === '/api/search')) {
       const query = searchParams.get('q')?.trim() || '';
@@ -171,7 +204,8 @@ export async function handleApi(request, env) {
       const messages = rows.results.map(publicMessage);
       if (pathname === '/api/search') return json({ messages: rankMessages(messages, query) });
       const draftScope = await draftScopeFor(owner);
-      return json({ messages, draftScope });
+      const relatedRecords = await optionalRelatedRecords(() => listRelatedRecords(env.DB, owner), []);
+      return json({ messages, draftScope, relatedRecords });
     }
     const image = pathname.match(/^\/api\/images\/([^/]+)\/([^/]+)$/);
     if (image && request.method === 'GET') return await serveImage(env, owner, image[1], image[2]);

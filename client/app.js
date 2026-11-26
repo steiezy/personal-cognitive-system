@@ -60,6 +60,7 @@ async function request(path, options) {
 }
 
 let messages = [];
+let relatedRecords = new Map();
 let loaded = false;
 let loading = false;
 let currentRoute = 0;
@@ -150,7 +151,85 @@ function richText(text) {
   block.append(document.createTextNode(text.slice(pos)));
   return block;
 }
-function messageElement(m, context, originQuery="") {
+function relatedByMessage() {
+  const byId=new Map(messages.map(m=>[m.id,m]));
+  const byMessage=new Map();
+  function add(message, entry) {
+    if (!byMessage.has(message.id)) byMessage.set(message.id,[]);
+    byMessage.get(message.id).push(entry);
+  }
+  for (const record of relatedRecords.values()) {
+    const newer=byId.get(record.newId), older=byId.get(record.oldId);
+    if (!newer || !older) continue;
+    if (record.decision==="pending" || record.decision==="accepted") add(newer,{record,newer,older});
+    if (record.decision==="accepted") add(older,{record,newer,older});
+  }
+  return byMessage;
+}
+function recordLink(message, label, sourceId) {
+  const link=node("a","",label);
+  const source=sourceId===message.id ? null : sourceId;
+  link.href=address("chat",{category:message.category,id:message.id,from:source && "related",source});
+  return link;
+}
+async function saveRelatedDecision(record, decision, card) {
+  const scope=draftScope;
+  const buttons=card.querySelectorAll("button");
+  const status=card.querySelector(".related-status");
+  const focused=card.contains(document.activeElement);
+  for (const button of buttons) button.disabled=true;
+  status.textContent="";
+  try {
+    const {relatedRecord}=await request("/api/related-records/"+record.newId+"/"+record.oldId,{
+      method:"PUT",
+      headers:{"content-type":"application/json",...scope && {"x-journal-draft-scope":scope}},
+      body:JSON.stringify({decision})
+    });
+    if (scope!==draftScope) return;
+    relatedRecords.set(relatedRecord.newId,relatedRecord);
+    const byMessage=relatedByMessage();
+    const source=card.closest(".message");
+    for (const article of $("content").querySelectorAll(".message")) {
+      const id=article.dataset.id;
+      const panel=article.querySelector(".related-records");
+      if (panel && (id===record.newId || id===record.oldId)) {
+        panel.replaceChildren(...(byMessage.get(id)||[]).map(entry=>relatedCard(id,entry)));
+      }
+    }
+    if (focused && source?.isConnected) {
+      source.tabIndex=-1;
+      source.focus({preventScroll:true});
+    }
+    $("notice").textContent=relatedRecord.decision==="accepted" ? "已接受这条相关记录。" : "已忽略这条建议。";
+  } catch (error) {
+    status.textContent=error.message || "暂时无法保存这项决定，请重试。";
+    for (const button of buttons) button.disabled=false;
+  }
+}
+function relatedCard(id, {record,newer,older}) {
+  const pending=record.decision==="pending";
+  const card=node("section","related-card");
+  card.append(node("h3","related-title",pending ? "相关旧记录建议" : "相关记录"));
+  card.append(node("p","related-clue","共同线索「"+record.topic+"」。新记录提到「"+record.newClue+"」，旧记录提到「"+record.oldClue+"」。"));
+  const links=node("div","related-links");
+  if (pending || id===older.id) links.append(recordLink(newer,"查看新记录原文",id));
+  if (pending || id===newer.id) links.append(recordLink(older,"查看旧记录原文",id));
+  card.append(links);
+  if (pending) {
+    const actions=node("div","related-actions");
+    for (const [label,decision] of [["接受","accepted"],["忽略","ignored"]]) {
+      const button=node("button",decision==="accepted" ? "solid" : "subtle-button",label);
+      button.type="button";
+      button.addEventListener("click",()=>void saveRelatedDecision(record,decision,card));
+      actions.append(button);
+    }
+    const status=node("p","related-status");
+    status.setAttribute("role","alert");
+    card.append(actions,status);
+  }
+  return card;
+}
+function messageElement(m, context, originQuery="", related=[]) {
   const {view,params}=routeInfo();
   const marked=context==="chat" && view==="chat" && params.get("id")===m.id;
   const article=node("article","message" + (marked?" located":""));
@@ -164,7 +243,11 @@ function messageElement(m, context, originQuery="") {
   article.append(metadata);
   if (m.text) article.append(richText(m.text));
   if (m.images?.length) article.append(photoGrid(m.images));
-  if (context!=="chat") {
+  if (context==="chat") {
+    const panel=node("div","related-records");
+    panel.append(...related.map(entry=>relatedCard(m.id,entry)));
+    article.append(panel);
+  } else {
     const jump=node("a","jump");
     jump.href=address("chat",{category:m.category,id:m.id,from:context,q:originQuery});
     jump.append(icon("locate"),document.createTextNode("定位到这条消息")); article.append(jump);
@@ -176,11 +259,12 @@ function messageElement(m, context, originQuery="") {
 }
 function appendMessages(list,context) {
   const fragment=document.createDocumentFragment();
+  const byMessage=context==="chat" ? relatedByMessage() : new Map();
   let lastDay="";
   for (const m of list) {
     const label=day.format(dateOf(m));
     if (label!==lastDay) { fragment.append(node("h2","date-separator",label)); lastDay=label; }
-    fragment.append(messageElement(m,context));
+    fragment.append(messageElement(m,context,"",byMessage.get(m.id)));
   }
   $("content").append(fragment);
 }
@@ -230,8 +314,10 @@ function renderPage() {
   backLink("");
   if (view==="chat") {
     syncComposer();
+    const relationSource=params.get("from")==="related" && messages.find(m=>m.id===params.get("source"));
     if (params.get("from")==="search") backLink("返回搜索",address("search",{q:params.get("q")}));
     else if (params.get("from")==="timeline") backLink("返回时间线",address("timeline",{category}));
+    else if (relationSource) backLink("返回原来的记录",address("chat",{category:relationSource.category,id:relationSource.id}));
     else if (category!==HOME) backLink("查看时间线",address("timeline",{category}));
   }
   if (!loaded && view!=="search") {
@@ -283,6 +369,8 @@ async function loadMessages() {
       draftScope = scope;
       draftStore = scope ? await restoreDrafts(scope, data.messages) : null;
     }
+    const records=Array.isArray(data.relatedRecords) ? data.relatedRecords : [];
+    relatedRecords=new Map(records.map(record=>[record.newId,record]));
     messages=data.messages.sort(byDate); loaded=true; refreshRecent();
   } catch (error) {
     $("global-error-text").textContent=error.message || "暂时无法连接。"; $("global-error").hidden=false;
@@ -406,6 +494,7 @@ async function sendMessage(event) {
     const data=await request("/api/messages",{method:"POST",headers,body:form});
     const m=data.message;
     if(m?.id!==draft.id || typeof m.category!=="string" || !m.createdAt) throw new Error("暂时无法确认保存结果，请重试。");
+    if (data.relatedRecord) relatedRecords.set(m.id,data.relatedRecord);
     messages=messages.filter(item=>item.id!==m.id).concat(m).sort(byDate); refreshRecent();
     await store?.remove(initialCategory).catch(() => {});
     releaseDraftPhotos(draft);
