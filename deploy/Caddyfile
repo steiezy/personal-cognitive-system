@@ -1,0 +1,21 @@
+{
+	admin off
+	persist_config off
+	servers {
+		strict_sni_host on
+	}
+}
+
+{$JOURNAL_ORIGIN} {
+	route {
+		@plaintext protocol http
+		respond @plaintext 403
+		basic_auth {
+			owner {$SHIJI_PASSWORD_HASH}
+		}
+		reverse_proxy 127.0.0.1:4783 {
+			header_up -Authorization
+			header_up X-Shiji-Proxy-Token {env.JOURNAL_PROXY_TOKEN}
+		}
+	}
+}
