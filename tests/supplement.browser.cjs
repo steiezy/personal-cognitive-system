@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { spawn, execFileSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const { mkdtemp, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
@@ -23,7 +23,6 @@ const webp = Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEALmk0mk0iIiIiIg
 let browser, server, data, url;
 
 before(async () => {
-  execFileSync(process.execPath, ["build.mjs"], { cwd: project, stdio: "inherit" });
   data = await mkdtemp(path.join(tmpdir(), "shiji-supplement-"));
   server = spawn(process.execPath, ["local.mjs"], {
     cwd: project,
@@ -99,17 +98,23 @@ function statusText(page) {
   return page.locator("#draft-status").textContent();
 }
 
-test("R09 输入边界：空消息、超限与非法图片均有明确反馈，输入可继续编辑", async t => {
+test("R09 输入边界：草稿在超限/格式错误后保留，改正后可实际发送", async t => {
   const page = await mobilePage(t);
   const sendButton = page.getByRole("button", { name: "发送", exact: true });
 
   // 空编辑框无法发送
   assert.equal(await sendButton.isDisabled(), true);
 
+  // 先写下草稿，后续每次被拒绝后都核对原文未丢失
+  const original = "边界检查：原文不能丢。\n第二行也要保留。";
+  await composer(page).fill(original);
+  assert.equal(await composer(page).inputValue(), original);
+
   // 7 张图片
   const seven = Array.from({ length: 7 }, (_, i) => file(`p${i}.png`, "image/png", png));
   await attach(page, seven);
   assert.match(await statusText(page), /6 张照片/);
+  assert.equal(await composer(page).inputValue(), original);
   assert.equal(await page.locator("#draft-images img").count(), 0);
 
   // 超过 8 MiB 的单张图片
@@ -117,23 +122,42 @@ test("R09 输入边界：空消息、超限与非法图片均有明确反馈，�
   big.set(png.subarray(0, 32), 0);
   await attach(page, [file("太大.png", "image/png", big)]);
   assert.match(await statusText(page), /8 MB/);
+  assert.equal(await composer(page).inputValue(), original);
   assert.equal(await page.locator("#draft-images img").count(), 0);
 
   // 超过 20 MiB 的组合
   const sevenMib = Buffer.alloc(7 * 1024 * 1024, 0);
   await attach(page, [file("a.png", "image/png", sevenMib), file("b.png", "image/png", sevenMib), file("c.png", "image/png", sevenMib)]);
   assert.match(await statusText(page), /太大/);
+  assert.equal(await composer(page).inputValue(), original);
   assert.equal(await page.locator("#draft-images img").count(), 0);
 
   // 不支持的格式
   await attach(page, [file("note.txt", "text/plain", Buffer.from("hello"))]);
   assert.match(await statusText(page), /JPG|PNG|WebP|GIF/);
+  assert.equal(await composer(page).inputValue(), original);
   assert.equal(await page.locator("#draft-images img").count(), 0);
 
-  // 原输入可继续编辑：写文字后仍可正常发送
-  await composer(page).fill("边界检查后仍可正常发送。");
-  assert.equal(await composer(page).inputValue(), "边界检查后仍可正常发送。");
+  // 在保留的草稿上继续编辑，然后实际发送
+  const edited = original + " 已修正。";
+  await composer(page).fill(edited);
   assert.equal(await sendButton.isEnabled(), true);
+  const [response] = await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/messages" && res.request().method() === "POST"),
+    sendButton.tap(),
+  ]);
+  assert.ok(response.ok(), await response.text());
+
+  // 核对界面上与保存结果中的原文一致，且没有混入被拒绝的照片
+  const article = page.getByRole("article").filter({ hasText: "边界检查：原文不能丢。" });
+  await article.waitFor();
+  assert.equal(await article.locator(".message-text").textContent(), edited);
+  const listed = await page.request.get(new URL("/api/messages", page.url()).href);
+  assert.ok(listed.ok(), await listed.text());
+  const { messages } = await listed.json();
+  const stored = messages.filter(message => message.text === edited);
+  assert.equal(stored.length, 1);
+  assert.deepEqual(stored[0].images, []);
 });
 
 test("R09 输入边界：有效 PNG、JPEG、GIF、WebP 均可发送并查看", async t => {
