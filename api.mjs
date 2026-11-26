@@ -108,6 +108,7 @@ function publicMessage(row) {
     text: row.text,
     category: row.category,
     createdAt: row.created_at,
+    ...(row.parent_id && { parentId: row.parent_id }),
     images: JSON.parse(row.attachments).map((image, i) => ({
       name: image.name, url: '/api/images/' + row.id + '/' + i
     }))
@@ -125,8 +126,12 @@ async function saveMessage(request, env, owner) {
   const id = field(form, 'id').toLowerCase();
   const text = field(form, 'text').replaceAll('\r\n', '\n');
   const category = field(form, 'category').trim() || '随手聊';
+  const parentId = field(form, 'parentId').toLowerCase() || null;
   const images = form.getAll('images');
   if (!UUID.test(id)) throw new InvalidRequest(400, '消息标识无效，请重新打开输入框。');
+  if (parentId && (!UUID.test(parentId) || parentId === id)) {
+    throw new InvalidRequest(400, '引用的原消息标识无效。');
+  }
   if (!text.trim() && !images.length) throw new InvalidRequest(400, '先写点内容或选择一张图片。');
   if (text.length > 100000) throw new InvalidRequest(413, '消息文字超过 10 万字符。');
   if (category.length > 120) throw new InvalidRequest(400, '大类名称最多 120 个字符。');
@@ -135,12 +140,16 @@ async function saveMessage(request, env, owner) {
   // Reserve the exact input before writing blobs. Retries with the same ID
   // resume this row; simultaneous different inputs cannot replace it.
   await env.DB.prepare(
-    'INSERT INTO messages (owner_id,id,created_at,text,category,attachments) VALUES (?,?,?,?,?,?) ' +
+    'INSERT INTO messages (owner_id,id,created_at,text,category,attachments,parent_id) ' +
+    'SELECT ?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS (' +
+    'SELECT 1 FROM messages WHERE owner_id=? AND id=? AND ready=1) ' +
     'ON CONFLICT(owner_id,id) DO NOTHING'
-  ).bind(owner, id, new Date().toISOString(), text, category, manifest).run();
+  ).bind(owner, id, new Date().toISOString(), text, category, manifest, parentId, parentId, owner, parentId).run();
   const row = await env.DB.prepare('SELECT * FROM messages WHERE owner_id=? AND id=?')
     .bind(owner, id).first();
-  if (row.text.replaceAll('\r\n', '\n') !== text || row.category !== category || row.attachments !== manifest) {
+  if (!row) throw new InvalidRequest(404, '找不到可以引用的原消息。');
+  if (row.text.replaceAll('\r\n', '\n') !== text || row.category !== category ||
+      row.attachments !== manifest || row.parent_id !== parentId) {
     throw new InvalidRequest(409, '这条消息的内容已变化，请作为新消息发送。');
   }
   if (row.ready) return savedMessage(env, owner, row, 200);
@@ -199,7 +208,7 @@ export async function handleApi(request, env) {
       if (pathname === '/api/search' && !query) return json({ messages: [] });
       if (query.length > 2000) throw new InvalidRequest(400, '搜索文字最多 2000 个字符。');
       const rows = await env.DB.prepare(
-        'SELECT id,created_at,text,category,attachments FROM messages WHERE owner_id=? AND ready=1 ORDER BY created_at,id'
+        'SELECT id,created_at,text,category,attachments,parent_id FROM messages WHERE owner_id=? AND ready=1 ORDER BY created_at,id'
       ).bind(owner).all();
       const messages = rows.results.map(publicMessage);
       if (pathname === '/api/search') return json({ messages: rankMessages(messages, query) });

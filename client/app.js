@@ -60,6 +60,7 @@ async function request(path, options) {
 }
 
 let messages = [];
+let messagesById = new Map();
 let relatedRecords = new Map();
 let loaded = false;
 let loading = false;
@@ -71,7 +72,7 @@ let draftStore;
 const drafts = new Map();
 function draftFor(routeCategory) {
   if (!drafts.has(routeCategory)) {
-    drafts.set(routeCategory, {routeCategory, id:uuid(), category:routeCategory, text:"", photos:[], busy:false, status:"", error:false});
+    drafts.set(routeCategory, {routeCategory, id:uuid(), category:routeCategory, text:"", photos:[], parentId:null, busy:false, status:"", error:false});
   }
   return drafts.get(routeCategory);
 }
@@ -152,14 +153,13 @@ function richText(text) {
   return block;
 }
 function relatedByMessage() {
-  const byId=new Map(messages.map(m=>[m.id,m]));
   const byMessage=new Map();
   function add(message, entry) {
     if (!byMessage.has(message.id)) byMessage.set(message.id,[]);
     byMessage.get(message.id).push(entry);
   }
   for (const record of relatedRecords.values()) {
-    const newer=byId.get(record.newId), older=byId.get(record.oldId);
+    const newer=messagesById.get(record.newId), older=messagesById.get(record.oldId);
     if (!newer || !older) continue;
     if (record.decision==="pending" || record.decision==="accepted") add(newer,{record,newer,older});
     if (record.decision==="accepted") add(older,{record,newer,older});
@@ -171,6 +171,21 @@ function recordLink(message, label, sourceId) {
   const source=sourceId===message.id ? null : sourceId;
   link.href=address("chat",{category:message.category,id:message.id,from:source && "related",source});
   return link;
+}
+function referencePreview(message) {
+  const summary=message.text.trim() || message.images.map(image=>image.name).join("、");
+  const stamp=dateOf(message);
+  return summary.slice(0,160)+" · "+day.format(stamp)+" "+time.format(stamp);
+}
+function setDraftParent(parentId) {
+  const draft=currentDraft();
+  if (!loaded || draft.busy) return;
+  if (draft.parentId!==parentId) {
+    draft.parentId=parentId;
+    markEdited(draft);
+    drawDraftReference(draft);
+  }
+  $("message-text").focus({preventScroll:true});
 }
 async function saveRelatedDecision(record, decision, card) {
   const scope=draftScope;
@@ -241,9 +256,20 @@ function messageElement(m, context, originQuery="", related=[]) {
   if (context==="search") metadata.append(document.createTextNode("· "+day.format(dateOf(m))));
   if (marked) metadata.append(node("span","marked","已定位"));
   article.append(metadata);
+  const parent=messagesById.get(m.parentId);
+  if (parent) {
+    const link=recordLink(parent,"查看引用的原文",m.id);
+    link.className="record-reference";
+    link.append(node("span","reference-preview",referencePreview(parent)));
+    article.append(link);
+  }
   if (m.text) article.append(richText(m.text));
   if (m.images?.length) article.append(photoGrid(m.images));
   if (context==="chat") {
+    const continueButton=node("button","continue-record subtle-button","接着记");
+    continueButton.type="button";
+    continueButton.addEventListener("click",()=>setDraftParent(m.id));
+    article.append(continueButton);
     const panel=node("div","related-records");
     panel.append(...related.map(entry=>relatedCard(m.id,entry)));
     article.append(panel);
@@ -314,7 +340,7 @@ function renderPage() {
   backLink("");
   if (view==="chat") {
     syncComposer();
-    const relationSource=params.get("from")==="related" && messages.find(m=>m.id===params.get("source"));
+    const relationSource=params.get("from")==="related" && messagesById.get(params.get("source"));
     if (params.get("from")==="search") backLink("返回搜索",address("search",{q:params.get("q")}));
     else if (params.get("from")==="timeline") backLink("返回时间线",address("timeline",{category}));
     else if (relationSource) backLink("返回原来的记录",address("chat",{category:relationSource.category,id:relationSource.id}));
@@ -371,7 +397,9 @@ async function loadMessages() {
     }
     const records=Array.isArray(data.relatedRecords) ? data.relatedRecords : [];
     relatedRecords=new Map(records.map(record=>[record.newId,record]));
-    messages=data.messages.sort(byDate); loaded=true; refreshRecent();
+    messages=data.messages.sort(byDate);
+    messagesById=new Map(messages.map(message=>[message.id,message]));
+    loaded=true; refreshRecent();
   } catch (error) {
     $("global-error-text").textContent=error.message || "暂时无法连接。"; $("global-error").hidden=false;
   } finally { loading=false; renderPage(); }
@@ -380,7 +408,7 @@ async function loadMessages() {
 const MB=1024*1024;
 const acceptedImages=new Set(["image/jpeg","image/png","image/webp","image/gif"]);
 function hasDraftContent(draft) {
-  return draft.text.length > 0 || draft.photos.length > 0 || draft.category !== draft.routeCategory;
+  return draft.text.length > 0 || draft.photos.length > 0 || draft.category !== draft.routeCategory || Boolean(draft.parentId);
 }
 function previewPhoto(file) {
   return {file, preview:URL.createObjectURL(file)};
@@ -393,12 +421,12 @@ async function restoreDrafts(scope, savedMessages) {
     const store = await openDraftStore(scope, uuid);
     void store.removeExpired().catch(() => {});
     const savedIds = new Set(savedMessages.map(message => message.id));
-    for (const {routeCategory,id,category,text,files,attempted} of await store.getAll()) {
+    for (const {routeCategory,id,category,text,files,attempted,parentId=null} of await store.getAll()) {
       if (savedIds.has(id)) {
         void store.remove(routeCategory).catch(() => {});
         continue;
       }
-      Object.assign(draftFor(routeCategory), {id,category,text,photos:files.map(previewPhoto),attempted});
+      Object.assign(draftFor(routeCategory), {id,category,text,photos:files.map(previewPhoto),attempted,parentId});
     }
     return store;
   } catch {
@@ -417,9 +445,9 @@ function setDraftStatus(draft, message, error=false) {
 }
 async function persistDraft(draft) {
   if (!draftStore) return;
-  const {routeCategory,id,category,text,photos,attempted} = draft;
+  const {routeCategory,id,category,text,photos,attempted,parentId} = draft;
   const save = hasDraftContent(draft)
-    ? draftStore.put({routeCategory,id,category,text,files:photos.map(photo => photo.file),attempted})
+    ? draftStore.put({routeCategory,id,category,text,files:photos.map(photo => photo.file),attempted,parentId})
     : draftStore.remove(routeCategory);
   draft.pendingSave = save;
   const failed = await save.then(() => false, () => true);
@@ -439,6 +467,7 @@ function updateButtons(draft) {
   $("message-text").readOnly=draft.busy || !loaded;
   $("attach").disabled=draft.busy || !loaded;
   $("choose-category").disabled=draft.busy || !loaded;
+  $("cancel-reference").disabled=draft.busy || !loaded;
 }
 function markEdited(draft) {
   if(draft.attempted) { draft.id=uuid(); draft.attempted=false; }
@@ -461,10 +490,15 @@ function drawDraftPhotos(draft) {
     thumb.append(img,remove); return thumb;
   }));
 }
+function drawDraftReference(draft) {
+  const parent=messagesById.get(draft.parentId);
+  $("draft-reference").hidden=!draft.parentId;
+  $("draft-reference-preview").textContent=parent ? referencePreview(parent) : "原消息暂时无法查看";
+}
 function syncComposer() {
   const draft=currentDraft();
   $("message-text").value=draft.text; $("draft-category").textContent=draft.category;
-  renderDraftStatus(draft); drawDraftPhotos(draft); updateButtons(draft);
+  renderDraftStatus(draft); drawDraftPhotos(draft); drawDraftReference(draft); updateButtons(draft);
   requestAnimationFrame(sizeTextarea);
 }
 function addFiles(files) {
@@ -490,13 +524,19 @@ async function sendMessage(event) {
     await persistDraft(draft);
     const form=new FormData();
     form.append("id",draft.id); form.append("category",draft.category); form.append("text",draft.text);
+    if (draft.parentId) form.append("parentId",draft.parentId);
     for(const photo of draft.photos) form.append("images",photo.file,photo.file.name||"照片");
     const data=await request("/api/messages",{method:"POST",headers,body:form});
     const m=data.message;
-    if(m?.id!==draft.id || typeof m.category!=="string" || !m.createdAt) throw new Error("暂时无法确认保存结果，请重试。");
-    if (data.relatedRecord) relatedRecords.set(m.id,data.relatedRecord);
-    messages=messages.filter(item=>item.id!==m.id).concat(m).sort(byDate); refreshRecent();
+    if(m?.id!==draft.id || typeof m.category!=="string" || !m.createdAt || (m.parentId ?? null)!==draft.parentId) {
+      throw new Error("暂时无法确认保存结果，请重试。");
+    }
     await store?.remove(initialCategory).catch(() => {});
+    if (drafts.get(initialCategory)!==draft) return;
+    if (data.relatedRecord) relatedRecords.set(m.id,data.relatedRecord);
+    messages=messages.filter(item=>item.id!==m.id).concat(m).sort(byDate);
+    messagesById.set(m.id,m);
+    refreshRecent();
     releaseDraftPhotos(draft);
     drafts.delete(initialCategory);
     if(routeInfo().view==="chat" && chatCategory()===initialCategory) {
@@ -540,6 +580,7 @@ for(const dialog of document.querySelectorAll("dialog")) dialog.addEventListener
 });
 $("photo-dialog").addEventListener("close",()=>$("full-photo").removeAttribute("src"));
 $("composer").addEventListener("submit",sendMessage);
+$("cancel-reference").addEventListener("click",()=>setDraftParent(null));
 $("attach").addEventListener("click",()=>$("file-picker").click());
 $("file-picker").addEventListener("change",event=>{
   addFiles([...event.target.files]); event.target.value="";
