@@ -115,11 +115,11 @@ async function goCategory(page, name) {
   await page.getByRole("heading", { name, exact: true }).waitFor();
 }
 
-async function idsByText(page) {
+async function rawMessages(page) {
   const response = await page.request.get(new URL("/api/messages", page.url()).href);
   assert.ok(response.ok());
   const { messages } = await response.json();
-  return new Map(messages.map(message => [message.text, message]));
+  return messages;
 }
 
 test("R16 手机宽度接着记：引用可辨认、取消后再选、发送为独立新消息并可回到原文", async t => {
@@ -163,12 +163,13 @@ test("R16 手机宽度接着记：引用可辨认、取消后再选、发送为�
   await sendButton(page).tap();
   await messageWith(page, draftText).waitFor();
 
-  const byText = await idsByText(page);
-  const originalRow = byText.get("原始想法：周末去爬山。");
-  const continuation = byText.get(draftText);
-  assert.ok(originalRow && continuation);
-  assert.equal(continuation.parentId, originalRow.id);
-  assert.equal([...byText.values()].filter(m => m.text === draftText).length, 1);
+  const messages = await rawMessages(page);
+  const originalRow = messages.find(m => m.text === "原始想法：周末去爬山。");
+  const continuations = messages.filter(m => m.text === draftText);
+  assert.ok(originalRow);
+  assert.equal(continuations.length, 1);
+  assert.equal(continuations[0].parentId, originalRow.id);
+  const continuation = continuations[0];
 
   await messageWith(page, draftText).getByRole("link", { name: "查看引用的原文" }).tap();
   const located = page.locator('article.message.located[data-id="' + originalRow.id + '"]');
@@ -191,7 +192,8 @@ test("R17 引用随草稿刷新恢复、切换草稿互不串用、服务已保�
 
   await chooseCategory(page, "笔记");
   await send(page, "原始想法：整理相册。");
-  const originalRow = (await idsByText(page)).get("原始想法：整理相册。");
+  const originalRow = (await rawMessages(page)).find(m => m.text === "原始想法：整理相册。");
+  assert.ok(originalRow);
 
   const draftText = "续记草稿：先按月分组。";
   await composer(page).fill(draftText);
@@ -217,50 +219,57 @@ test("R17 引用随草稿刷新恢复、切换草稿互不串用、服务已保�
   assert.equal(await composer(page).inputValue(), draftText);
   assert.equal(await page.locator("#draft-images img").count(), 1);
 
-  // 模拟服务已保存但客户端未收到结果
-  let deliver = false;
+  // 服务已保存但响应丢失后，实际点重试：只有一条续记且引用正确
+  let dropNext = false;
   let committed = false;
   await page.route("**/api/messages", async route => {
     if (route.request().method() !== "POST") return route.continue();
-    if (deliver) {
+    if (dropNext) {
+      dropNext = false;
       const response = await route.fetch();
       committed = response.ok();
+      await route.abort("connectionreset");
+      return;
     }
-    await route.abort("connectionreset");
+    return route.continue();
   });
-  async function sendWithoutResponse() {
-    await Promise.all([
-      page.waitForEvent("requestfailed", request => request.method() === "POST"),
-      sendButton(page).tap(),
-    ]);
-    await page.locator("#send:enabled").waitFor();
-  }
 
-  // 第一次在到达服务前断开：刷新恢复草稿与引用
-  await sendWithoutResponse();
-  await page.reload();
-  await page.waitForFunction(() => document.getElementById("message-text").readOnly === false);
-  assert.equal(await page.locator("#draft-reference").isHidden(), false);
-  assert.equal(await composer(page).inputValue(), draftText);
-
-  // 第二次服务已保存但响应丢弃：刷新后草稿清除，仅一条续记且引用正确
-  deliver = true;
-  await sendWithoutResponse();
+  // 第一次发送：服务保存成功，但客户端收不到响应
+  dropNext = true;
+  await Promise.all([
+    page.waitForEvent("requestfailed", request => request.method() === "POST"),
+    sendButton(page).tap(),
+  ]);
+  await page.locator("#send:enabled").waitFor();
   assert.equal(committed, true);
-  await page.reload();
-  await page.waitForFunction(() => document.getElementById("message-text").readOnly === false);
+
+  // 服务端已保存且只有一条，引用正确；客户端草稿仍在
+  let saved = (await rawMessages(page)).filter(m => m.text === draftText);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].parentId, originalRow.id);
+  assert.equal(await composer(page).inputValue(), draftText);
+  assert.equal(await page.locator("#draft-reference").isHidden(), false);
+
+  // 实际点重试（不刷新）：读回已保存结果，仍只有一条且引用正确
+  const [retryResponse] = await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/messages" && res.request().method() === "POST"),
+    sendButton(page).tap(),
+  ]);
+  assert.ok(retryResponse.ok(), await retryResponse.text());
+  await messageWith(page, draftText).waitFor();
   await page.unroute("**/api/messages");
   assert.equal(await page.locator("#draft-reference").isHidden(), true);
   assert.equal(await composer(page).inputValue(), "");
 
-  const byText = await idsByText(page);
-  const matches = [...byText.values()].filter(m => m.text === draftText);
-  assert.equal(matches.length, 1);
-  assert.equal(matches[0].parentId, originalRow.id);
+  saved = (await rawMessages(page)).filter(m => m.text === draftText);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].parentId, originalRow.id);
 
   // 普通发送仍可用（不带引用）
   await composer(page).fill("普通发送的一条消息。");
   await sendButton(page).tap();
   await messageWith(page, "普通发送的一条消息。").waitFor();
-  assert.equal((await idsByText(page)).get("普通发送的一条消息。").parentId, undefined);
+  const normal = (await rawMessages(page)).filter(m => m.text === "普通发送的一条消息。");
+  assert.equal(normal.length, 1);
+  assert.equal(normal[0].parentId, undefined);
 });
