@@ -1,0 +1,16 @@
+[Unit]
+Description=Shiji private journal
+
+[Service]
+User=shiji
+WorkingDirectory=/opt/shiji
+StateDirectory=shiji
+StateDirectoryMode=0700
+Environment=JOURNAL_DATA=/var/lib/shiji
+EnvironmentFile=/etc/shiji/private.env
+ExecStart=/usr/bin/env node local.mjs --private
+Restart=on-failure
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
