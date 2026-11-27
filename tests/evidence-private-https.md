@@ -21,8 +21,8 @@ node tests/private-https.mjs
 
 ## 与产品配置的差别（仅测试）
 
-- 产品 `deploy/Caddyfile` 用 `{$JOURNAL_ORIGIN}` 自动 HTTPS；测试用同一站点指令，但显式 `tls <临时证书>`，并加 `bind 127.0.0.1` 与 `auto_https disable_redirects`（避免占用/申请 80/443）。
-- `strict_sni_host`、`basic_auth`、`reverse_proxy`（`header_up -Authorization`、`header_up X-Shiji-Proxy-Token`）与产品一致。
+- 临时 Caddyfile **直接读 `deploy/Caddyfile` 派生**：脚本读取产品文件后只注入三行——站点的 `bind 127.0.0.1`、`tls <临时证书> <临时私钥>`，以及全局的 `auto_https disable_redirects`（避免占用/申请 80/443）。
+- 其余指令保持产品原样：`strict_sni_host on`、`basic_auth { owner {$SHIJI_PASSWORD_HASH} }`、`reverse_proxy 127.0.0.1:4783`（`header_up -Authorization`、`header_up X-Shiji-Proxy-Token {env.JOURNAL_PROXY_TOKEN}`）。派生后脚本会校验这些指令仍在，否则报错退出。
 
 ## 结果（15/15 通过）
 

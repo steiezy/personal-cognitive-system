@@ -74,31 +74,22 @@ const ca = readFileSync(caPem);
 const passwordHash = run(caddy, ['hash-password', '--algorithm', 'bcrypt'], { input: password }).trim();
 const token = randomBytes(32).toString('hex');
 
-writeFileSync(caddyfile, `{
-\tadmin off
-\tpersist_config off
-\tauto_https disable_redirects
-\tservers {
-\t\tstrict_sni_host on
-\t}
+// 直接从产品的 deploy/Caddyfile 派生临时配置：只注入临时 TLS、环回绑定和关闭 80 重定向，
+// 其余指令（strict_sni_host、basic_auth、reverse_proxy 头处理）保持产品原样。
+const productCaddyfile = readFileSync(path.join(worktree, 'deploy', 'Caddyfile'), 'utf8').replace(/\r\n/g, '\n');
+let testConfig = productCaddyfile.replace('\tpersist_config off\n', () => '\tpersist_config off\n\tauto_https disable_redirects\n');
+testConfig = testConfig.replace('{$JOURNAL_ORIGIN} {\n', () => `{$JOURNAL_ORIGIN} {\n\tbind 127.0.0.1\n\ttls ${serverPem} ${serverKey}\n`);
+if (testConfig === productCaddyfile ||
+    !testConfig.includes('auto_https disable_redirects') ||
+    !testConfig.includes('\tbind 127.0.0.1\n') ||
+    !testConfig.includes('\ttls ') ||
+    !testConfig.includes('strict_sni_host on') ||
+    !testConfig.includes('basic_auth {') ||
+    !testConfig.includes('header_up X-Shiji-Proxy-Token')) {
+  throw new Error('无法从 deploy/Caddyfile 派生测试配置');
 }
-
-{$JOURNAL_ORIGIN} {
-\tbind 127.0.0.1
-\ttls ${serverPem} ${serverKey}
-\troute {
-\t\t@plaintext protocol http
-\t\trespond @plaintext 403
-\t\tbasic_auth {
-\t\t\towner {$SHIJI_PASSWORD_HASH}
-\t\t}
-\t\treverse_proxy 127.0.0.1:${upstreamPort} {
-\t\t\theader_up -Authorization
-\t\t\theader_up X-Shiji-Proxy-Token {env.JOURNAL_PROXY_TOKEN}
-\t\t}
-\t}
-}
-`);
+writeFileSync(caddyfile, testConfig);
+console.log('测试 Caddyfile 由 deploy/Caddyfile 派生：仅注入 bind/tls/auto_https disable_redirects。');
 
 const caddyEnv = { ...process.env, JOURNAL_ORIGIN: origin, SHIJI_PASSWORD_HASH: passwordHash, JOURNAL_PROXY_TOKEN: token };
 const nodeEnv = { ...process.env, JOURNAL_ORIGIN: origin, JOURNAL_PROXY_TOKEN: token, JOURNAL_DATA: dataDir, PORT: String(upstreamPort) };
