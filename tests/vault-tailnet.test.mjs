@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -93,6 +94,21 @@ function socketRequest(socket, { method = 'GET', route = '/api/messages', header
     req.on('error', reject);
     if (body) req.write(body);
     req.end();
+  });
+}
+
+function rawRequest(socket, head) {
+  return new Promise((resolve, reject) => {
+    const client = net.connect(socket);
+    let data = Buffer.alloc(0);
+    client.once('connect', () => client.write(head));
+    client.on('data', chunk => { data = Buffer.concat([data, chunk]); });
+    client.once('end', () => {
+      const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(data.toString('latin1'))?.[1]);
+      resolve({ status, body: data });
+    });
+    client.once('error', reject);
+    client.setTimeout(5000, () => client.destroy(new Error('raw request timeout')));
   });
 }
 
@@ -250,4 +266,96 @@ test('R32 信任边界：固定 Host、Origin、代理凭据与单一登录标�
   assert.equal(fetched.status, 200);
   assert.deepEqual(fetched.body, png);
   assert.equal((await socketRequest(socket, { route: imageUrl })).status, 403);
+});
+
+test('R32 Tailscale Serve Unix socket 转发：localhost + 单一 X-Forwarded-Host 才通过', { skip: !linux && 'Tailscale 模式仅支持 Linux', timeout: 60000 }, async t => {
+  const root = await tempRoot();
+  const vault = path.join(root, 'vault');
+  const socket = path.join(root, 'run', 'serve.sock');
+  await mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });
+  const env = {
+    PATH: process.env.PATH,
+    JOURNAL_ORIGIN: 'https://journal.test',
+    JOURNAL_TAILSCALE_LOGIN: 'owner@example.com',
+    JOURNAL_VAULT: vault,
+    JOURNAL_SOCKET: socket
+  };
+  const server = startTailnet({ env, root });
+  t.after(async () => {
+    await server.stop().catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  await server.ready;
+
+  const login = 'owner@example.com';
+  const host = 'journal.test';
+  const origin = 'https://journal.test';
+  // Tailscale Serve 1.106.4 经 Unix socket 转发时的实际形态。
+  const forward = extra => ({
+    host: 'localhost', 'x-forwarded-host': host, 'tailscale-user-login': login, ...extra
+  });
+
+  // 所有者页面、接口与静态资源可通过该形态读取。
+  const page = await socketRequest(socket, { route: '/', headers: forward() });
+  assert.equal(page.status, 200);
+  assert.match(page.headers['content-type'], /^text\/html\b/);
+  const asset = /(?:src|href)="(\/[^"]+\.(?:js|css))"/.exec(page.body.toString('utf8'))?.[1];
+  assert.ok(asset, '页面应引用静态资源');
+  const staticAsset = await socketRequest(socket, { route: asset, headers: forward() });
+  assert.equal(staticAsset.status, 200);
+  assert.equal((await socketRequest(socket, { headers: forward() })).status, 200);
+
+  // 缺失、错误、重复的转发域名都被拒绝。
+  assert.equal((await socketRequest(socket, {
+    route: '/', headers: { host: 'localhost', 'tailscale-user-login': login }
+  })).status, 403);
+  assert.equal((await socketRequest(socket, {
+    route: '/', headers: { host: 'localhost', 'x-forwarded-host': 'evil.test', 'tailscale-user-login': login }
+  })).status, 403);
+  assert.equal((await socketRequest(socket, {
+    route: '/', headers: { host: 'localhost', 'x-forwarded-host': [host, 'evil.test'], 'tailscale-user-login': login }
+  })).status, 403);
+  // 重复 Host 头不能借 localhost 绕过。
+  const duplicateHost = await rawRequest(socket,
+    `GET / HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\nX-Forwarded-Host: ${host}\r\n` +
+    `tailscale-user-login: ${login}\r\nConnection: close\r\n\r\n`);
+  assert.equal(duplicateHost.status, 403);
+
+  // 身份仍只接受 Serve 传入的单一登录名。
+  for (const headers of [
+    { host: 'localhost', 'x-forwarded-host': host },
+    { host: 'localhost', 'x-forwarded-host': host, 'tailscale-user-login': 'other@example.com' },
+    { host: 'localhost', 'x-forwarded-host': host, 'tailscale-user-login': [login, login] },
+    { host: 'localhost', 'x-forwarded-host': host, 'tailscale-user-login': 'other@example.com', 'x-forwarded-user': login }
+  ]) {
+    assert.equal((await socketRequest(socket, { route: '/', headers })).status, 403, JSON.stringify(headers));
+  }
+
+  // 写入仍需固定 Origin；图片写入与读回走同一转发形态。
+  const form = () => multipart({ id: randomUUID(), category: '随手聊', text: 'Serve 转发写入。' });
+  const write = headers => {
+    const { type, body } = form();
+    return socketRequest(socket, { method: 'POST', route: '/api/messages', headers, body, contentType: type });
+  };
+  assert.equal((await write(forward())).status, 403);
+  assert.equal((await write(forward({ origin: 'https://evil.test' }))).status, 403);
+  assert.equal((await write(forward({ origin: 'http://journal.test' }))).status, 403);
+  const created = await write(forward({ origin }));
+  assert.equal(created.status, 201, created.body.toString());
+
+  const imageId = randomUUID();
+  const image = multipart({ id: imageId, category: '随手聊', text: '转发原图。' },
+    [{ field: 'images', name: 'serve.png', type: 'image/png', buffer: png }]);
+  const uploaded = await socketRequest(socket, {
+    method: 'POST', route: '/api/messages', headers: forward({ origin }), body: image.body, contentType: image.type
+  });
+  assert.equal(uploaded.status, 201, uploaded.body.toString());
+  const imageUrl = JSON.parse(uploaded.body).message.images[0].url;
+  const fetched = await socketRequest(socket, { route: imageUrl, headers: forward() });
+  assert.equal(fetched.status, 200);
+  assert.deepEqual(fetched.body, png);
+  assert.equal((await socketRequest(socket, { route: imageUrl })).status, 403);
+
+  // 直接对后端的原域名 Host 仍可用（回归）。
+  assert.equal((await socketRequest(socket, { headers: { host, 'tailscale-user-login': login } })).status, 200);
 });

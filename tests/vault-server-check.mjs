@@ -11,6 +11,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -85,6 +86,21 @@ function socketRequest(socket, { method = 'GET', route = '/api/messages', header
     req.on('error', reject);
     if (body) req.write(body);
     req.end();
+  });
+}
+
+function rawRequest(socket, head) {
+  return new Promise((resolve, reject) => {
+    const client = net.connect(socket);
+    let data = Buffer.alloc(0);
+    client.once('connect', () => client.write(head));
+    client.on('data', chunk => { data = Buffer.concat([data, chunk]); });
+    client.once('end', () => {
+      const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(data.toString('latin1'))?.[1]);
+      resolve({ status, body: data });
+    });
+    client.once('error', reject);
+    client.setTimeout(5000, () => client.destroy(new Error('raw request timeout')));
   });
 }
 
@@ -191,6 +207,55 @@ const checks = {
     assert.equal(image.status, 200);
     assert.deepEqual(image.body, png);
     assert.equal((await socketRequest(socket, { route: message.images[0].url })).status, 403);
+  }),
+  'r32-serve-forward': () => check('r32 Serve Unix socket 转发：localhost + 单一 X-Forwarded-Host', async () => {
+    const forward = extra => ({ host: 'localhost', 'x-forwarded-host': envHost, 'tailscale-user-login': login, ...extra });
+    const page = await socketRequest(socket, { route: '/', headers: forward() });
+    assert.equal(page.status, 200);
+    assert.match(page.headers['content-type'], /^text\/html\b/);
+    assert.equal((await socketRequest(socket, { headers: forward() })).status, 200);
+
+    // 缺失、错误、重复的转发域名被拒绝；重复 Host 不能借 localhost 绕过。
+    assert.equal((await socketRequest(socket, { route: '/', headers: { host: 'localhost', 'tailscale-user-login': login } })).status, 403);
+    assert.equal((await socketRequest(socket, { route: '/', headers: forward({ 'x-forwarded-host': 'evil.example' }) })).status, 403);
+    assert.equal((await socketRequest(socket, {
+      route: '/', headers: forward({ 'x-forwarded-host': [envHost, 'evil.example'] })
+    })).status, 403);
+    const duplicateHost = await rawRequest(socket,
+      `GET / HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\nX-Forwarded-Host: ${envHost}\r\n` +
+      `tailscale-user-login: ${login}\r\nConnection: close\r\n\r\n`);
+    assert.equal(duplicateHost.status, 403);
+
+    // 身份只认 Serve 传入的单一登录名。
+    for (const headers of [
+      { host: 'localhost', 'x-forwarded-host': envHost },
+      forward({ 'tailscale-user-login': 'someone@example.com' }),
+      forward({ 'tailscale-user-login': [login, login] }),
+      forward({ 'tailscale-user-login': 'someone@example.com', 'x-forwarded-user': login })
+    ]) {
+      assert.equal((await socketRequest(socket, { route: '/', headers })).status, 403, JSON.stringify(headers));
+    }
+
+    // 写入仍需固定 Origin；图片读写走同一转发形态。
+    const form = () => multipart({ id: randomUUID(), category: '随手聊', text: 'Serve 转发写入。' });
+    const write = headers => {
+      const { type, body } = form();
+      return socketRequest(socket, { method: 'POST', route: '/api/messages', headers, body, contentType: type });
+    };
+    assert.equal((await write(forward())).status, 403);
+    assert.equal((await write(forward({ origin: 'https://evil.example' }))).status, 403);
+    assert.equal((await write(forward({ origin }))).status, 201);
+    const image = multipart({ id: randomUUID(), category: '随手聊', text: '转发原图。' },
+      [{ field: 'images', name: 'serve.png', type: 'image/png', buffer: png }]);
+    const uploaded = await socketRequest(socket, {
+      method: 'POST', route: '/api/messages', headers: forward({ origin }), body: image.body, contentType: image.type
+    });
+    assert.equal(uploaded.status, 201, uploaded.body.toString());
+    const imageUrl = JSON.parse(uploaded.body).message.images[0].url;
+    const fetched = await socketRequest(socket, { route: imageUrl, headers: forward() });
+    assert.equal(fetched.status, 200);
+    assert.deepEqual(fetched.body, png);
+    assert.equal((await socketRequest(socket, { route: imageUrl })).status, 403);
   }),
   'r33-socket': () => check('r33 Node 只监听 Unix socket，socket 不对其他用户开放', async () => {
     const pid = await servicePid();
