@@ -139,7 +139,16 @@ const server = http.createServer(async (incoming,outgoing) => {
   const host = incoming.headers.host;
   const readOnly = ["HEAD", "GET"].includes(incoming.method);
   if (httpsSite) {
-    if (!httpsSite.hosts.includes(host?.toLowerCase()) ||
+    let siteHost = host?.toLowerCase();
+    if (tailscaleSite && siteHost === "localhost") {
+      // Tailscale Serve uses localhost for the Unix socket backend.
+      const hosts = incoming.headersDistinct.host;
+      const forwardedHosts = incoming.headersDistinct["x-forwarded-host"];
+      siteHost = hosts?.length === 1 && forwardedHosts?.length === 1
+        ? forwardedHosts[0].toLowerCase()
+        : undefined;
+    }
+    if (!httpsSite.hosts.includes(siteHost) ||
         (!readOnly && incoming.headers.origin !== httpsSite.origin)) {
       outgoing.writeHead(403).end(); return;
     }
