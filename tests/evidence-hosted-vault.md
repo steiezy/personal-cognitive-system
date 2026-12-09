@@ -47,15 +47,14 @@ socket `~/.local/share/shiji/qa-run/serve.sock`；vault `~/.local/share/shiji/qa
     正常停止/启动后同一 socket 与原数据可读；`SIGKILL` 后 systemd 在原路径恢复监听且数据仍可读；
     同一路径启动第二实例失败而第一实例仍可访问。
 
-## 3. 阻塞
+## 3. 阻塞与限制
 
-- **真实 Tailscale Serve 与 H01**：服务器 `tailscale serve status` 为 `No serve config`，
-  `tailscale status --json` 的 `CertDomains` 为 `None`；本机执行
-  `tailscale cert home-server.tail8e4b94.ts.net` 返回 `500 ... your Tailscale account does not support getting TLS certs`，
-  `https://home-server.tail8e4b94.ts.net/` 连接被拒（curl code 000）。账号不支持为 ts.net 设备签发 HTTPS 证书，
-  因此无法启用真实 Serve，也无法提供手机可访问的 HTTPS 地址。
-- **手机真机**：tailnet 中的 `iphone183` 处于离线（last seen 2d ago），本轮无手机蜂窝网络真机可用。
-- 因此 R32 中「真实 Serve 验证所有者访问与身份不可伪造」的部分、H01 均记为阻塞；Node/socket 侧边界已单独验证。
+- **手机真机**：H01 需要手机经蜂窝网络打开真实入口、发送带图和链接的消息，再由电脑检索定位。
+  本轮未操作手机真机，只从本机完成只读检查，故 H01 仍阻塞。
+- **正式入口的私人内容**：为保护私人记录，未对正式库调用消息、课程或原图接口，也未写入正式库。
+  图片读写与写入边界改在隔离 QA 实例上按相同 Serve 转发格式验证。
+- **首次启用 Serve 时的阻塞（已解除）**：最初账号无法为 ts.net 设备签发 HTTPS 证书且无 Serve 配置；
+  用户启用后，入口可用，修复 `e9794a5` 解决了首次 403。
 
 ## 4. 观察（未判失败）
 
@@ -64,3 +63,21 @@ socket `~/.local/share/shiji/qa-run/serve.sock`；vault `~/.local/share/shiji/qa
   Obsidian 属性可解析，产品读写与图片字节均正常；仅影响直接阅读原始 frontmatter 的观感。
 - 首次基线运行时 Windows 动态端口（1024–15000）随机落到 undici 保留端口，出现 2 个 `bad port` 失败；
   重跑即通过。属测试环境端口分配噪声，与产品无关。
+
+## 5. 修复复验（产品 `e9794a5`，测试 `0e3e866`）
+
+- **问题与修复**：Tailscale Serve 1.106.4 经 Unix socket 转发时把 `Host` 设为 `localhost`，原域名放在
+  `X-Forwarded-Host`。旧逻辑只比对 `Host`，真实入口首次访问 403。`e9794a5` 仅在 `Host=localhost` 时改用
+  单一 `X-Forwarded-Host` 作为站点域名，并要求 `Host` 与 `X-Forwarded-Host` 各恰好一条。
+- **隔离 QA 实例**（`shiji-qa.service`，`qa.env`，`qa-vault`，发布目录 `releases/e9794a57199c3b9c`）：
+  - `vault-tailnet.test.mjs` 3/3：新增 Serve 转发用例覆盖 localhost + 单一转发域名通过，缺失/错误/重复
+    转发域名拒绝，重复 Host 头不能绕过，缺失/不同/重复身份拒绝，写入仍要求固定 Origin，图片读写正常，
+    直接使用原域名 Host 的旧行为保持。
+  - `vault-server-check.mjs` 11/11：在真实 QA 服务上复跑上述转发格式与身份/来源边界，并保留 R33
+    （仅 Unix socket、权限、正常启停、`SIGKILL` 恢复、第二实例失败）。
+- **本机经真实 Serve 只读检查**（`node tests/serve-live-check.mjs --origin <入口>`）6/6：
+  首页 200、`/api/health` 就绪、静态资源 200；伪造 `tailscale-user-login` 请求仍以所有者身份返回 200
+  （Serve 覆盖客户端身份，不能越权），健康接口同样；`http://` 入口不可用。未访问消息、课程或原图。
+- **回归**：本机 51 个用例通过（35 服务端/搜索 + 16 浏览器；3 个 Linux 用例在 Windows 跳过）；
+  真实 Caddy HTTPS 15/15 通过。`R27–R31`、`R33` 证据保留，未发现新缺陷。
+- **仍未验证**：手机真机（H01）、正式入口的原图与写入（隐私与数据保护原因，改在隔离实例验证）。
