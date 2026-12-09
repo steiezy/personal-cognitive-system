@@ -4,9 +4,10 @@
   "private": true,
   "scripts": {
     "test": "npm run test:api && npm run test:browser",
-    "test:api": "npm --prefix .. run build && node --test local.test.mjs search.test.mjs supplement.test.mjs related.test.mjs continue.test.mjs course.test.mjs private.test.mjs",
-    "test:browser": "npm --prefix .. run build && node --test browser.cjs supplement.browser.cjs related.browser.cjs continue.browser.cjs course.browser.cjs",
-    "test:private-https": "node private-https.mjs"
+    "test:api": "npm --prefix .. run build && node --test local.test.mjs search.test.mjs supplement.test.mjs related.test.mjs continue.test.mjs course.test.mjs private.test.mjs vault.test.mjs vault-tailnet.test.mjs",
+    "test:browser": "npm --prefix .. run build && node --test browser.cjs supplement.browser.cjs related.browser.cjs continue.browser.cjs course.browser.cjs vault.browser.cjs",
+    "test:private-https": "node private-https.mjs",
+    "test:server": "node vault-server-check.mjs"
   },
   "engines": {
     "node": ">=22.13"
