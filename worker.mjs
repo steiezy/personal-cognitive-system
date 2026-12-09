@@ -6,8 +6,11 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/api/health" && request.method === "GET") {
       try {
-        await env.DB.prepare("SELECT id FROM messages LIMIT 0").all();
-        await env.BUCKET.get("_readiness");
+        if (env.JOURNAL) await env.JOURNAL.checkReady();
+        else {
+          await env.DB.prepare("SELECT id FROM messages LIMIT 0").all();
+          await env.BUCKET.get("_readiness");
+        }
         return Response.json({ready:true},{headers:{"Cache-Control":"no-store"}});
       } catch {
         return Response.json({ready:false},{status:503,headers:{"Cache-Control":"no-store"}});

@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Readable } from "node:stream";
 import worker from "./dist/server/index.js";
+import { openVault } from "./vault.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const proxyHeader = "x-shiji-proxy-token";
@@ -87,46 +88,52 @@ const privateSite = privateMode ? privateConfig(process.env) : null;
 const tailscaleSite = tailscaleMode ? await tailscaleConfig(process.env) : null;
 const httpsSite = privateSite ?? tailscaleSite;
 const data = process.env.JOURNAL_DATA || path.join(here, "data");
-await mkdir(data, {recursive: true});
-const sqlite = new DatabaseSync(path.join(data, "journal.sqlite"));
-sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-const migrations = ["0000_journal.sql", "0001_related_records.sql", "0002_continue_record.sql", "0003_course_chapters.sql"];
-for (const [index, filename] of migrations.entries()) {
-  const version = index + 1;
-  if (sqlite.prepare("PRAGMA user_version").get().user_version >= version) continue;
-  const migration = await readFile(path.join(here, "drizzle", filename), "utf8");
-  sqlite.exec("BEGIN IMMEDIATE");
-  try {
-    if (sqlite.prepare("PRAGMA user_version").get().user_version < version) {
-      sqlite.exec(migration);
-      sqlite.exec("PRAGMA user_version = " + version);
-    }
-    sqlite.exec("COMMIT");
-  } catch (error) { sqlite.exec("ROLLBACK"); throw error; }
-}
-const DB = {
-  prepare(sql) {
-    const statement = sqlite.prepare(sql);
-    return {all: () => ({results:statement.all()}), bind(...args) {
-      return {run: () => statement.run(...args), first: () => statement.get(...args), all: () => ({results:statement.all(...args)})};
-    }};
-  }
-};
-const BUCKET = {
-  async put(key, body) {
-    const target = path.join(data, "images", key);
-    await mkdir(path.dirname(target), {recursive:true});
-    const temp = target + "." + crypto.randomUUID() + ".tmp";
+async function openSqlite(data) {
+  await mkdir(data, {recursive: true});
+  const sqlite = new DatabaseSync(path.join(data, "journal.sqlite"));
+  sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+  const migrations = ["0000_journal.sql", "0001_related_records.sql", "0002_continue_record.sql", "0003_course_chapters.sql"];
+  for (const [index, filename] of migrations.entries()) {
+    const version = index + 1;
+    if (sqlite.prepare("PRAGMA user_version").get().user_version >= version) continue;
+    const migration = await readFile(path.join(here, "drizzle", filename), "utf8");
+    sqlite.exec("BEGIN IMMEDIATE");
     try {
-      await writeFile(temp, Buffer.from(await new Response(body).arrayBuffer()), {flag:"wx"});
-      await rename(temp, target);
-    } finally { await rm(temp,{force:true}); }
-  },
-  async get(key) {
-    try { return {body:await readFile(path.join(data,"images",key))}; }
-    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+      if (sqlite.prepare("PRAGMA user_version").get().user_version < version) {
+        sqlite.exec(migration);
+        sqlite.exec("PRAGMA user_version = " + version);
+      }
+      sqlite.exec("COMMIT");
+    } catch (error) { sqlite.exec("ROLLBACK"); throw error; }
   }
-};
+  const DB = {
+    prepare(sql) {
+      const statement = sqlite.prepare(sql);
+      return {all: () => ({results:statement.all()}), bind(...args) {
+        return {run: () => statement.run(...args), first: () => statement.get(...args), all: () => ({results:statement.all(...args)})};
+      }};
+    }
+  };
+  const BUCKET = {
+    async put(key, body) {
+      const target = path.join(data, "images", key);
+      await mkdir(path.dirname(target), {recursive:true});
+      const temp = target + "." + crypto.randomUUID() + ".tmp";
+      try {
+        await writeFile(temp, Buffer.from(await new Response(body).arrayBuffer()), {flag:"wx"});
+        await rename(temp, target);
+      } finally { await rm(temp,{force:true}); }
+    },
+    async get(key) {
+      try { return {body:await readFile(path.join(data,"images",key))}; }
+      catch (error) { if (error.code === "ENOENT") return null; throw error; }
+    }
+  };
+  return { DB, BUCKET, close: () => sqlite.close() };
+}
+const env = process.env.JOURNAL_VAULT === undefined
+  ? await openSqlite(data)
+  : { JOURNAL: await openVault(process.env.JOURNAL_VAULT) };
 const port = Number(process.env.PORT || 4783);
 const server = http.createServer(async (incoming,outgoing) => {
   const host = incoming.headers.host;
@@ -166,7 +173,7 @@ const server = http.createServer(async (incoming,outgoing) => {
       options.body = Readable.toWeb(incoming); options.duplex = "half";
     }
     const origin = httpsSite?.origin ?? "http://" + host;
-    const response = await worker.fetch(new Request(origin + incoming.url, options), {DB,BUCKET});
+    const response = await worker.fetch(new Request(origin + incoming.url, options), env);
     if (httpsSite) response.headers.set("Cache-Control", "private, no-store");
     outgoing.writeHead(response.status, Object.fromEntries(response.headers));
     if (response.body) Readable.fromWeb(response.body).pipe(outgoing); else outgoing.end();
@@ -180,6 +187,6 @@ if (tailscaleSite) {
   if (recoverSocket) await recoverStaleSocket(tailscaleSite.socket);
   server.listen(tailscaleSite.socket, ready);
 } else server.listen(port, "127.0.0.1", ready);
-const close = () => server.close(() => sqlite.close());
+const close = () => server.close(() => env.close?.());
 process.once("SIGTERM", close);
 if (tailscaleSite) process.once("SIGINT", close);
