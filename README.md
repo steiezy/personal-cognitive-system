@@ -133,6 +133,6 @@ npm start
 | 基于原话的对话与学习 | 从记录继续提问。回答引用原消息，证据不足时明确指出缺什么。 | 待开发 |
 | 历史材料与知识网络 | 导入历史笔记时保留原分类和来源，能审核重复、补充及冲突建议，沿已确认的关系回看观点变化。 | 待开发 |
 
-Codex 在[开发工单](docs/tasks/)中写方案与验收条件，Claude Code 在开发分支实现。Orca「测试负责人」独立验证送测提交，在[验收单](tests/README.md)记录证据并提 PR，Codex 审查后合并。
+Codex 在[开发工单](docs/tasks/)中写方案与验收条件。Claude Code 实现后直接派给 Orca「测试负责人」，两者对接修复与复测。Orca 在[验收单](tests/README.md)记录证据并提 PR，Codex 审查后合并。
 
 开发从 `client/` 的界面与路由开始。`worker.mjs` 处理请求，`api.mjs` 保存原消息与附件，`search.mjs` 排序检索结果并匹配正文线索，`related.mjs` 读写关联关系。`local.mjs` 在本机运行同一套服务，SQLite 结构在 `drizzle/`。测试代码、测试依赖和验收记录统一放在 `tests/`。
