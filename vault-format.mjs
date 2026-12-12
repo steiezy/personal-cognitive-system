@@ -4,6 +4,7 @@ import { MAX_IMAGES } from './images.mjs';
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const noteLink = /^\[\[(?:(records|courses|chapters)\/)?([0-9a-f-]+)(?:\.md)?(?:[#|][^\]\r\n]*)?\]\]$/i;
+const sourceLink = /^\[\[records\/([0-9a-f-]+)(?:\.md)?(?:[#|][^\]\r\n]*)?\]\]$/i;
 const imageLink = /^\[\[attachments\/([0-9a-f]{64})\.(png|jpg|gif|webp)(?:\|[^\]\r\n]*)?\]\]$/;
 const extensions = {
   'image/png': 'png',
@@ -109,6 +110,48 @@ export function readChapter(id, note) {
     throw new Error('Invalid vault chapter properties');
   }
   return chapter;
+}
+
+export function readConclusionVersion(revisionId, note) {
+  const { properties, body } = note;
+  const conclusion = properties.get('conclusion_id');
+  const version = properties.get('version');
+  const createdAt = properties.get('created_at');
+  const sourceNode = properties.get('sources');
+  const values = sourceNode == null ? []
+    : Array.isArray(sourceNode.items) ? sourceNode.items.map(item => item?.value) : [sourceNode.value];
+  if (typeof conclusion !== 'string' || !UUID.test(conclusion)) {
+    throw new Error('Invalid vault conclusion id');
+  }
+  if (!Number.isSafeInteger(version) || version < 1) throw new Error('Invalid vault conclusion version');
+  if (typeof createdAt !== 'string' || !Number.isFinite(Date.parse(createdAt))) {
+    throw new Error('Invalid vault conclusion date');
+  }
+  const sourceIds = [];
+  for (const value of values) {
+    const link = typeof value === 'string' && value.match(sourceLink);
+    if (!link || !UUID.test(link[1])) throw new Error('Invalid vault conclusion source');
+    const source = link[1].toLowerCase();
+    if (!sourceIds.includes(source)) sourceIds.push(source);
+  }
+  if (!sourceIds.length || sourceIds.length > 100) throw new Error('Invalid vault conclusion sources');
+  return {
+    conclusionId: conclusion.toLowerCase(),
+    revisionId,
+    version,
+    createdAt: new Date(createdAt).toISOString(),
+    text: body.replaceAll('\r\n', '\n'),
+    sourceIds
+  };
+}
+
+export function conclusionVersionProperties({ conclusionId, version, createdAt, sourceIds }) {
+  return {
+    created_at: createdAt,
+    conclusion_id: conclusionId,
+    version,
+    sources: sourceIds.map(source => wikiLink('records', source))
+  };
 }
 
 export function readRelation(newId, properties) {

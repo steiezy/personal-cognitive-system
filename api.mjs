@@ -143,6 +143,64 @@ async function serveImage(journal, id, position) {
   } });
 }
 
+function conclusionsSupported(journal) {
+  return typeof journal.listConclusions === 'function' &&
+    typeof journal.getConclusion === 'function' &&
+    typeof journal.saveConclusionRevision === 'function';
+}
+
+function requireConclusions(journal) {
+  if (!conclusionsSupported(journal)) throw new InvalidRequest(404, '当前模式暂不支持结论。');
+}
+
+async function listConclusions(journal) {
+  requireConclusions(journal);
+  return json({ conclusions: await journal.listConclusions() });
+}
+
+async function getConclusion(journal, conclusionId) {
+  requireConclusions(journal);
+  const conclusion = UUID.test(conclusionId)
+    ? await journal.getConclusion(conclusionId.toLowerCase())
+    : null;
+  if (!conclusion) throw new InvalidRequest(404, '找不到这条结论。');
+  return json(conclusion);
+}
+
+async function saveConclusionRevision(request, journal, conclusionId) {
+  requireConclusions(journal);
+  const data = await request.json().catch(() => null);
+  const revisionId = typeof data?.revisionId === 'string' ? data.revisionId.toLowerCase() : '';
+  const baseVersion = data?.baseVersion;
+  const text = typeof data?.text === 'string' ? data.text.replaceAll('\r\n', '\n') : '';
+  const rawSources = Array.isArray(data?.sourceIds) ? data.sourceIds : null;
+  if (!UUID.test(conclusionId)) throw new InvalidRequest(400, '结论标识无效，请重新打开编辑器。');
+  if (!UUID.test(revisionId)) throw new InvalidRequest(400, '修订标识无效，请重新打开编辑器。');
+  if (!Number.isSafeInteger(baseVersion) || baseVersion < 0) {
+    throw new InvalidRequest(400, '基准版本无效，请重新打开编辑器。');
+  }
+  if (!text.trim()) throw new InvalidRequest(400, '请写下判断。');
+  if (text.length > 100000) throw new InvalidRequest(413, '结论文字超过 10 万字符。');
+  if (!rawSources?.length) throw new InvalidRequest(400, '请至少选择一条依据。');
+  if (rawSources.length > 100) throw new InvalidRequest(400, '一条结论最多引用 100 条依据。');
+  const sourceIds = rawSources.map(source => {
+    if (typeof source !== 'string' || !UUID.test(source)) {
+      throw new InvalidRequest(400, '依据标识无效，请重新选择。');
+    }
+    return source.toLowerCase();
+  });
+  if (new Set(sourceIds).size !== sourceIds.length) {
+    throw new InvalidRequest(400, '依据不能重复，请重新选择。');
+  }
+  const { version, status, missingSource } = await journal.saveConclusionRevision({
+    conclusionId: conclusionId.toLowerCase(), revisionId, baseVersion, text, sourceIds
+  });
+  if (status === 404 && missingSource) throw new InvalidRequest(404, '找不到所选依据中的记录。');
+  if (status === 404) throw new InvalidRequest(404, '找不到这条结论。');
+  if (status === 409) throw new InvalidRequest(409, '这条结论已有更新，请打开最新版后再修订。');
+  return json({ version }, status);
+}
+
 async function createCourseEntry(request, journal, courseId) {
   const data = await request.json().catch(() => null);
   const id = typeof data?.id === 'string' ? data.id.toLowerCase() : '';
@@ -173,6 +231,14 @@ export async function handleApi(request, env) {
       await requireAccountScope(request, owner, '当前账号已切换。请刷新后再操作。');
       return await createCourseEntry(request, journal, course?.[1].toLowerCase());
     }
+    const revision = pathname.match(/^\/api\/conclusions\/([^/]+)\/revisions$/);
+    if (revision && request.method === 'POST') {
+      await requireAccountScope(request, owner, '当前账号已切换。请刷新后再操作。');
+      return await saveConclusionRevision(request, journal, revision[1].toLowerCase());
+    }
+    const conclusion = pathname.match(/^\/api\/conclusions\/([^/]+)$/);
+    if (conclusion && request.method === 'GET') return await getConclusion(journal, conclusion[1]);
+    if (pathname === '/api/conclusions' && request.method === 'GET') return await listConclusions(journal);
     const pair = pathname.match(/^\/api\/related-records\/([^/]+)\/([^/]+)$/);
     if (pair && request.method === 'PUT') {
       const [, newId, oldId] = pair;
@@ -194,7 +260,10 @@ export async function handleApi(request, env) {
       if (pathname === '/api/search') return json({ messages: rankMessages(messages, query) });
       const draftScope = await draftScopeFor(owner);
       const relatedRecords = await optionalRelatedRecords(() => journal.listRelatedRecords(), []);
-      return json({ messages, draftScope, relatedRecords, courses: await journal.listCourses() });
+      return json({
+        messages, draftScope, relatedRecords, courses: await journal.listCourses(),
+        capabilities: { conclusions: conclusionsSupported(journal) }
+      });
     }
     const image = pathname.match(/^\/api\/images\/([^/]+)\/([^/]+)$/);
     if (image && request.method === 'GET') return await serveImage(journal, image[1], image[2]);

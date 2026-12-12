@@ -20,6 +20,7 @@
       <a href="#search" data-nav="search"><i data-icon="search"></i><span>搜索聊天</span></a>
       <a href="#categories" data-nav="categories"><i data-icon="folders"></i><span>大类</span></a>
       <a href="#courses" data-nav="courses"><i data-icon="book"></i><span>课程</span></a>
+      <a href="#conclusions" data-nav="conclusions" id="nav-conclusions" hidden><i data-icon="bulb"></i><span>结论</span></a>
     </nav>
     <section class="recent" id="recent-section" hidden>
       <h2>最近对话</h2>
@@ -50,6 +51,14 @@
     <section class="scrollbox" id="scrollbox" aria-label="内容">
       <div class="content" id="content"></div>
     </section>
+    <section class="selection-tray" id="selection-tray" aria-label="已选依据" hidden>
+      <div class="selection-head">
+        <span id="selection-count">已选 0 条依据</span>
+        <a id="selection-compose" href="#conclusions">整理结论</a>
+        <button id="selection-clear" type="button" class="subtle-button">清空</button>
+      </div>
+      <ul class="selection-previews" id="selection-previews"></ul>
+    </section>
     <section class="compose-zone" id="compose-zone">
       <form id="composer" class="composer">
         <div id="draft-reference" class="draft-reference" hidden>
@@ -79,6 +88,11 @@
       <div class="choices" id="choices"></div>
       <button class="solid" type="submit">使用这个大类</button>
     </form>
+  </dialog>
+  <dialog id="source-dialog" class="source-dialog">
+    <div class="dialog-head"><h2>选择依据</h2><button type="button" data-close="source-dialog" class="icon-button" aria-label="关闭"><i data-icon="close"></i></button></div>
+    <div id="source-choices" class="source-choices"></div>
+    <button id="use-sources" type="button" class="solid">使用这些依据</button>
   </dialog>
   <dialog id="photo-dialog" class="photo-dialog">
     <div class="dialog-head"><span id="photo-title">照片</span><button type="button" data-close="photo-dialog" class="icon-button" aria-label="关闭照片"><i data-icon="close"></i></button></div>
