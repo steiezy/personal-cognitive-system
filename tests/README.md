@@ -109,10 +109,12 @@ R12–R15 与 R01–R11 回归均通过本机验收，相关改动已随 PR #2 �
 
 | 编号 | 通过条件 | 状态 |
 | --- | --- | --- |
-| R34 创建与找回 | 从聊天选两条，再从搜索补选一条，手写一条结论。刷新后能再次打开结论，并分别回到三条原话。带图的来源能打开原图。SQLite 模式隐藏入口，原有记录可读。 | 待测 |
-| R35 反向查看 | 从任一来源能打开引用它的结论。一条来源被两条结论引用时，两条都可见；无关记录不显示它们。 | 待测 |
-| R36 修订与追溯 | 加入第四条反例，修正判断并移除一条旧依据。当前版本及来源页反映新选择；仍可打开旧版，读到原判断及其当时的三条依据。 | 待测 |
-| R37 持久性与重试 | 在隔离 Vault 重启后可读当前版与历史版。模拟响应丢失，重试只保存一次。两端基于同一版本分别修订，仅一方成功，另一方看到冲突且保留输入。再次重放早先已成功的请求，版本数和当前判断均不变。 | 待测 |
+| R34 创建与找回 | 从聊天选两条，再从搜索补选一条，手写一条结论。刷新后能再次打开结论，并分别回到三条原话。带图的来源能打开原图。SQLite 模式隐藏入口，原有记录可读。 | 通过 |
+| R35 反向查看 | 从任一来源能打开引用它的结论。一条来源被两条结论引用时，两条都可见；无关记录不显示它们。 | 通过 |
+| R36 修订与追溯 | 加入第四条反例，修正判断并移除一条旧依据。当前版本及来源页反映新选择；仍可打开旧版，读到原判断及其当时的三条依据。 | 通过 |
+| R37 持久性与重试 | 在隔离 Vault 重启后可读当前版与历史版。模拟响应丢失，重试只保存一次。两端基于同一版本分别修订，仅一方成功，另一方看到冲突且保留输入。再次重放早先已成功的请求，版本数和当前判断均不变。 | 通过 |
+
+开发侧另加输入上限（正文 100,000 字符、每条结论最多 100 条依据、来源 ID 不得重复），Orca 记为观察项；选择托盘以「清空」取消当前选择。R32/R33 的服务器专用用例本轮未在 Windows 上重跑，见回执。
 
 ## 测试回执
 
@@ -132,3 +134,4 @@ Orca 在上表回填「通过」「失败」「阻塞」或「待复测」，再
 | `7a80d7bfa53af7f71e554a976d8155f24988a5d8` / `54311bed1e42dfde32605bc05f753392413757b1` | 2026-11-27 / Orca / Windows；Node 26.13.1；Caddy 2.11.9（便携二进制）；OpenSSL 1.1.1s；curl 8.0.1（OpenSSL）；Edge 390×844 | R23–R26、R01–R22、H01 | 复审修订后复跑：临时 Caddyfile 改为直接读 `deploy/Caddyfile` 派生，只注入 `bind 127.0.0.1`、`tls <临时证书>`、`auto_https disable_redirects`，其余 `strict_sni_host`/`basic_auth`/`reverse_proxy` 头处理保持产品原样；派生后校验这些指令仍在。真实 Caddy HTTPS 15/15 通过；全量 `npm --prefix tests test` 45 个用例全部通过。R23–R26 通过，R01–R22 回归通过，H01 保持阻塞。 | — |
 | `6b8ab3a96ab2e7afc194b567fdb16a83a303a7b0` / `f1902fb141032babc568b5ba7de3054628a8328a` | 2026-12-09 / Orca / 本机 Windows Node 24.22.3 + Edge 390×844；服务器 Debian 13 Node 24.23.0；Caddy 2.11.9 + OpenSSL 1.1.1s | R27–R33、R01–R26、H01 | 第六阶段「Markdown Vault 与 Tailscale 手机入口」：R27–R31、R33 通过，R01–R26 回归通过；R32 阻塞（配置校验与 socket 信任边界通过；当时尚未启用 Serve 与 ts.net HTTPS 证书，无真实入口），H01 阻塞（无 HTTPS 入口且手机离线）。本机全量 51 个用例通过（服务端/搜索 35 + 浏览器 16；R32 的 2 个 Linux 用例在 Windows 跳过）：新增 `vault.test.mjs` 5 个（R27 原件与外部编辑、R28 原图/重启/检索、R29 重试与并发、R30 课程/续记/关联、R31 备份恢复与 SQLite 回归）、`vault.browser.cjs` 1 个（编辑 Markdown 后网页/搜索/定位/原图）。真实 Caddy HTTPS 15/15 回归通过。服务器专用 QA 实例：`vault-tailnet.test.mjs` 2/2（R32 配置拒绝与 socket 边界）、`vault-server-check.mjs` 10/10（R32 真实服务信任边界、R33 仅 Unix socket/正常启停/SIGKILL 恢复/第二实例失败）。证据见 `tests/evidence-hosted-vault.md`。未发现产品缺陷；附件 wikilink 的 YAML 折行仅影响原始 frontmatter 可读性。 | — |
 | `e9794a57199c3b9c3638c9f0a82c7b72b3a08bae` / `0e3e8660ce849abebeca193d7818ca4d6256cdac` | 2026-12-09 / Orca / 本机 Windows Node 24.22.3 + Edge 390×844；服务器 Debian 13 Node 24.23.0；Caddy 2.11.9 + OpenSSL 1.1.1s | R32 复验、R27–R31/R33 与 R01–R26 回归 | 修复 `e9794a5` 接受 Tailscale Serve Unix socket 的 `Host: localhost` 与单一 `X-Forwarded-Host` 后复验：真实 Serve 首页 200、`/api/health` 就绪、静态资源 200；伪造登录头仍以所有者身份返回（Serve 覆盖，不能越权）；`http://` 入口不可用。隔离 QA 实例 11/11：转发域名缺失/重复/错误、重复 Host、错误身份与来源均拒绝，图片读写正常，R33 生命周期保持；`vault-tailnet.test.mjs` 3/3。本机全量 51 个用例通过（35 服务端/搜索 + 16 浏览器；3 个 Linux 用例跳过），真实 Caddy HTTPS 15/15。真实入口仅只读访问页面、health 与静态资源，未查看私人内容、未写入正式库、未读取正式原图；手机真机仍未操作，H01 阻塞。证据见 `tests/evidence-hosted-vault.md`。 | — |
+| `95a2e4248bd99eeb6729da02bd5480915a3f87dc` / `c350ff70e96498cfe20c68e5b6c9b6a5a06fc9f0` | 2026-12-12 / Orca / 本机 Windows Node 26.13.1，Edge 390×844 触屏（Playwright 1.65.1） | R34–R37、R01–R33、H01 | 第七阶段「从多条原始记录整理一条结论」：R34–R37 全部通过，R01–R31 回归通过；R32/R33 的服务器专用用例本轮未在 Windows 重跑（3 个 Linux 用例按平台跳过，产品未改 `deploy/` 与服务入口），H01 仍阻塞（无手机真机）。全量 `npm --prefix tests test` 70 个用例：服务端/搜索 46（43 通过 + 3 跳过），浏览器 24 全部通过。开发侧 `conclusions.test.mjs` 4 个、`conclusions.browser.cjs` 4 个通过；Orca 补充 `conclusions.qa.test.mjs` 4 个（修订后反向链接只反映当前版、同一基准版本真并发仅一方成功、revisionId 不可跨结论复用、来源移走后历史引用保留、10 万字符/413 边界与 CRLF 归一）、`conclusions.qa.browser.cjs` 4 个（已移除来源的反向入口消失、旧版三条依据顺序与逐条定位、响应丢失后实际点重试只保存一版、原记录不可用、SQLite 直接访问结论路由提示）。全部使用临时 vault/数据目录；输入上限与「清空」操作按开发侧说明记为观察项。未发现阻断缺陷。证据见 `tests/evidence-conclusions.md`。 | — |
