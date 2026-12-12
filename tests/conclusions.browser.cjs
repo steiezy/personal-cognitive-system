@@ -71,7 +71,7 @@ after(async () => {
   }
 });
 
-async function mobilePage(t, target = url) {
+async function mobilePage(t, target = url, beforeGoto) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   t.after(() => context.close());
   const page = await context.newPage();
@@ -79,6 +79,7 @@ async function mobilePage(t, target = url) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, []));
+  if (beforeGoto) await beforeGoto(page);
   const response = await page.goto(target);
   assert.equal(response?.status(), 200);
   return page;
@@ -102,7 +103,8 @@ async function apiMessage(target, text, category, images = []) {
   return payload.message;
 }
 
-async function apiConclusion(target, { conclusionId = crypto.randomUUID(), revisionId = crypto.randomUUID(), baseVersion, text, sourceIds }) {
+async function apiConclusion(target, { conclusionId = crypto.randomUUID(), revisionId, baseVersion, text, sourceIds }) {
+  if (!revisionId) revisionId = baseVersion === 0 ? conclusionId : crypto.randomUUID();
   const response = await fetch(target + "/api/conclusions/" + conclusionId + "/revisions", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -111,6 +113,16 @@ async function apiConclusion(target, { conclusionId = crypto.randomUUID(), revis
   const payload = await response.json();
   assert.equal(response.status, 201, JSON.stringify(payload));
   return payload.version;
+}
+
+function revisionResponse(response, text, status) {
+  if (response.request().method() !== "POST" || !response.url().endsWith("/revisions")) return false;
+  if (status && response.status() !== status) return false;
+  try {
+    return response.request().postDataJSON()?.text === text;
+  } catch {
+    return false;
+  }
 }
 
 async function noHorizontalScroll(page) {
@@ -344,5 +356,184 @@ test("R37 重启后可读当前版与历史版，另一端修订后冲突保留�
   await latest.tap();
   await page.locator(".conclusion-text").filter({ hasText: otherText }).waitFor();
   assert.match(await page.locator(".conclusion-meta").textContent(), /版本 3/);
+  await noHorizontalScroll(page);
+});
+
+test("R38 保存 A 后切到 B，A 晚到的成功响应不影响 B 保存", async t => {
+  const aSourceText = "并发 A 的依据。";
+  const bSourceText = "并发 B 的依据。";
+  const aText = "并发场景中先保存的结论 A。";
+  const bText = "切到 B 之后保存的结论 B。";
+  const aSource = await apiMessage(url, aSourceText, "随手聊");
+  const bSource = await apiMessage(url, bSourceText, "随手聊");
+  const page = await mobilePage(t);
+  await messageWith(page, aSourceText).waitFor();
+
+  let releaseA;
+  const gate = new Promise(resolve => { releaseA = resolve; });
+  let markHeld;
+  const held = new Promise(resolve => { markHeld = resolve; });
+  await page.route("**/api/conclusions/*/revisions", async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    if (route.request().postDataJSON()?.text === aText) {
+      markHeld();
+      await gate;
+    }
+    await route.continue();
+  });
+
+  await page.evaluate(id => { location.hash = "#conclusion?ids=" + id; }, aSource.id);
+  const judgment = page.getByRole("textbox", { name: "判断", exact: true });
+  await judgment.waitFor();
+  await judgment.fill(aText);
+  const aResponse = page.waitForResponse(response => revisionResponse(response, aText, 201));
+  await page.getByRole("button", { name: "保存结论" }).tap();
+  await held;
+
+  await page.evaluate(id => { location.hash = "#conclusion?ids=" + id; }, bSource.id);
+  await judgment.waitFor();
+  await judgment.fill(bText);
+  releaseA();
+  await aResponse;
+  await page.waitForTimeout(150);
+
+  await page.getByRole("button", { name: "保存结论" }).tap();
+  await page.locator(".conclusion-text").filter({ hasText: bText }).waitFor();
+  assert.match(await page.locator(".conclusion-meta").textContent(), /版本 1/);
+  const listed = await (await page.request.get(url + "/api/conclusions")).json();
+  assert.ok(listed.conclusions.some(conclusion => conclusion.text === aText));
+});
+
+test("R39 保存未返回时继续改正文和依据，成功后保留输入并保存第二版", async t => {
+  const firstSourceText = "编辑中保留的依据甲。";
+  const removedSourceText = "编辑中移除的依据乙。";
+  const firstText = "请求进行中的第一段判断。";
+  const secondText = "请求进行中继续写下的第二段判断。";
+  const firstSource = await apiMessage(url, firstSourceText, "随手聊");
+  const removedSource = await apiMessage(url, removedSourceText, "随手聊");
+  const page = await mobilePage(t);
+  await messageWith(page, firstSourceText).waitFor();
+
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let markHeld;
+  const held = new Promise(resolve => { markHeld = resolve; });
+  await page.route("**/api/conclusions/*/revisions", async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    if (route.request().postDataJSON()?.text === firstText) {
+      markHeld();
+      await gate;
+    }
+    await route.continue();
+  });
+
+  await page.evaluate(ids => { location.hash = "#conclusion?ids=" + ids.join(","); },
+    [firstSource.id, removedSource.id]);
+  const judgment = page.getByRole("textbox", { name: "判断", exact: true });
+  await judgment.waitFor();
+  await judgment.fill(firstText);
+  const firstResponse = page.waitForResponse(response => revisionResponse(response, firstText, 201));
+  await page.getByRole("button", { name: "保存结论" }).tap();
+  await held;
+
+  await judgment.fill(secondText);
+  await page.locator(".editor-source").filter({ hasText: removedSourceText })
+    .getByRole("button", { name: /^移除依据/ }).tap();
+  release();
+  await firstResponse;
+
+  await page.locator(".conclusion-status").filter({ hasText: "还有未保存的修改" }).waitFor();
+  assert.equal(await judgment.inputValue(), secondText);
+  assert.equal(await page.locator(".editor-source").count(), 1);
+  await page.getByRole("button", { name: "保存结论" }).tap();
+  await page.locator(".conclusion-text").filter({ hasText: secondText }).waitFor();
+  assert.match(await page.locator(".conclusion-meta").textContent(), /版本 2/);
+  assert.equal(await page.locator(".conclusion-source").count(), 1);
+  await noHorizontalScroll(page);
+});
+
+test("R40 首版提交失败后修改再试，两个 ID 仍然相同", async t => {
+  const sourceText = "首版重试的依据。";
+  const failedText = "首版第一次提交失败。";
+  const retryText = "首版修改后重试的判断。";
+  const source = await apiMessage(url, sourceText, "随手聊");
+  const page = await mobilePage(t);
+  await messageWith(page, sourceText).waitFor();
+
+  let failedOnce = false;
+  await page.route("**/api/conclusions/*/revisions", async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    if (!failedOnce && route.request().postDataJSON()?.text === failedText) {
+      failedOnce = true;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.evaluate(id => { location.hash = "#conclusion?ids=" + id; }, source.id);
+  const judgment = page.getByRole("textbox", { name: "判断", exact: true });
+  await judgment.waitFor();
+  await judgment.fill(failedText);
+  await page.getByRole("button", { name: "保存结论" }).tap();
+  await page.waitForFunction(() => document.querySelector(".conclusion-status")?.textContent.trim().length > 0);
+
+  await judgment.fill(retryText);
+  await page.getByRole("button", { name: "保存结论" }).tap();
+  await page.locator(".conclusion-text").filter({ hasText: retryText }).waitFor();
+  const listed = await (await page.request.get(url + "/api/conclusions")).json();
+  const saved = listed.conclusions.find(conclusion => conclusion.text === retryText);
+  assert.ok(saved, "重试后的首版应出现在列表");
+  const detail = await (await page.request.get(url + "/api/conclusions/" + saved.conclusionId)).json();
+  assert.equal(detail.versions.length, 1);
+  assert.equal(detail.versions[0].revisionId, detail.versions[0].conclusionId);
+});
+
+test("R41 列表加载失败显示错误与重试，保存后刷新失败也能恢复反向链接", async t => {
+  const sourceText = "列表恢复测试的依据。";
+  const seedText = "列表恢复测试的已有结论。";
+  const newText = "保存后刷新失败的新结论。";
+  const source = await apiMessage(url, sourceText, "列表恢复");
+  await apiConclusion(url, { baseVersion: 0, text: seedText, sourceIds: [source.id] });
+
+  let failList = true;
+  const page = await mobilePage(t, url, page => page.route("**/api/conclusions", async route => {
+    if (route.request().method() === "GET" && failList) {
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  }));
+
+  await page.getByRole("navigation").getByRole("link", { name: "结论" }).tap();
+  await page.getByText("结论暂时无法读取", { exact: true }).waitFor();
+  assert.equal(await page.getByText("还没有结论", { exact: true }).count(), 0);
+  failList = false;
+  await page.locator("#content").getByRole("button", { name: "重试" }).tap();
+  await page.locator(".conclusion-row").filter({ hasText: seedText }).waitFor();
+
+  failList = true;
+  await page.evaluate(() => { location.hash = "#chat?category=列表恢复"; });
+  const article = messageWith(page, sourceText);
+  await article.waitFor();
+  await article.getByRole("button", { name: "选为依据" }).tap();
+  await page.getByRole("link", { name: "整理结论" }).tap();
+  const judgment = page.getByRole("textbox", { name: "判断", exact: true });
+  await judgment.waitFor();
+  await judgment.fill(newText);
+  await page.getByRole("button", { name: "保存结论" }).tap();
+  await page.locator(".conclusion-text").filter({ hasText: newText }).waitFor();
+
+  const banner = page.locator(".conclusion-load-error");
+  await banner.waitFor();
+  assert.match(await banner.textContent(), /暂时无法更新/);
+  failList = false;
+  await banner.getByRole("button", { name: "重试" }).tap();
+  await banner.waitFor({ state: "detached" });
+
+  await page.evaluate(() => { location.hash = "#chat?category=列表恢复"; });
+  const references = messageWith(page, sourceText).locator(".conclusion-references");
+  await references.waitFor();
+  assert.match(await references.textContent(), new RegExp(newText));
   await noHorizontalScroll(page);
 });

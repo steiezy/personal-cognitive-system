@@ -131,6 +131,10 @@ textarea::placeholder,input::placeholder { color:#788679 }
 .jump:hover { text-decoration:underline }
 .error-banner { margin:.6rem 1.3rem 0; padding:.65rem .8rem; display:flex; align-items:center; justify-content:space-between; gap:1rem; border-radius:.5rem; background:#f9eae4; color:var(--danger); font-size:.9rem }
 .error-banner button { border:1px solid currentColor; background:white; color:inherit; border-radius:.4rem; padding:.2rem .5rem }
+.conclusion-load-error { display:flex; align-items:center; justify-content:space-between; gap:.65rem 1rem; flex-wrap:wrap; margin:0 0 .9rem; padding:.65rem .8rem; border-radius:.5rem; background:#f9eae4; color:var(--danger); font-size:.9rem }
+.conclusion-load-error span { min-width:0; overflow-wrap:anywhere }
+.conclusion-load-error button { flex-shrink:0; border:1px solid currentColor; background:white; color:inherit; border-radius:.4rem; padding:.2rem .5rem }
+.conclusion-retry { justify-self:center; margin-top:.75rem; border:1px solid var(--danger); background:white; color:var(--danger); border-radius:.4rem; padding:.35rem .8rem; font-size:.9rem }
 dialog { border:1px solid var(--line); border-radius:1.1rem; padding:1.2rem; background:var(--canvas); color:var(--ink); width:min(400px,calc(100% - 2rem)); box-shadow:0 16px 80px #15291a33 }
 dialog::backdrop { background:#1c281e60 }
 .dialog-head { display:flex; align-items:center; gap:.8rem; justify-content:space-between; margin-bottom:.7rem }

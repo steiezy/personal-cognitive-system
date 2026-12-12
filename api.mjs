@@ -195,6 +195,7 @@ async function saveConclusionRevision(request, journal, conclusionId) {
   const { version, status, missingSource } = await journal.saveConclusionRevision({
     conclusionId: conclusionId.toLowerCase(), revisionId, baseVersion, text, sourceIds
   });
+  if (status === 400) throw new InvalidRequest(400, '首版修订标识必须与结论标识相同。');
   if (status === 404 && missingSource) throw new InvalidRequest(404, '找不到所选依据中的记录。');
   if (status === 404) throw new InvalidRequest(404, '找不到这条结论。');
   if (status === 409) throw new InvalidRequest(409, '这条结论已有更新，请打开最新版后再修订。');
