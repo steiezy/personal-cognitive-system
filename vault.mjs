@@ -313,6 +313,7 @@ export async function openVault(directory) {
           .filter(version => version.conclusionId === stableId);
         if (!existing.length) {
           if (baseVersion !== 0) return { status: 404 };
+          if (revision !== stableId) return { status: 400 };
         } else {
           const current = Math.max(...existing.map(version => version.version));
           if (baseVersion !== current) return { status: 409 };

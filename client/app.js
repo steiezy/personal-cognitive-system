@@ -81,6 +81,8 @@ const drafts = new Map();
 let conclusionsEnabled = false;
 let conclusions = [];
 let conclusionsBySource = new Map();
+let conclusionsStatus = "idle";
+let conclusionListRequest = 0;
 const selectedSources = new Set();
 let conclusionEditor = null;
 function draftFor(routeCategory) {
@@ -237,6 +239,28 @@ function setConclusions(list) {
       conclusionsBySource.get(source).push(conclusion);
     }
   }
+}
+function conclusionRetryButton() {
+  const retry=node("button","conclusion-retry","重试");
+  retry.type="button";
+  retry.addEventListener("click",async()=>{
+    if (retry.disabled) return;
+    retry.disabled=true;
+    if (await refreshConclusions()) {
+      $("notice").textContent="结论列表已重新载入。";
+      renderPage();
+    } else {
+      retry.disabled=false;
+    }
+  });
+  return retry;
+}
+function conclusionLoadError() {
+  const banner=node("div","conclusion-load-error");
+  banner.setAttribute("role","alert");
+  banner.append(node("span","conclusion-load-error-text","结论列表暂时无法更新，原记录上的反向链接可能不完整。"),
+    conclusionRetryButton());
+  return banner;
 }
 function syncSourceToggles() {
   for (const el of $("content").querySelectorAll(".source-toggle")) {
@@ -538,9 +562,17 @@ function showConclusions() {
     return;
   }
   if (!conclusions.length) {
-    empty("还没有结论","在聊天或搜索结果里点「选为依据」，再点输入框上方的「整理结论」。","bulb");
+    if (conclusionsStatus==="error") {
+      empty("结论暂时无法读取","已有的结论不会丢失，点「重试」再加载一次。","bulb");
+      $("content").append(conclusionRetryButton());
+    } else if (conclusionsStatus==="loading") {
+      empty("正在读取结论","","bulb");
+    } else {
+      empty("还没有结论","在聊天或搜索结果里点「选为依据」，再点输入框上方的「整理结论」。","bulb");
+    }
     return;
   }
+  if (conclusionsStatus==="error") $("content").append(conclusionLoadError());
   const list=node("div","conclusion-list");
   for (const conclusion of conclusions) {
     const link=node("a","conclusion-row");
@@ -600,6 +632,7 @@ function drawConclusionDetail(data, params) {
   const content=$("content");
   content.classList.remove("empty");
   content.replaceChildren();
+  if (conclusionsStatus==="error") content.append(conclusionLoadError());
   if (old) {
     const banner=node("div","old-version");
     const back=node("a","","回到当前版本");
@@ -769,11 +802,17 @@ async function showConclusionEditor(conclusionId, run) {
 }
 async function refreshConclusions() {
   if (!conclusionsEnabled) return false;
+  const ticket=++conclusionListRequest;
+  if (!conclusions.length) conclusionsStatus="loading";
   try {
     const data=await request("/api/conclusions");
+    if (ticket!==conclusionListRequest) return false;
     setConclusions(Array.isArray(data.conclusions) ? data.conclusions : []);
+    conclusionsStatus="ready";
     return true;
   } catch {
+    if (ticket!==conclusionListRequest) return false;
+    conclusionsStatus="error";
     return false;
   }
 }
@@ -783,11 +822,11 @@ async function saveConclusionEditor() {
   const text=editor.text.replaceAll("\r\n","\n");
   if (!text.trim()) { editor.parts.status.textContent="请写下判断。"; return; }
   if (!editor.sourceIds.length) { editor.parts.status.textContent="请至少选择一条依据。"; return; }
-  const signature=JSON.stringify({text,sourceIds:editor.sourceIds});
-  if (editor.revisionId && editor.failedSignature!==null && editor.failedSignature!==signature) {
-    editor.revisionId=uuid();
+  const submittedSources=[...editor.sourceIds];
+  const signature=JSON.stringify({text,sourceIds:submittedSources});
+  if (!editor.revisionId || (editor.failedSignature!==null && editor.failedSignature!==signature)) {
+    editor.revisionId=editor.baseVersion===0 ? editor.conclusionId : uuid();
   }
-  if (!editor.revisionId) editor.revisionId=uuid();
   const attempt=++editor.attempt;
   const scope=draftScope;
   editor.saving=true;
@@ -797,7 +836,7 @@ async function saveConclusionEditor() {
     const data=await request("/api/conclusions/"+editor.conclusionId+"/revisions",{
       method:"POST",
       headers:{"content-type":"application/json",...scope && {"x-journal-draft-scope":scope}},
-      body:JSON.stringify({revisionId:editor.revisionId,baseVersion:editor.baseVersion,text,sourceIds:editor.sourceIds})
+      body:JSON.stringify({revisionId:editor.revisionId,baseVersion:editor.baseVersion,text,sourceIds:submittedSources})
     });
     if (attempt!==editor.attempt) return;
     editor.saving=false;
@@ -806,15 +845,26 @@ async function saveConclusionEditor() {
       throw new Error("暂时无法确认保存结果，请重试。");
     }
     if (conclusionEditor!==editor || !editor.parts.status?.isConnected) {
-      conclusionEditor=null;
+      await refreshConclusions();
       return;
     }
-    await refreshConclusions();
+    const refreshed=await refreshConclusions();
     if (attempt!==editor.attempt || conclusionEditor!==editor || !editor.parts.status?.isConnected) return;
+    const unchanged=editor.text.replaceAll("\r\n","\n")===text &&
+      editor.sourceIds.length===submittedSources.length &&
+      editor.sourceIds.every((source,index)=>source===submittedSources[index]);
+    if (!unchanged) {
+      editor.baseVersion=saved.version;
+      editor.revisionId=uuid();
+      editor.failedSignature=null;
+      editor.parts.save.disabled=false;
+      editor.parts.status.textContent="版本 "+saved.version+" 已保存；还有未保存的修改，请再次保存。";
+      return;
+    }
     selectedSources.clear();
     updateSelectionTray();
     conclusionEditor=null;
-    $("notice").textContent="结论已保存。";
+    $("notice").textContent=refreshed ? "结论已保存。" : "结论已保存，但结论列表暂时没有更新。";
     const next=address("conclusion",{id:saved.conclusionId});
     if(location.hash===next) renderPage(); else location.hash=next;
   } catch (error) {
@@ -924,6 +974,10 @@ function renderPage() {
       });
     }
   }
+  if (conclusionsEnabled && conclusionsStatus==="error" && ["chat","search","timeline"].includes(view) &&
+    !$("content").querySelector(".conclusion-load-error")) {
+    $("content").append(conclusionLoadError());
+  }
   previousView=view;
 }
 async function loadMessages() {
@@ -945,7 +999,10 @@ async function loadMessages() {
     setCourses(data.courses || []);
     conclusionsEnabled=data.capabilities?.conclusions===true;
     $("nav-conclusions").hidden=!conclusionsEnabled;
-    if(!conclusionsEnabled) { selectedSources.clear(); setConclusions([]); }
+    if(!conclusionsEnabled) {
+      selectedSources.clear(); setConclusions([]);
+      conclusionsStatus="idle";
+    }
     messages=data.messages.sort(byDate);
     messagesById=new Map(messages.map(message=>[message.id,message]));
     if(conclusionsEnabled) await refreshConclusions();

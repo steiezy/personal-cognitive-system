@@ -379,3 +379,41 @@ test('R37 持久性与重试：重启可读，重试只保存一次，冲突与�
   assert.equal(sqliteWrite.status, 404, JSON.stringify(sqliteWrite.body));
   assert.deepEqual(await conclusionFiles(vault), [conclusionId, secondRevision].sort().map(id => id + '.md'));
 });
+
+test('R38 首版标识校验：修订标识与结论标识不同返回 400，已保存首版仍可重放', { timeout: 40000 }, async t => {
+  const vault = await tempDir('journal-vault-r38-');
+  const start = serverFactory(t, [vault]);
+  const server = await start({ vault });
+
+  const source = await post(server.base, { text: '首版标识校验的依据。', category: '校验' });
+  assert.equal(source.status, 201);
+  const sourceId = source.body.message.id;
+  const conclusionId = crypto.randomUUID();
+  const text = '首版标识校验的判断。';
+
+  const mismatched = await saveConclusion(server.base, conclusionId, {
+    revisionId: crypto.randomUUID(), baseVersion: 0, text, sourceIds: [sourceId]
+  });
+  assert.equal(mismatched.status, 400, JSON.stringify(mismatched.body));
+  assert.deepEqual((await getJson(server.base, '/api/conclusions')).conclusions, []);
+  assert.deepEqual(await conclusionFiles(vault), []);
+
+  const firstPayload = { revisionId: conclusionId, baseVersion: 0, text, sourceIds: [sourceId] };
+  const first = await saveConclusion(server.base, conclusionId, firstPayload);
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  assert.equal(first.body.version.revisionId, conclusionId);
+
+  const secondRevision = crypto.randomUUID();
+  const second = await saveConclusion(server.base, conclusionId, {
+    revisionId: secondRevision, baseVersion: 1, text: '第二版判断。', sourceIds: [sourceId]
+  });
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+
+  const replay = await saveConclusion(server.base, conclusionId, firstPayload);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.deepEqual(replay.body.version, first.body.version);
+  const changed = await saveConclusion(server.base, conclusionId, {
+    ...firstPayload, text: '同一首版标识的另一段正文。'
+  });
+  assert.equal(changed.status, 409, JSON.stringify(changed.body));
+});
