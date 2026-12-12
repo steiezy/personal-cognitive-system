@@ -2,6 +2,8 @@
 
 - 产品 SHA：`95a2e4248bd99eeb6729da02bd5480915a3f87dc`（`claude/001-conclusions`）
 - 测试 SHA：`c350ff70e96498cfe20c68e5b6c9b6a5a06fc9f0`（`qa/conclusions`）
+- 复验产品 SHA：`91c1f3c5fdd39d8364ce17c863000f0cb380fc36`（审查修复）
+- 复验测试 SHA：`5811ac9bbf0839072fcb0ab2b46cca6ca9cb5247`
 - 执行者：Orca 测试负责人
 - 日期：2026-12-12
 - 本机隔离工作区：`D:\orcaWorkspace\Personal Cognitive System\qa-conclusions`，分支 `qa/conclusions`，从产品 SHA 新建
@@ -44,6 +46,31 @@
 3. 浏览器自检仅在本机 Edge（Chromium 内核）完成，其他浏览器与真实手机未覆盖；H01 仍缺手机真机。
 4. R32/R33 的服务器专用用例（Tailscale Serve、systemd 生命周期）本轮在 Windows 上按平台跳过（3 个 `vault-tailnet.test.mjs` 用例），未重跑服务器实例；本轮产品改动只涉及 `api.mjs`、`vault.mjs`、`vault-format.mjs`、`client/*` 与文档/测试，`deploy/` 未变，沿用第六阶段服务器实测结果，不作为本轮新证据。
 
-## 5. 结论
+## 5. 审查修复复验（产品 `91c1f3c`，测试 `5811ac9`）
 
-R34–R37 全部通过；R01–R31 全量回归通过；R32/R33 服务器专用用例本轮未重跑（Windows 无对应环境，见上）；H01 阻塞（无手机真机与私有站点入口）。未发现阻断缺陷。
+修复提交 `91c1f3c5` 合入 QA 分支后重新安装、构建并全量执行 `npm --prefix tests test`，退出码 0：
+
+| 套件 | 用例 | 通过 | 跳过 | 失败 |
+| --- | --- | --- | --- | --- |
+| 服务端/搜索（`test:api`） | 48 | 45 | 3（`vault-tailnet.test.mjs`，按平台仅 Linux） | 0 |
+| 浏览器（`test:browser`） | 32 | 32 | 0 | 0 |
+
+共 80 个用例，77 通过、3 跳过。R34–R37 回归通过；开发侧新增 R38–R41 用例全部通过；Orca 补充的独立用例同时覆盖以下重点：
+
+| 编号 | 复验内容 | 覆盖用例 | 结果 |
+| --- | --- | --- | --- |
+| R38 首版标识校验 | 全新结论首版 `revisionId !== conclusionId` → 400，列表与 `conclusions/` 均无新文件；两个 ID 相同 → 201。已有更新版本时重放首版请求 → 200；同一 `revisionId` 改正文或改来源 → 409。旧数据中“首版两个 ID 不同”的文件仍出现在列表与详情；重放该旧首版 → 200，可在其上继续修订，旧文件不被迁移或删除。 | `conclusions.test.mjs` R38、`conclusions.qa.test.mjs` R38 | 通过 |
+| R38 保存 A 后切到 B | A 的保存响应被扣住时切到 B 编辑器并输入；放行 A 的 201 后只刷新结论列表，B 的正文与两条依据保持，B 保存成功且两者都出现在列表中。 | `conclusions.browser.cjs` R38、`conclusions.qa.browser.cjs` R38 | 通过 |
+| R39 保存未返回时继续编辑 | 保存请求未返回时改正文并移除一条依据；201 返回后提示「版本 1 已保存；还有未保存的修改，请再次保存。」，输入与依据保留；再次保存得到版本 2，依据为修改后的集合，版本 1 保留原正文与两条依据。 | `conclusions.browser.cjs` R39、`conclusions.qa.browser.cjs` R39 | 通过 |
+| R40 首版失败后重试 | 首版请求中断后输入保留；修改正文再保存只有一个版本，详情中 `revisionId === conclusionId`。 | `conclusions.browser.cjs` R40、`conclusions.qa.browser.cjs` R40 | 通过 |
+| R41 列表失败与重试 | 结论列表接口失败时，聊天页出现「反向链接可能不完整」横幅与重试，列表页显示「结论暂时无法读取」而不是空列表；恢复后重试可载入结论并移除横幅。 | `conclusions.browser.cjs` R41、`conclusions.qa.browser.cjs` R41 | 通过 |
+
+复验期间的环境观察（不影响产品结论）：
+
+1. 本机 Windows 动态端口范围为 1024–15000，`PORT=0` 偶尔会分到 Node `fetch` 拒绝的端口（本次一次全量运行在 `conclusions.qa.test.mjs` 首例出现 `bad port`）。QA 用例在拿到这类端口时会重启临时实例重试；产品与既有用例未改。
+2. 浏览器用例文件增至 8 个后，并行运行曾让 `supplement.browser.cjs` 的 R09 文件选择超时；`test:browser` 固定 `--test-concurrency=4` 后 32 个用例稳定通过。这是测试基础设施调整，不改产品行为。
+3. 仍只在本机 Edge（Chromium 内核）执行，其他浏览器与移动真机未覆盖。
+
+## 6. 结论
+
+R34–R37、R38–R41 全部通过；R01–R31 全量回归通过；R32/R33 服务器专用用例本轮未重跑（Windows 无对应环境，见上）；H01 阻塞（无手机真机与私有站点入口）。未发现阻断缺陷。
