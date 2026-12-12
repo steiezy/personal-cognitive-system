@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -15,6 +15,19 @@ async function tempDir(prefix) {
   return mkdtemp(path.join(tmpdir(), prefix));
 }
 
+// Windows 的动态端口范围从 1024 起，PORT=0 偶尔会分到 Node fetch 拒绝的端口；
+// 拿到这类端口时停掉实例重来，避免无关的基础设施抖动。
+const blockedPorts = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95,
+  101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161,
+  179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563,
+  587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061,
+  6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080
+]);
+function blockedPort(base) {
+  return blockedPorts.has(Number(new URL(base).port));
+}
+
 function serverFactory(t, dirs) {
   const procs = [];
   t.after(async () => {
@@ -24,7 +37,7 @@ function serverFactory(t, dirs) {
     await Promise.all(procs.map(proc => proc.closed));
     for (const dir of dirs) await rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
-  return async function start({ vault, data } = {}) {
+  return async function start({ vault, data, attempt = 0 } = {}) {
     const env = { ...process.env, PORT: '0' };
     delete env.JOURNAL_VAULT;
     delete env.JOURNAL_DATA;
@@ -49,6 +62,12 @@ function serverFactory(t, dirs) {
         });
         closed.then(code => reject(new Error('Journal closed before ready (' + code + '): ' + stderr)));
       });
+      if (blockedPort(base)) {
+        child.kill();
+        await closed;
+        if (attempt >= 4) throw new Error('Journal kept getting a port Node fetch refuses: ' + base);
+        return start({ vault, data, attempt: attempt + 1 });
+      }
       return { base, stop: async () => { child.kill(); await closed; } };
     } finally {
       clearTimeout(timer);
@@ -161,7 +180,7 @@ test('R37 同一基准版本并发修订仅一方成功，revisionId 不能跨�
   assert.ok(detail.versions.every(version => version.text !== loser.text), '失败的并发修订没有落盘');
   assert.deepEqual(await conclusionFiles(vault), [conclusionId, winner.payload.revisionId].sort().map(id => id + '.md'));
 
-  // 同一 revisionId 换一条结论提交：即使内容完全相同也返回 409，且不覆盖、不新建。
+  // 同一 revisionId 换一条结论提交：该标识已有文件，即使内容相同也返回 409，不覆盖、不新建。
   const otherConclusion = crypto.randomUUID();
   const reused = await save(server.base, otherConclusion, {
     revisionId: winner.payload.revisionId, baseVersion: 0,
@@ -212,14 +231,16 @@ test('R36 输入边界：十万字符可保存，超过返回 413，正文换行
 
   const source = await post(server.base, { text: '输入上限依据。' });
   const limitText = '长'.repeat(100000);
-  const saved = await save(server.base, crypto.randomUUID(), {
-    revisionId: crypto.randomUUID(), baseVersion: 0, text: limitText, sourceIds: [source.id]
+  const limitId = crypto.randomUUID();
+  const saved = await save(server.base, limitId, {
+    revisionId: limitId, baseVersion: 0, text: limitText, sourceIds: [source.id]
   });
   assert.equal(saved.status, 201, JSON.stringify(saved.body).slice(0, 200));
   assert.equal(saved.body.version.text.length, 100000);
 
-  const over = await save(server.base, crypto.randomUUID(), {
-    revisionId: crypto.randomUUID(), baseVersion: 0, text: '长'.repeat(100001), sourceIds: [source.id]
+  const overId = crypto.randomUUID();
+  const over = await save(server.base, overId, {
+    revisionId: overId, baseVersion: 0, text: '长'.repeat(100001), sourceIds: [source.id]
   });
   assert.equal(over.status, 413);
 
@@ -232,8 +253,85 @@ test('R36 输入边界：十万字符可保存，超过返回 413，正文换行
   const note = await readFile(path.join(vault, 'conclusions', conclusionId + '.md'), 'utf8');
   assert.match(note, /第一行\n第二行/);
 
-  const blank = await save(server.base, crypto.randomUUID(), {
-    revisionId: crypto.randomUUID(), baseVersion: 0, text: ' \r\n ', sourceIds: [source.id]
+  const blankId = crypto.randomUUID();
+  const blank = await save(server.base, blankId, {
+    revisionId: blankId, baseVersion: 0, text: ' \r\n ', sourceIds: [source.id]
   });
   assert.equal(blank.status, 400);
+});
+
+test('R38 首版标识校验：不一致 400 不落盘，一致 201；已有首版可重放，旧的不一致文件仍可读', { timeout: 40000 }, async t => {
+  const vault = await tempDir('journal-qa-r38-');
+  const start = serverFactory(t, [vault]);
+  const server = await start({ vault });
+
+  const first = await post(server.base, { text: '首版标识依据甲。' });
+  const second = await post(server.base, { text: '首版标识依据乙。' });
+
+  // 全新结论：首版 revisionId 与 conclusionId 不同 → 400，不产生版本或文件。
+  const mismatchedId = crypto.randomUUID();
+  const mismatched = await save(server.base, mismatchedId, {
+    revisionId: crypto.randomUUID(), baseVersion: 0,
+    text: '标识不一致的首版。', sourceIds: [first.id]
+  });
+  assert.equal(mismatched.status, 400, JSON.stringify(mismatched.body));
+  assert.deepEqual((await getJson(server.base, '/api/conclusions')).conclusions, []);
+  assert.deepEqual(await conclusionFiles(vault), []);
+
+  // 两个 ID 相同 → 201；后续版本用新的 revisionId。
+  const conclusionId = crypto.randomUUID();
+  const firstPayload = {
+    revisionId: conclusionId, baseVersion: 0,
+    text: '标识一致的首版。', sourceIds: [first.id, second.id]
+  };
+  const created = await save(server.base, conclusionId, firstPayload);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.version.revisionId, conclusionId);
+  const secondRevision = crypto.randomUUID();
+  assert.equal((await save(server.base, conclusionId, {
+    revisionId: secondRevision, baseVersion: 1,
+    text: '第二版判断。', sourceIds: [second.id]
+  })).status, 201);
+
+  // 已有更新版本时重放首版请求仍是 200；同一 revisionId 改内容返回 409。
+  const replay = await save(server.base, conclusionId, firstPayload);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.deepEqual(replay.body.version, created.body.version);
+  assert.equal((await save(server.base, conclusionId, {
+    ...firstPayload, text: '同一首版标识的另一段正文。'
+  })).status, 409);
+  assert.equal((await save(server.base, conclusionId, {
+    ...firstPayload, sourceIds: [second.id]
+  })).status, 409);
+
+  // 旧数据：首版文件名（revisionId）与 conclusion_id 不同的文件仍可读，服务端不迁移、不删除。
+  const legacyConclusion = crypto.randomUUID();
+  const legacyRevision = crypto.randomUUID();
+  const legacyText = '旧数据中标识不一致的首版。';
+  const legacyRecord = await post(server.base, { text: '旧数据来源记录。' });
+  assert.equal((await save(server.base, legacyConclusion, {
+    revisionId: legacyConclusion, baseVersion: 0, text: legacyText, sourceIds: [legacyRecord.id]
+  })).status, 201);
+  const original = await readFile(path.join(vault, 'conclusions', legacyConclusion + '.md'), 'utf8');
+  await writeFile(path.join(vault, 'conclusions', legacyRevision + '.md'), original);
+  await rm(path.join(vault, 'conclusions', legacyConclusion + '.md'));
+
+  const list = await getJson(server.base, '/api/conclusions');
+  const legacy = list.conclusions.find(conclusion => conclusion.conclusionId === legacyConclusion);
+  assert.ok(legacy, '旧的不一致文件仍出现在列表');
+  assert.equal(legacy.revisionId, legacyRevision);
+  assert.equal(legacy.text, legacyText);
+  const legacyDetail = await getJson(server.base, '/api/conclusions/' + legacyConclusion);
+  assert.equal(legacyDetail.versions.length, 1);
+  assert.equal(legacyDetail.versions[0].revisionId, legacyRevision);
+  const legacyReplay = await save(server.base, legacyConclusion, {
+    revisionId: legacyRevision, baseVersion: 0, text: legacyText, sourceIds: [legacyRecord.id]
+  });
+  assert.equal(legacyReplay.status, 200, JSON.stringify(legacyReplay.body));
+  assert.equal((await save(server.base, legacyConclusion, {
+    revisionId: crypto.randomUUID(), baseVersion: 1,
+    text: '在旧文件上继续修订。', sourceIds: [legacyRecord.id]
+  })).status, 201);
+  assert.ok(await readFile(path.join(vault, 'conclusions', legacyRevision + '.md'), 'utf8').then(Boolean));
+  assert.equal((await getJson(server.base, '/api/conclusions/' + legacyConclusion)).versions[1].text, legacyText);
 });
