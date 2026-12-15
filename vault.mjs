@@ -5,14 +5,37 @@ import path from 'node:path';
 import { MAX_IMAGE_SIZE, rasterImageType } from './images.mjs';
 import { findRelatedRecord, relatedTopics } from './search.mjs';
 import {
-  UUID, decodeNote, encodeNote, imageHash, messageProperties, readChapter, readCourse,
-  readMessage, readRelation, vaultAttachment, wikiLink
+  UUID, conclusionVersionProperties, decodeNote, encodeNote, imageHash, messageProperties,
+  readChapter, readConclusionVersion, readCourse, readMessage, readRelation, vaultAttachment,
+  wikiLink
 } from './vault-format.mjs';
 
-const folders = ['records', 'courses', 'chapters', 'attachments'];
+const folders = ['records', 'courses', 'chapters', 'conclusions', 'attachments'];
 
 function compare(a, b) {
   return a === b ? 0 : a < b ? -1 : 1;
+}
+
+function mapConclusionVersion(version) {
+  return {
+    conclusionId: version.conclusionId,
+    revisionId: version.revisionId,
+    version: version.version,
+    createdAt: version.createdAt,
+    text: version.text,
+    sourceIds: version.sourceIds
+  };
+}
+
+function sortedConclusionVersions(versions) {
+  return [...versions].sort((a, b) => b.version - a.version ||
+    compare(b.createdAt, a.createdAt) || compare(a.revisionId, b.revisionId));
+}
+
+function sameConclusionRevision(saved, { conclusionId, baseVersion, text, sourceIds }) {
+  return saved.conclusionId === conclusionId && baseVersion === saved.version - 1 &&
+    saved.text === text && saved.sourceIds.length === sourceIds.length &&
+    saved.sourceIds.every((source, index) => source === sourceIds[index]);
 }
 
 async function readRegularFile(filename, limit = Infinity) {
@@ -254,6 +277,67 @@ export async function openVault(directory) {
       const ids = new Set(rows.map(({ row }) => row.id));
       return rows.sort((a, b) => compare(b.row.created_at, a.row.created_at) || compare(a.row.id, b.row.id))
         .flatMap(({ record }) => record && record.decision !== 'ignored' && ids.has(record.oldId) ? [record] : []);
+    },
+    async listConclusions() {
+      const current = new Map();
+      for (const version of await allNotes('conclusions', readConclusionVersion)) {
+        const saved = current.get(version.conclusionId);
+        if (!saved || version.version > saved.version ||
+            (version.version === saved.version && compare(version.createdAt, saved.createdAt) > 0)) {
+          current.set(version.conclusionId, version);
+        }
+      }
+      return [...current.values()].map(mapConclusionVersion)
+        .sort((a, b) => compare(b.createdAt, a.createdAt) || compare(a.conclusionId, b.conclusionId));
+    },
+    async getConclusion(conclusionId) {
+      const versions = (await allNotes('conclusions', readConclusionVersion))
+        .filter(version => version.conclusionId === conclusionId);
+      return versions.length
+        ? { conclusionId, versions: sortedConclusionVersions(versions).map(mapConclusionVersion) }
+        : null;
+    },
+    saveConclusionRevision({ conclusionId, revisionId, baseVersion, text, sourceIds }) {
+      return mutate(async () => {
+        const stableId = conclusionId.toLowerCase();
+        const revision = revisionId.toLowerCase();
+        const ordered = sourceIds.map(source => source.toLowerCase());
+        const existingRevision = await openNote('conclusions', revision);
+        if (existingRevision) {
+          const saved = readConclusionVersion(revision, existingRevision);
+          return sameConclusionRevision(saved, { conclusionId: stableId, baseVersion, text, sourceIds: ordered })
+            ? { version: mapConclusionVersion(saved), status: 200 }
+            : { status: 409 };
+        }
+        const existing = (await allNotes('conclusions', readConclusionVersion))
+          .filter(version => version.conclusionId === stableId);
+        if (!existing.length) {
+          if (baseVersion !== 0) return { status: 404 };
+          if (revision !== stableId) return { status: 400 };
+        } else {
+          const current = Math.max(...existing.map(version => version.version));
+          if (baseVersion !== current) return { status: 409 };
+        }
+        for (const source of ordered) {
+          if (!await lookupRecord(source)) return { status: 404, missingSource: true };
+        }
+        const version = baseVersion + 1;
+        if (version > Number.MAX_SAFE_INTEGER) throw new Error('Vault conclusion version is out of range');
+        const properties = conclusionVersionProperties({
+          conclusionId: stableId, version, createdAt: new Date().toISOString(), sourceIds: ordered
+        });
+        if (!await createNote('conclusions', revision, properties, text)) {
+          const raced = await openNote('conclusions', revision);
+          if (!raced) throw new Error('Vault conclusion changed during save');
+          const saved = readConclusionVersion(revision, raced);
+          return sameConclusionRevision(saved, { conclusionId: stableId, baseVersion, text, sourceIds: ordered })
+            ? { version: mapConclusionVersion(saved), status: 200 }
+            : { status: 409 };
+        }
+        const savedNote = await openNote('conclusions', revision);
+        if (!savedNote) throw new Error('Vault conclusion changed during save');
+        return { version: mapConclusionVersion(readConclusionVersion(revision, savedNote)), status: 201 };
+      });
     },
     decideRelatedRecord(newId, oldId, decision) {
       return mutate(async () => {

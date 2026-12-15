@@ -11,6 +11,7 @@ const icons = {
   image:'<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8.5" r="1.4"/><path d="m4 17 5-5 3 3 3-4 5 6"/>',
   down:'<path d="m7 10 5 5 5-5"/>',
   close:'<path d="m6 6 12 12M18 6 6 18"/>',
+  bulb:'<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.7.55 1.1 1.3 1.1 2.2h5c0-.9.4-1.65 1.1-2.2A6 6 0 0 0 12 3Z"/>',
   send:'<path d="M12 19V5m-6 6 6-6 6 6"/>',
   locate:'<circle cx="12" cy="12" r="6"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/><circle cx="12" cy="12" r="1"/>'
 };
@@ -39,8 +40,9 @@ function routeInfo() {
   const hash = location.hash.slice(1);
   const split = hash.indexOf("?");
   const path = split < 0 ? hash : hash.slice(0, split);
-  return {view:["search","categories","timeline","courses","course"].includes(path) ? path : "chat", params:new URLSearchParams(split < 0 ? "" : hash.slice(split + 1))};
+  return {view:["search","categories","timeline","courses","course","conclusions","conclusion"].includes(path) ? path : "chat", params:new URLSearchParams(split < 0 ? "" : hash.slice(split + 1))};
 }
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function uuid() {
   if (globalThis.crypto.randomUUID) return crypto.randomUUID();
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -54,7 +56,9 @@ async function request(path, options) {
   const data = await res.json().catch(() => null);
   if (!res.ok) {
     const message = typeof data?.error === "string" ? data.error : data?.error?.message;
-    throw new Error(message || (res.status === 401 ? "请先登录后再试。" : "请求失败，请稍后重试。"));
+    const error = new Error(message || (res.status === 401 ? "请先登录后再试。" : "请求失败，请稍后重试。"));
+    error.status = res.status;
+    throw error;
   }
   if (!data) throw new Error("收到的内容格式有误，请重新打开应用。");
   return data;
@@ -70,9 +74,17 @@ let loading = false;
 let currentRoute = 0;
 let previousView = "";
 let searchRequest;
+let conclusionRequest;
 let draftScope = "";
 let draftStore;
 const drafts = new Map();
+let conclusionsEnabled = false;
+let conclusions = [];
+let conclusionsBySource = new Map();
+let conclusionsStatus = "idle";
+let conclusionListRequest = 0;
+const selectedSources = new Set();
+let conclusionEditor = null;
 function draftFor(routeCategory) {
   const key=JSON.stringify(routeCategory);
   if (!drafts.has(key)) {
@@ -206,6 +218,95 @@ function referencePreview(message) {
   const stamp=dateOf(message);
   return summary.slice(0,160)+" · "+day.format(stamp)+" "+time.format(stamp);
 }
+function savedAt(value) {
+  const date=new Date(value);
+  return day.format(date)+" "+time.format(date);
+}
+function conclusionExcerpt(conclusion, limit=80) {
+  const text=(conclusion.text || "").trim();
+  return (text.length>limit ? text.slice(0,limit)+"…" : text) || "（没有判断文字）";
+}
+function sourceExcerpt(message, limit=160) {
+  const text=message?.text.trim() || message?.images?.map(image=>image.name).join("、") || "";
+  return text.length>limit ? text.slice(0,limit)+"…" : text;
+}
+function setConclusions(list) {
+  conclusions=[...list].sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt) || String(a.conclusionId).localeCompare(String(b.conclusionId)));
+  conclusionsBySource=new Map();
+  for (const conclusion of conclusions) {
+    for (const source of conclusion.sourceIds || []) {
+      if (!conclusionsBySource.has(source)) conclusionsBySource.set(source,[]);
+      conclusionsBySource.get(source).push(conclusion);
+    }
+  }
+}
+function conclusionRetryButton() {
+  const retry=node("button","conclusion-retry","重试");
+  retry.type="button";
+  retry.addEventListener("click",async()=>{
+    if (retry.disabled) return;
+    retry.disabled=true;
+    if (await refreshConclusions()) {
+      $("notice").textContent="结论列表已重新载入。";
+      renderPage();
+    } else {
+      retry.disabled=false;
+    }
+  });
+  return retry;
+}
+function conclusionLoadError() {
+  const banner=node("div","conclusion-load-error");
+  banner.setAttribute("role","alert");
+  banner.append(node("span","conclusion-load-error-text","结论列表暂时无法更新，原记录上的反向链接可能不完整。"),
+    conclusionRetryButton());
+  return banner;
+}
+function syncSourceToggles() {
+  for (const el of $("content").querySelectorAll(".source-toggle")) {
+    const selected=selectedSources.has(el.dataset.source);
+    el.textContent=selected ? "已选为依据" : "选为依据";
+    el.setAttribute("aria-pressed",selected ? "true" : "false");
+  }
+}
+function removeSelectedSource(sourceId) {
+  selectedSources.delete(sourceId);
+  syncSourceToggles();
+  updateSelectionTray();
+}
+function updateSelectionTray() {
+  const {view}=routeInfo();
+  const show=conclusionsEnabled && selectedSources.size>0 && (view==="chat" || view==="search");
+  $("selection-tray").hidden=!show;
+  if (!show) return;
+  $("selection-count").textContent="已选 "+selectedSources.size+" 条依据";
+  $("selection-compose").href=address("conclusion",{ids:[...selectedSources].join(",")});
+  $("selection-previews").replaceChildren(...[...selectedSources].map(sourceId=>{
+    const message=messagesById.get(sourceId);
+    const item=node("li","selection-preview");
+    const preview=node("span","selection-preview-text",message ? referencePreview(message) : "原记录不可用");
+    const remove=node("button","selection-remove","×");
+    remove.type="button";
+    remove.setAttribute("aria-label","移除依据："+(message ? referencePreview(message) : sourceId));
+    remove.addEventListener("click",()=>removeSelectedSource(sourceId));
+    item.append(preview,remove);
+    return item;
+  }));
+}
+function sourceToggle(message) {
+  const selected=selectedSources.has(message.id);
+  const button=node("button","source-toggle subtle-button",selected ? "已选为依据" : "选为依据");
+  button.type="button";
+  button.dataset.source=message.id;
+  button.setAttribute("aria-pressed",selected ? "true" : "false");
+  button.addEventListener("click",()=>{
+    if (selectedSources.has(message.id)) selectedSources.delete(message.id);
+    else selectedSources.add(message.id);
+    syncSourceToggles();
+    updateSelectionTray();
+  });
+  return button;
+}
 function setDraftParent(parentId) {
   const draft=currentDraft();
   if (!loaded || draft.busy) return;
@@ -307,10 +408,12 @@ function messageElement(m, context, originQuery="", related=[]) {
     continueButton.type="button";
     continueButton.addEventListener("click",()=>setDraftParent(m.id));
     article.append(continueButton);
+    if (conclusionsEnabled) article.append(sourceToggle(m));
     const panel=node("div","related-records");
     panel.append(...related.map(entry=>relatedCard(m.id,entry)));
     article.append(panel);
   } else {
+    if (context==="search" && conclusionsEnabled) article.append(sourceToggle(m));
     const jump=node("a","jump");
     jump.href=context==="course"
       ? messageAddress(m,{from:context})
@@ -319,6 +422,17 @@ function messageElement(m, context, originQuery="", related=[]) {
     article.addEventListener("click",event=>{
       if (!event.target.closest("a,button") && !window.getSelection()?.toString()) location.hash=jump.hash;
     });
+  }
+  const references=conclusionsBySource.get(m.id);
+  if (references?.length) {
+    const panel=node("section","conclusion-references");
+    panel.append(node("h3","conclusion-references-title","引用这条记录的结论"));
+    for (const conclusion of references) {
+      const link=node("a","conclusion-reference",conclusionExcerpt(conclusion));
+      link.href=address("conclusion",{id:conclusion.conclusionId});
+      panel.append(link);
+    }
+    article.append(panel);
   }
   return article;
 }
@@ -442,35 +556,376 @@ function showCourse(course) {
     content.append(section);
   }
 }
+function showConclusions() {
+  if (!conclusionsEnabled) {
+    empty("当前模式暂不支持结论","结论保存在启用 Vault 的数据里。","bulb");
+    return;
+  }
+  if (!conclusions.length) {
+    if (conclusionsStatus==="error") {
+      empty("结论暂时无法读取","已有的结论不会丢失，点「重试」再加载一次。","bulb");
+      $("content").append(conclusionRetryButton());
+    } else if (conclusionsStatus==="loading") {
+      empty("正在读取结论","","bulb");
+    } else {
+      empty("还没有结论","在聊天或搜索结果里点「选为依据」，再点输入框上方的「整理结论」。","bulb");
+    }
+    return;
+  }
+  if (conclusionsStatus==="error") $("content").append(conclusionLoadError());
+  const list=node("div","conclusion-list");
+  for (const conclusion of conclusions) {
+    const link=node("a","conclusion-row");
+    link.href=address("conclusion",{id:conclusion.conclusionId});
+    link.append(node("strong","conclusion-excerpt",conclusionExcerpt(conclusion,120)),
+      node("small","conclusion-meta",savedAt(conclusion.createdAt)+" · "+conclusion.sourceIds.length+" 条依据"));
+    list.append(link);
+  }
+  $("content").append(list);
+}
+async function showConclusion(params, run) {
+  if (!conclusionsEnabled) {
+    empty("当前模式暂不支持结论","结论保存在启用 Vault 的数据里。","bulb");
+    return;
+  }
+  if (params.has("ids")) {
+    showNewConclusionEditor(params);
+    return;
+  }
+  const conclusionId=(params.get("id")||"").toLowerCase();
+  if (!UUID.test(conclusionId)) {
+    empty("找不到这条结论","回到结论列表再看看。","bulb");
+    return;
+  }
+  if (params.get("edit")==="1") {
+    await showConclusionEditor(conclusionId, run);
+    return;
+  }
+  conclusionRequest?.abort();
+  conclusionRequest=new AbortController();
+  const controller=conclusionRequest;
+  empty("正在读取结论","","bulb");
+  try {
+    const data=await request("/api/conclusions/"+conclusionId,{signal:controller.signal});
+    if (run!==currentRoute || controller.signal.aborted) return;
+    drawConclusionDetail(data, params);
+  } catch (error) {
+    if (run!==currentRoute || controller.signal.aborted || error.name==="AbortError") return;
+    if (error.status===404) empty("找不到这条结论","回到结论列表再看看。","bulb");
+    else empty("结论暂时不可用",error.message+" 可以再打开一次。","bulb");
+  }
+}
+function drawConclusionDetail(data, params) {
+  const versions=Array.isArray(data?.versions) ? data.versions : [];
+  const current=versions[0];
+  if (!current) {
+    empty("找不到这条结论","回到结论列表再看看。","bulb");
+    return;
+  }
+  const requested=params.has("version") ? Number(params.get("version")) : null;
+  const shown=requested===null ? current : versions.find(version=>version.version===requested);
+  if (!shown) {
+    empty("找不到这个版本","回到当前版本再看看。","bulb");
+    return;
+  }
+  const old=shown.version!==current.version;
+  const content=$("content");
+  content.classList.remove("empty");
+  content.replaceChildren();
+  if (conclusionsStatus==="error") content.append(conclusionLoadError());
+  if (old) {
+    const banner=node("div","old-version");
+    const back=node("a","","回到当前版本");
+    back.href=address("conclusion",{id:current.conclusionId});
+    banner.append(node("span","old-version-mark","旧版本"),back);
+    content.append(banner);
+  }
+  const judgment=node("section","conclusion-current");
+  judgment.append(node("h2","conclusion-heading","判断"),
+    node("p","conclusion-text",shown.text),
+    node("p","conclusion-meta","保存于 "+savedAt(shown.createdAt)+" · 版本 "+shown.version));
+  content.append(judgment);
+  const sources=node("section","conclusion-sources");
+  sources.append(node("h2","conclusion-heading","依据"));
+  for (const sourceId of shown.sourceIds) {
+    sources.append(conclusionSourceCard(sourceId,current.conclusionId));
+  }
+  content.append(sources);
+  if (!old) {
+    const revise=node("a","subtle-button conclusion-revise","修订这条结论");
+    revise.href=address("conclusion",{id:current.conclusionId,edit:"1"});
+    content.append(revise);
+  }
+  const history=node("section","conclusion-history");
+  history.append(node("h2","conclusion-heading","历史版本"));
+  const list=node("ol","conclusion-version-list");
+  for (const version of versions) {
+    const item=node("li");
+    const link=node("a","","版本 "+version.version+" · "+savedAt(version.createdAt));
+    link.href=address("conclusion",{id:current.conclusionId,
+      ...(version.version!==current.version && {version:String(version.version)})});
+    if (version.version===shown.version) link.setAttribute("aria-current","page");
+    item.append(link);
+    if (version.version===current.version) item.append(node("span","version-current","当前版本"));
+    list.append(item);
+  }
+  history.append(list);
+  content.append(history);
+}
+function conclusionSourceCard(sourceId, conclusionId) {
+  const card=node("section","conclusion-source");
+  const message=messagesById.get(sourceId);
+  if (!message) {
+    card.append(node("p","source-excerpt","原记录不可用"));
+    return card;
+  }
+  card.append(node("p","source-excerpt",sourceExcerpt(message)),
+    node("p","source-meta",message.category+" · "+savedAt(message.createdAt)));
+  if (message.images?.length) card.append(photoGrid(message.images));
+  const locate=node("a","jump");
+  locate.href=messageAddress(message,{from:"conclusion",source:conclusionId});
+  locate.append(icon("locate"),document.createTextNode("定位到这条消息"));
+  card.append(locate);
+  return card;
+}
+function editorSourceRow(sourceId) {
+  const message=messagesById.get(sourceId);
+  const row=node("div","editor-source");
+  const info=node("div","editor-source-info");
+  info.append(node("p","source-excerpt",message ? sourceExcerpt(message) : "原记录不可用"));
+  if (message) info.append(node("p","source-meta",message.category+" · "+savedAt(message.createdAt)));
+  const remove=node("button","subtle-button","移除依据");
+  remove.type="button";
+  remove.setAttribute("aria-label","移除依据："+(message ? sourceExcerpt(message,30) : sourceId));
+  remove.addEventListener("click",()=>{
+    if (!conclusionEditor) return;
+    conclusionEditor.sourceIds=conclusionEditor.sourceIds.filter(id=>id!==sourceId);
+    drawEditorSources();
+  });
+  row.append(info,remove);
+  return row;
+}
+function drawEditorSources() {
+  const editor=conclusionEditor;
+  if (!editor?.parts.sourcesEl) return;
+  if (!editor.sourceIds.length) {
+    editor.parts.sourcesEl.replaceChildren(node("p","editor-empty","还没有依据，点「添加依据」选择原记录。"));
+    return;
+  }
+  editor.parts.sourcesEl.replaceChildren(...editor.sourceIds.map(editorSourceRow));
+}
+function openSourceDialog() {
+  const editor=conclusionEditor;
+  if (!editor) return;
+  const checked=new Set(editor.sourceIds);
+  $("source-choices").replaceChildren(...messages.map(message=>{
+    const label=node("label","source-choice");
+    const input=node("input");
+    input.type="checkbox";
+    input.checked=checked.has(message.id);
+    input.dataset.id=message.id;
+    input.setAttribute("aria-label",sourceExcerpt(message,60) || "图片记录 "+message.id);
+    const info=node("span","source-choice-info");
+    info.append(node("span","source-choice-text",sourceExcerpt(message,120) || "（只含图片的记录）"),
+      node("small","source-choice-meta",message.category+" · "+savedAt(message.createdAt)));
+    label.append(input,info);
+    return label;
+  }));
+  $("source-dialog").showModal();
+}
+function drawConclusionEditor() {
+  const editor=conclusionEditor;
+  if (!editor) return;
+  const content=$("content");
+  content.classList.remove("empty");
+  content.replaceChildren();
+  const form=node("form","conclusion-editor");
+  const label=node("label","","判断"); label.htmlFor="conclusion-judgment";
+  const textarea=node("textarea","conclusion-judgment");
+  textarea.id=label.htmlFor; textarea.rows=5; textarea.maxLength=100000;
+  textarea.value=editor.text; textarea.placeholder="写下你的判断…";
+  textarea.addEventListener("input",()=>{ editor.text=textarea.value; });
+  const sourcesSection=node("section","editor-sources-section");
+  sourcesSection.append(node("h2","conclusion-heading","依据"));
+  const sourcesEl=node("div","editor-sources");
+  editor.parts.sourcesEl=sourcesEl;
+  const add=node("button","subtle-button editor-add","添加依据");
+  add.type="button";
+  add.addEventListener("click",openSourceDialog);
+  const save=node("button","solid","保存结论");
+  save.type="submit";
+  editor.parts.save=save;
+  const status=node("p","conclusion-status");
+  status.setAttribute("role","alert");
+  editor.parts.status=status;
+  form.append(label,textarea,sourcesSection,sourcesEl,add,save,status);
+  form.addEventListener("submit",event=>{ event.preventDefault(); void saveConclusionEditor(); });
+  content.append(form);
+  drawEditorSources();
+}
+function showNewConclusionEditor(params) {
+  const ids=(params.get("ids")||"").split(",").map(value=>value.trim().toLowerCase())
+    .filter(value=>UUID.test(value) && messagesById.has(value));
+  const key="new:"+ids.join(",");
+  if (!conclusionEditor || conclusionEditor.key!==key) {
+    const conclusionId=uuid();
+    conclusionEditor={key, conclusionId, baseVersion:0, revisionId:conclusionId,
+      text:"", sourceIds:[...new Set(ids)], failedSignature:null, attempt:0, saving:false, parts:{}};
+  }
+  drawConclusionEditor();
+}
+async function showConclusionEditor(conclusionId, run) {
+  conclusionRequest?.abort();
+  conclusionRequest=new AbortController();
+  const controller=conclusionRequest;
+  empty("正在读取结论","","bulb");
+  try {
+    const data=await request("/api/conclusions/"+conclusionId,{signal:controller.signal});
+    if (run!==currentRoute || controller.signal.aborted) return;
+    const current=Array.isArray(data?.versions) ? data.versions[0] : null;
+    if (!current) {
+      empty("找不到这条结论","回到结论列表再看看。","bulb");
+      return;
+    }
+    const key="revision:"+conclusionId+":"+current.version;
+    if (!conclusionEditor || conclusionEditor.key!==key) {
+      conclusionEditor={key, conclusionId, baseVersion:current.version, revisionId:null,
+        text:current.text, sourceIds:[...current.sourceIds], failedSignature:null, attempt:0,
+        saving:false, parts:{}};
+    }
+    drawConclusionEditor();
+  } catch (error) {
+    if (run!==currentRoute || controller.signal.aborted || error.name==="AbortError") return;
+    if (error.status===404) empty("找不到这条结论","回到结论列表再看看。","bulb");
+    else empty("结论暂时不可用",error.message+" 可以再打开一次。","bulb");
+  }
+}
+async function refreshConclusions() {
+  if (!conclusionsEnabled) return false;
+  const ticket=++conclusionListRequest;
+  if (!conclusions.length) conclusionsStatus="loading";
+  try {
+    const data=await request("/api/conclusions");
+    if (ticket!==conclusionListRequest) return false;
+    setConclusions(Array.isArray(data.conclusions) ? data.conclusions : []);
+    conclusionsStatus="ready";
+    return true;
+  } catch {
+    if (ticket!==conclusionListRequest) return false;
+    conclusionsStatus="error";
+    return false;
+  }
+}
+async function saveConclusionEditor() {
+  const editor=conclusionEditor;
+  if (!editor || editor.saving) return;
+  const text=editor.text.replaceAll("\r\n","\n");
+  if (!text.trim()) { editor.parts.status.textContent="请写下判断。"; return; }
+  if (!editor.sourceIds.length) { editor.parts.status.textContent="请至少选择一条依据。"; return; }
+  const submittedSources=[...editor.sourceIds];
+  const signature=JSON.stringify({text,sourceIds:submittedSources});
+  if (!editor.revisionId || (editor.failedSignature!==null && editor.failedSignature!==signature)) {
+    editor.revisionId=editor.baseVersion===0 ? editor.conclusionId : uuid();
+  }
+  const attempt=++editor.attempt;
+  const scope=draftScope;
+  editor.saving=true;
+  editor.parts.save.disabled=true;
+  editor.parts.status.textContent="正在保存…";
+  try {
+    const data=await request("/api/conclusions/"+editor.conclusionId+"/revisions",{
+      method:"POST",
+      headers:{"content-type":"application/json",...scope && {"x-journal-draft-scope":scope}},
+      body:JSON.stringify({revisionId:editor.revisionId,baseVersion:editor.baseVersion,text,sourceIds:submittedSources})
+    });
+    if (attempt!==editor.attempt) return;
+    editor.saving=false;
+    const saved=data.version;
+    if (!saved?.conclusionId || !Number.isSafeInteger(saved.version)) {
+      throw new Error("暂时无法确认保存结果，请重试。");
+    }
+    if (conclusionEditor!==editor || !editor.parts.status?.isConnected) {
+      await refreshConclusions();
+      return;
+    }
+    const refreshed=await refreshConclusions();
+    if (attempt!==editor.attempt || conclusionEditor!==editor || !editor.parts.status?.isConnected) return;
+    const unchanged=editor.text.replaceAll("\r\n","\n")===text &&
+      editor.sourceIds.length===submittedSources.length &&
+      editor.sourceIds.every((source,index)=>source===submittedSources[index]);
+    if (!unchanged) {
+      editor.baseVersion=saved.version;
+      editor.revisionId=uuid();
+      editor.failedSignature=null;
+      editor.parts.save.disabled=false;
+      editor.parts.status.textContent="版本 "+saved.version+" 已保存；还有未保存的修改，请再次保存。";
+      return;
+    }
+    selectedSources.clear();
+    updateSelectionTray();
+    conclusionEditor=null;
+    $("notice").textContent=refreshed ? "结论已保存。" : "结论已保存，但结论列表暂时没有更新。";
+    const next=address("conclusion",{id:saved.conclusionId});
+    if(location.hash===next) renderPage(); else location.hash=next;
+  } catch (error) {
+    if (attempt!==editor.attempt) return;
+    editor.saving=false;
+    editor.failedSignature=signature;
+    if (conclusionEditor!==editor || !editor.parts.status?.isConnected) return;
+    editor.parts.save.disabled=false;
+    editor.parts.status.replaceChildren();
+    if (error.status===409) {
+      editor.parts.status.append(
+        document.createTextNode("这条结论已有更新，请打开最新版后再修订。 "));
+      const link=node("a","","打开最新版");
+      link.href=address("conclusion",{id:editor.conclusionId});
+      editor.parts.status.append(link);
+    } else {
+      editor.parts.status.textContent=error.message || "保存失败，请重试。";
+    }
+  }
+}
 function renderPage() {
   const run=++currentRoute;
   searchRequest?.abort();
+  conclusionRequest?.abort();
   const {view,params}=routeInfo(), category=params.get("category")||HOME;
   const chapterChat=view==="chat" && params.has("chapter");
   const membership=chapterChat ? chaptersById.get(params.get("chapter")) : null;
   const course=view==="course" ? courses.find(item=>item.id===params.get("course")) : membership?.course;
-  const nav=view==="timeline" ? "categories" : view==="course" || chapterChat ? "courses" : view;
+  const nav=view==="timeline" ? "categories" : view==="course" || chapterChat ? "courses"
+    : view==="conclusion" ? "conclusions" : view;
   for (const a of document.querySelectorAll("[data-nav]")) {
     if(a.dataset.nav===nav) a.setAttribute("aria-current","page"); else a.removeAttribute("aria-current");
   }
-  const title=({categories:"大类",search:"搜索聊天",courses:"课程",course:course?.title || "课程"})[view] ||
+  const title=({categories:"大类",search:"搜索聊天",courses:"课程",course:course?.title || "课程",
+    conclusions:"结论",
+    conclusion:params.has("ids") ? "整理结论" : params.get("edit")==="1" ? "修订结论" : "结论详情"})[view] ||
     (chapterChat ? membership?.chapter.title || "章节" : category);
   $("page-title").textContent=title; document.title=title+" · 拾记";
   $("where").textContent=chapterChat
     ? course?.title || "课程"
-    : ({chat:"拾记 / 对话",categories:"拾记 / 时间线",timeline:"大类 / 时间线",search:"拾记 / 查找",courses:"拾记 / 学习",course:"课程 / 复习"})[view];
+    : ({chat:"拾记 / 对话",categories:"拾记 / 时间线",timeline:"大类 / 时间线",search:"拾记 / 查找",courses:"拾记 / 学习",course:"课程 / 复习",
+      conclusions:"拾记 / 结论",conclusion:"拾记 / 结论"})[view];
   $("compose-zone").hidden=view!=="chat" || (chapterChat && !membership);
   $("search-panel").hidden=view!=="search";
   document.querySelector(".search-shortcut").hidden=view==="search";
+  updateSelectionTray();
   $("content").classList.remove("empty"); $("content").replaceChildren();
   $("scrollbox").scrollTop=0;
   backLink("");
   if (view==="course" || (chapterChat && !membership)) backLink("返回课程列表",address("courses"));
+  if (view==="conclusion") {
+    if (params.get("edit")==="1") backLink("返回结论",address("conclusion",{id:params.get("id")}));
+    else if (!params.has("ids")) backLink("返回结论列表",address("conclusions"));
+  }
   if (!$("compose-zone").hidden) {
     syncComposer();
     const relationSource=params.get("from")==="related" && messagesById.get(params.get("source"));
+    const conclusionSource=params.get("from")==="conclusion" && params.get("source");
     if (params.get("from")==="search") backLink("返回搜索",address("search",{q:params.get("q")}));
     else if (params.get("from")==="timeline") backLink("返回时间线",address("timeline",{category}));
+    else if (conclusionSource) backLink("返回结论",address("conclusion",{id:params.get("source")}));
     else if (relationSource) backLink("返回原来的记录",messageAddress(relationSource));
     else if (membership) backLink("返回课程复习",address("course",{course:course.id}));
     else if (category!==HOME) backLink("查看时间线",address("timeline",{category}));
@@ -478,7 +933,9 @@ function renderPage() {
   if (!loaded && view!=="search") {
     empty(loading?"正在读取聊天":"暂时无法读取聊天","","chat"); previousView=view; return;
   }
-  if (view==="courses") showCourses();
+  if (view==="conclusions") showConclusions();
+  else if (view==="conclusion") void showConclusion(params,run);
+  else if (view==="courses") showCourses();
   else if (view==="course") {
     if (course) showCourse(course);
     else empty("找不到这门课程","","book");
@@ -517,6 +974,10 @@ function renderPage() {
       });
     }
   }
+  if (conclusionsEnabled && conclusionsStatus==="error" && ["chat","search","timeline"].includes(view) &&
+    !$("content").querySelector(".conclusion-load-error")) {
+    $("content").append(conclusionLoadError());
+  }
   previousView=view;
 }
 async function loadMessages() {
@@ -536,8 +997,15 @@ async function loadMessages() {
     const records=Array.isArray(data.relatedRecords) ? data.relatedRecords : [];
     relatedRecords=new Map(records.map(record=>[record.newId,record]));
     setCourses(data.courses || []);
+    conclusionsEnabled=data.capabilities?.conclusions===true;
+    $("nav-conclusions").hidden=!conclusionsEnabled;
+    if(!conclusionsEnabled) {
+      selectedSources.clear(); setConclusions([]);
+      conclusionsStatus="idle";
+    }
     messages=data.messages.sort(byDate);
     messagesById=new Map(messages.map(message=>[message.id,message]));
+    if(conclusionsEnabled) await refreshConclusions();
     loaded=true; refreshRecent();
   } catch (error) {
     $("global-error-text").textContent=error.message || "暂时无法连接。"; $("global-error").hidden=false;
@@ -725,6 +1193,23 @@ for(const dialog of document.querySelectorAll("dialog")) dialog.addEventListener
 $("photo-dialog").addEventListener("close",()=>$("full-photo").removeAttribute("src"));
 $("composer").addEventListener("submit",sendMessage);
 $("cancel-reference").addEventListener("click",()=>setDraftParent(null));
+$("selection-clear").addEventListener("click",()=>{
+  selectedSources.clear();
+  syncSourceToggles();
+  updateSelectionTray();
+});
+$("use-sources").addEventListener("click",()=>{
+  const editor=conclusionEditor;
+  if (!editor) { $("source-dialog").close(); return; }
+  const checked=new Set([...$("source-choices").querySelectorAll("input[type=checkbox]")]
+    .filter(input=>input.checked).map(input=>input.dataset.id));
+  const kept=editor.sourceIds.filter(id=>checked.has(id));
+  const added=messages.filter(message=>checked.has(message.id) && !editor.sourceIds.includes(message.id))
+    .map(message=>message.id);
+  editor.sourceIds=kept.concat(added);
+  drawEditorSources();
+  $("source-dialog").close();
+});
 $("attach").addEventListener("click",()=>$("file-picker").click());
 $("file-picker").addEventListener("change",event=>{
   addFiles([...event.target.files]); event.target.value="";
