@@ -1,6 +1,6 @@
 # 001 从多条原始记录整理一条结论
 
-状态：待开发。方案与审查由 Codex 负责，实现由 Claude Code 负责，独立验收由 Orca「测试负责人」负责。
+状态：2026-12-15 已合入 main（[PR #7](https://github.com/steiezy/personal-cognitive-system/pull/7)）。Claude Code 完成实现，Orca「测试负责人」[复验 R34–R41 通过](../../tests/evidence-conclusions.md)，Codex 完成审查。H01 手机跨设备验收仍待确认。
 
 ## 用户要完成的事
 
