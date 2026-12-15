@@ -154,10 +154,22 @@ function photoGrid(images) {
 }
 function richText(text) {
   const block = node("p","message-text");
-  const pattern = /https?:\/\/[^\s<>“”‘’"，。！？，；、（）【】《》]+/giu;
+  const pattern = /\[\[(?:records\/)?([0-9a-f-]{36})(?:\.md)?(?:#[^\]|\r\n]*)?(?:\|([^\]\r\n]+))?\]\]|https?:\/\/[^\s<>“”‘’"，。！？，；、（）【】《》]+/giu;
   let pos=0;
   for (const match of text.matchAll(pattern)) {
     block.append(document.createTextNode(text.slice(pos,match.index)));
+    if (match[1]) {
+      const target=messagesById.get(match[1].toLowerCase());
+      if (target) {
+        const link=node("a","",match[2] || match[0]);
+        link.href=messageAddress(target);
+        block.append(link);
+      } else {
+        block.append(document.createTextNode(match[0]));
+      }
+      pos=match.index + match[0].length;
+      continue;
+    }
     let raw = match[0].replace(/[.,;!?]+$/u, "");
     while (raw.endsWith(")") && (raw.match(/\)/g)||[]).length > (raw.match(/\(/g)||[]).length) raw=raw.slice(0,-1);
     try {
@@ -242,7 +254,9 @@ function relatedCard(id, {record,newer,older}) {
   const pending=record.decision==="pending";
   const card=node("section","related-card");
   card.append(node("h3","related-title",pending ? "相关旧记录建议" : "相关记录"));
-  card.append(node("p","related-clue","共同线索「"+record.topic+"」。新记录提到「"+record.newClue+"」，旧记录提到「"+record.oldClue+"」。"));
+  if (record.topic && record.newClue && record.oldClue) {
+    card.append(node("p","related-clue","共同线索「"+record.topic+"」。新记录提到「"+record.newClue+"」，旧记录提到「"+record.oldClue+"」。"));
+  }
   const links=node("div","related-links");
   if (pending || id===older.id) links.append(recordLink(newer,"查看新记录原文",id));
   if (pending || id===newer.id) links.append(recordLink(older,"查看旧记录原文",id));

@@ -1,0 +1,13 @@
+[Unit]
+Description=Shiji journal for Tailscale Serve
+
+[Service]
+WorkingDirectory=%h/.local/share/shiji/current
+EnvironmentFile=%h/.config/shiji/tailnet.env
+ExecStart=/usr/bin/flock --nonblock --no-fork %h/.local/share/shiji/run/serve.lock %h/.local/share/shiji/runtime/bin/node local.mjs --tailscale --recover-stale-socket
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

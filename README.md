@@ -73,6 +73,51 @@ npm start
 1. 停止 Caddy 和拾记，确认拾记停止后，把整个 `/var/lib/shiji/` 复制到一个新的私有备份目录。保留 `journal.sqlite`、`images/` 和目录里的其他文件。备份完成后先启动 `shiji`，再启动 `caddy`。
 2. 恢复时再次停服，把当前 `/var/lib/shiji/` 移到另一个保留目录。将备份复制成新的 `/var/lib/shiji/`，设置所有者为 `shiji:shiji` 和目录权限 `0700`。启动两项服务后，登录核对消息 ID、原话、原图和课程章节。备份原件保留在原位置。
 
+## 在家用 Linux 服务器上通过 Tailscale 使用
+
+服务器、手机和电脑都需加入同一 tailnet。服务器须启用 MagicDNS 和 HTTPS 证书，手机和电脑用同一位所有者的 Tailscale 账号连接，设备须有该用户身份。手机连上 Tailscale 后，在 Safari 或 Chrome 打开 Serve 提供的 `https://设备名.tailnet名.ts.net`。关闭 Wi-Fi 后也可以经蜂窝网络访问。Tailscale Serve 只向 tailnet 提供入口，保留现有 tailnet 访问规则。这里使用 Serve，部署时请保持 Funnel 关闭。使用包含 Unix 后端安全修复的 Tailscale 1.104.4 或更新版本。参阅 [Tailscale Serve 文档](https://tailscale.com/docs/features/tailscale-serve)与 [TS-2026-016](https://tailscale.com/security-bulletins#ts-2026-016)。
+
+1. 以日常运行拾记的服务器用户准备构建目录及 Node.js 22.13 或更新版本。下例的 `current` 可以是指向已构建版本的链接。把 Node.js 安装在 `~/.local/share/shiji/runtime`，保证 `runtime/bin/node` 可执行。用户服务使用 Linux 的 `/usr/bin/flock` 保证只有一个实例负责恢复 socket。在 `~/.local/share/shiji/current` 构建应用并安装用户服务。
+
+   ```sh
+   cd "$HOME/.local/share/shiji/current"
+   export PATH="$HOME/.local/share/shiji/runtime/bin:$PATH"
+   npm ci --include=dev
+   npm run build
+   install -d -m 0700 "$HOME/.config/shiji" "$HOME/.config/systemd/user" \
+     "$HOME/.local/share/shiji/run" "$HOME/.local/share/shiji/vault"
+   install -m 0644 deploy/shiji-tailnet.service "$HOME/.config/systemd/user/"
+   ```
+
+2. 创建 `~/.config/shiji/tailnet.env`，设为 `0600`。将以下域名、账号和路径替换为实际值。域名取自 Serve 的 HTTPS 地址，省略末尾斜杠。账号须与 Tailscale 显示的登录名逐字一致。环境文件使用完整绝对路径。
+
+   ```ini
+   JOURNAL_ORIGIN=https://device.example-tailnet.ts.net
+   JOURNAL_TAILSCALE_LOGIN=owner@example.com
+   JOURNAL_SOCKET=/home/owner/.local/share/shiji/run/serve.sock
+   JOURNAL_VAULT=/home/owner/.local/share/shiji/vault
+   ```
+
+   `JOURNAL_SOCKET` 的父目录必须由服务用户拥有、权限为 `0700`，并使用实际路径。`JOURNAL_VAULT` 放在版本目录之外。需要继续用 SQLite 时，省去 `JOURNAL_VAULT`，改设绝对路径 `JOURNAL_DATA`。
+
+3. 启动用户服务。管理员运行最后一条命令，为此用户开启 linger，并将 Tailscale HTTPS 入口转发到拾记的 Unix socket。linger 让服务在服务器启动后、用户登录前运行。检查返回的 HTTPS 地址与 `JOURNAL_ORIGIN` 一致。
+
+   ```sh
+   systemctl --user daemon-reload
+   systemctl --user enable --now shiji-tailnet.service
+   sudo sh -c 'loginctl enable-linger "$1" && tailscale serve --bg "unix:$2"' sh \
+     "$(id -un)" "$HOME/.local/share/shiji/run/serve.sock"
+   tailscale serve status
+   ```
+
+   拾记只监听该 socket。页面、接口和图片都要求 Serve 传来的所有者登录名匹配，写入还要求浏览器的 `Origin` 与 HTTPS 配置一致。用 `systemctl --user status shiji-tailnet.service` 和 `journalctl --user -u shiji-tailnet.service` 查看运行状态。更新配置后运行 `systemctl --user restart shiji-tailnet.service`。
+
+### Markdown 文件与备份
+
+启用 `JOURNAL_VAULT` 后，记录、课程和章节存为 UTF-8 Markdown，分别位于 `records/`、`courses/` 和 `chapters/`，原图也保存在 vault 里。可以用编辑器打开已生成的记录，保留文件名与文件开头的元数据，修改正文并保存。下次网页加载记录或执行搜索时读取更新后的内容。
+
+备份前运行 `systemctl --user stop shiji-tailnet.service`，暂停编辑，复制整个 vault 到私有备份目录，然后重新启动服务。恢复时用备份的独立副本作为新的 `JOURNAL_VAULT`，保留原 vault 和备份原件。启动后核对消息 ID、正文、原图、续记、课程章节和已接受的关联。SQLite 部署按上节的停服备份方式复制整个 `JOURNAL_DATA`。
+
 ## 搜索范围
 
 目前可以搜索消息原文、链接、大类和部分近义表达。例如「小成本试一下」能找回包含「寻找输小赢大的牌局」的消息。检索使用分词和词表。旧记录建议使用同一词表，只比较同账号消息的正文，跳过链接地址。图片按原件保存，图片文字识别、视频内容解析和 AI 关联建议属于后续开发。
@@ -90,4 +135,4 @@ npm start
 
 每项功能或修复从 `main` 开一个短期分支。主负责人制定验收条件，默认调度 GPT-6.2 Sol Medium，复杂任务才使用 High。代码就绪后，Orca 从送测提交独立测试，在[验收单](tests/README.md)回填结果。本轮约定的必测项通过后，主负责人审查改动，将代码、测试和回执一起合入 `main`。日常记录与找回、相关旧记录的本机验收分别随 PR #1、#2 合入主分支。
 
-开发从 `client/` 的界面与路由开始。`worker.mjs` 处理请求，`api.mjs` 保存原消息与附件，`search.mjs` 排序检索结果并匹配正文线索，`related.mjs` 读写关联关系。`local.mjs` 用 SQLite 和图片目录运行同一套服务，数据库结构在 `drizzle/`。测试代码、测试依赖和验收记录统一放在 `tests/`。
+开发从 `client/` 的界面与路由开始。`worker.mjs` 处理请求，`api.mjs` 保存原消息与附件，`search.mjs` 排序检索结果并匹配正文线索，`related.mjs` 读写关联关系。`local.mjs` 在本机运行同一套服务，SQLite 结构在 `drizzle/`。测试代码、测试依赖和验收记录统一放在 `tests/`。
