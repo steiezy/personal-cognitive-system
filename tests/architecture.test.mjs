@@ -4,7 +4,7 @@ import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from '
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SOURCE_DIRS = Object.freeze(['client', 'scripts', 'drizzle']);
@@ -359,6 +359,25 @@ test('R50 拦截测试依赖后不会通过 Worker 或迁移清单加载测试',
   assertFailed(result, ['[R50 ARCH-06]', 'marker.test.mjs', 'skipped Worker build']);
   assert.ok(!outputOf(result).includes('TEST_MODULE_EXECUTED'));
 });
+
+for (const mode of ['file URL', 'encoded', 'dynamic']) {
+  test('迁移检查不执行未获允许的模块 ' + mode, async t => {
+    const result = await syntheticCopy(t, async root => {
+      const target = path.join(root, 'tests', 'search.test.mjs');
+      await writeText(target, 'throw new Error("UNEXPECTED_MIGRATION_IMPORT");\n');
+      const inputs = {
+        'file URL': 'import "' + pathToFileURL(target).href + '?probe";',
+        encoded: 'import "./%74ests/search.test.mjs#probe";',
+        dynamic: 'const specifier = "./tests/search.test.mjs"; await import(specifier);'
+      };
+      await prependTo(root, 'migrations.mjs', inputs[mode] + '\n');
+    });
+    assertFailed(result, mode === 'dynamic'
+      ? ['ARCH-00', 'skipped migration loading']
+      : ['[R50 ARCH-06]', 'tests/search.test.mjs', 'skipped Worker build']);
+    assert.ok(!outputOf(result).includes('UNEXPECTED_MIGRATION_IMPORT'));
+  });
+}
 
 test('ARCH-00 拒绝未声明的裸 test，允许 node:test 的内置分类', async t => {
   const result = await syntheticCopy(t, root => writeText(

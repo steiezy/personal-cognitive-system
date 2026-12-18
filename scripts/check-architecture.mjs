@@ -1,4 +1,5 @@
 import { parse } from "acorn";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isBuiltin } from "node:module";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -148,6 +149,10 @@ export function hasTestDependency(issues) {
   return issues.some(item => item.rule === RULE.productTests);
 }
 
+export function hasUnknownDependency(issues) {
+  return issues.some(item => item.rule === RULE.dependency);
+}
+
 async function readDeclaredPackages(root, issues) {
   const declared = new Set();
   let packageJson;
@@ -181,9 +186,26 @@ async function fileExists(filename) {
 
 async function classifyDependency(specifier, sourceRel, root, productSet, declaredPackages) {
   if (specifier === VIRTUAL_ASSETS) return { kind: "virtual", target: specifier };
-  if (isRelativeSpecifier(specifier)) {
-    const sourceFile = path.join(root, sourceRel);
-    const targetFile = path.resolve(path.dirname(sourceFile), specifier);
+  // Node resolves ESM imports as URLs, including percent escapes and query strings.
+  // Recognize test paths before rejecting non-portable absolute module addresses.
+  const relativeImport = isRelativeSpecifier(specifier);
+  if (relativeImport || path.isAbsolute(specifier) || /^file:/i.test(specifier)) {
+    const base = pathToFileURL(path.join(root, sourceRel));
+    let resolved;
+    try {
+      resolved = path.isAbsolute(specifier) && !specifier.startsWith("/")
+        ? path.resolve(specifier)
+        : fileURLToPath(new URL(specifier, base));
+    } catch {
+      return { kind: "unknown", target: specifier };
+    }
+    const testPath = path.relative(path.join(root, "tests"), resolved);
+    if (testPath !== ".." && !testPath.startsWith(".." + path.sep) && !path.isAbsolute(testPath)) {
+      return { kind: "test", target: testPath ? "tests/" + testPath.split(path.sep).join("/") : "tests" };
+    }
+    if (!relativeImport) return { kind: "unknown", target: specifier };
+
+    const targetFile = resolved;
     const relative = path.relative(root, targetFile);
     if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
       return { kind: "outside", target: relative.split(path.sep).join("/") || ".." };
@@ -192,7 +214,6 @@ async function classifyDependency(specifier, sourceRel, root, productSet, declar
     if (!rel) return { kind: "nonProduct", target: "." };
     if (rel === GENERATED_WORKER) return { kind: "generated", target: rel };
     if (productSet.has(rel)) return { kind: "product", target: rel };
-    if (rel === "tests" || rel.startsWith("tests/")) return { kind: "test", target: rel };
     if (await fileExists(targetFile)) return { kind: "nonProduct", target: rel };
     return { kind: "missing", target: rel };
   }

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { buildProject } from "../build.mjs";
 import { repoRoot } from "./browser-assets.mjs";
-import { checkArchitecture, hasTestDependency } from "./check-architecture.mjs";
+import { checkArchitecture, hasTestDependency, hasUnknownDependency } from "./check-architecture.mjs";
 import { checkLint } from "./check-lint.mjs";
 import { checkMigrations } from "./check-migrations.mjs";
 import { checkTestSuites } from "./check-test-suites.mjs";
@@ -43,7 +43,11 @@ if (!hasTestDependency(architecture)) {
       )];
     }
   });
-  await collect(() => checkMigrations({ root }));
+  if (hasUnknownDependency(architecture)) {
+    console.error("ARCH-00: skipped migration loading until dependencies can be classified.");
+  } else {
+    await collect(() => checkMigrations({ root }));
+  }
 } else {
   console.error("R50: skipped Worker build and migration loading until the test dependency is removed.");
 }
