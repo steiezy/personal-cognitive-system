@@ -4,7 +4,7 @@ import { access, copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Orca 003 Q02 独立用例：在临时合成副本中验证 R45–R52（ARCH-01..08）与
 // ARCH-00 分类的正反例、规则编号、依赖路径与跳过执行边界。
@@ -451,4 +451,175 @@ test('ARCH-00 反例：local 使用 journal:assets 或 api 使用 dist 生成物
     'api.mjs',
     'generated Worker artifact "dist/server/index.js" may only be imported by local.mjs'
   ]);
+});
+
+async function addExecutionSentinel(root) {
+  const sentinel = path.join(root, 'tests', 'qa-o4-executed-sentinel.txt');
+  await prependTo(root, 'tests/search.test.mjs', [
+    'import { writeFileSync } from "node:fs";',
+    `writeFileSync(${JSON.stringify(sentinel)}, "TEST_MODULE_EXECUTED");`,
+    ''
+  ].join('\n'));
+  return sentinel;
+}
+
+test('O4 复验：migrations 经带查询串与片段的文件 URL 导入测试按 R50 拒绝且不执行', async t => {
+  let sentinel = '';
+  const result = await syntheticCopy(t, async root => {
+    sentinel = await addExecutionSentinel(root);
+    const target = path.join(root, 'tests', 'search.test.mjs');
+    const specifier = pathToFileURL(target).href + '?qa=1#probe';
+    await prependTo(root, 'migrations.mjs', `import ${JSON.stringify(specifier)};\n`);
+  });
+  assertArchitectureFailed(result, [
+    '[R50 ARCH-06]',
+    'migrations.mjs',
+    'line 1',
+    'product module imports test file tests/search.test.mjs (migrations.mjs -> tests/search.test.mjs)',
+    'R50: skipped Worker build and migration loading'
+  ], { forbidden: ['TEST_MODULE_EXECUTED'] });
+  await assert.rejects(access(sentinel), error => error.code === 'ENOENT');
+});
+
+test('O4 复验：百分号编码的测试路径（含查询串与片段）按 R50 拒绝且不执行', async t => {
+  for (const encodedSpecifier of [
+    './tests/%73earch.test.mjs?qa=1#probe',
+    './%74ests/search.test.mjs#fragment'
+  ]) {
+    let sentinel = '';
+    const result = await syntheticCopy(t, async root => {
+      sentinel = await addExecutionSentinel(root);
+      await prependTo(root, 'migrations.mjs', `import ${JSON.stringify(encodedSpecifier)};\n`);
+    });
+    assertArchitectureFailed(result, [
+      '[R50 ARCH-06]',
+      'migrations.mjs',
+      'product module imports test file tests/search.test.mjs (migrations.mjs -> tests/search.test.mjs)',
+      'R50: skipped Worker build and migration loading'
+    ], { forbidden: ['TEST_MODULE_EXECUTED'] });
+    await assert.rejects(access(sentinel), error => error.code === 'ENOENT');
+  }
+});
+
+test('O4 复验：绝对路径指向测试模块按 R50 拒绝且不执行', async t => {
+  let sentinel = '';
+  const result = await syntheticCopy(t, async root => {
+    sentinel = await addExecutionSentinel(root);
+    const absoluteTestPath = path.join(root, 'tests', 'search.test.mjs');
+    await prependTo(root, 'migrations.mjs', `import ${JSON.stringify(absoluteTestPath)};\n`);
+  });
+  assertArchitectureFailed(result, [
+    '[R50 ARCH-06]',
+    'migrations.mjs',
+    'product module imports test file tests/search.test.mjs (migrations.mjs -> tests/search.test.mjs)',
+    'R50: skipped Worker build and migration loading'
+  ], { forbidden: ['TEST_MODULE_EXECUTED'] });
+  await assert.rejects(access(sentinel), error => error.code === 'ENOENT');
+});
+
+test('O4 复验：Worker 链经文件 URL 导入测试按 R50 跳过构建且不执行', async t => {
+  let sentinel = '';
+  const result = await syntheticCopy(t, async root => {
+    sentinel = await addExecutionSentinel(root);
+    const specifier = pathToFileURL(path.join(root, 'tests', 'search.test.mjs')).href + '?worker=1';
+    await prependTo(root, 'api.mjs', `import ${JSON.stringify(specifier)};\n`);
+  });
+  assertArchitectureFailed(result, [
+    '[R50 ARCH-06]',
+    'api.mjs',
+    'product module imports test file tests/search.test.mjs (api.mjs -> tests/search.test.mjs)',
+    'R50: skipped Worker build and migration loading'
+  ], { forbidden: ['TEST_MODULE_EXECUTED', 'Worker build failed', '[R43]'] });
+  await assert.rejects(access(sentinel), error => error.code === 'ENOENT');
+});
+
+test('O4 复验：不可静态解析的动态导入报 ARCH-00 并跳过迁移加载且不执行测试', async t => {
+  let sentinel = '';
+  const result = await syntheticCopy(t, async root => {
+    sentinel = await addExecutionSentinel(root);
+    await prependTo(root, 'migrations.mjs', [
+      'const qaDynamicTarget = "./tests/search.test.mjs";',
+      'await import(qaDynamicTarget);',
+      ''
+    ].join('\n'));
+  });
+  assertArchitectureFailed(result, [
+    '[R45-R52 ARCH-00]',
+    'migrations.mjs',
+    'line 2',
+    'dynamic import cannot be statically resolved',
+    'skipped migration loading until dependencies can be classified'
+  ], { forbidden: ['TEST_MODULE_EXECUTED', '[R50 ARCH-06]'] });
+  await assert.rejects(access(sentinel), error => error.code === 'ENOENT');
+});
+
+test('O4 复验：中间产品模块含不可静态解析动态导入时跳过迁移加载且不执行测试', async t => {
+  let sentinel = '';
+  const result = await syntheticCopy(t, async root => {
+    sentinel = await addExecutionSentinel(root);
+    await writeText(path.join(root, 'qa-migrate-helper.mjs'), [
+      'const qaDynamicTarget = "./tests/search.test.mjs";',
+      'await import(qaDynamicTarget);',
+      ''
+    ].join('\n'));
+    await prependTo(root, 'migrations.mjs', 'import "./qa-migrate-helper.mjs";\n');
+  });
+  assertArchitectureFailed(result, [
+    '[R45-R52 ARCH-00]',
+    'qa-migrate-helper.mjs',
+    'line 2',
+    'dynamic import cannot be statically resolved',
+    'skipped migration loading until dependencies can be classified'
+  ], { forbidden: ['TEST_MODULE_EXECUTED', '[R50 ARCH-06]'] });
+  await assert.rejects(access(sentinel), error => error.code === 'ENOENT');
+});
+
+test('O4 复验：Worker 链不可静态解析的动态导入仍拒绝且构建验证不执行测试', async t => {
+  let sentinel = '';
+  const result = await syntheticCopy(t, async root => {
+    sentinel = await addExecutionSentinel(root);
+    await prependTo(root, 'api.mjs', [
+      'const qaDynamicTarget = "./tests/search.test.mjs";',
+      'export const qaLoadDynamicTarget = () => import(qaDynamicTarget);',
+      ''
+    ].join('\n'));
+  });
+  assertArchitectureFailed(result, [
+    '[R45-R52 ARCH-00]',
+    'api.mjs',
+    'line 2',
+    'dynamic import cannot be statically resolved'
+  ], { forbidden: ['TEST_MODULE_EXECUTED'] });
+  await assert.rejects(access(sentinel), error => error.code === 'ENOENT');
+});
+
+test('O4 复验：合法产品的查询串、片段与百分号编码相对依赖通过且不跳过迁移检查', async t => {
+  const result = await syntheticCopy(t, async root => {
+    await writeText(path.join(root, 'qa-query-target.mjs'), 'export const qaQueryTarget = "ok";\n');
+    await writeText(path.join(root, 'qa-encoded-probe.mjs'), [
+      'import { qaQueryTarget } from "./qa-query-%74arget.mjs?qa=1#frag";',
+      'export const qaEncodedEcho = qaQueryTarget;',
+      ''
+    ].join('\n'));
+  });
+  assertPassed(result);
+  const output = outputOf(result);
+  assert.ok(!output.includes('skipped migration loading'), `合法产品依赖不应跳过迁移检查：\n${output}`);
+});
+
+test('O4 复验：文件 URL 指向非测试产品模块仍按 ARCH-00 拒绝并跳过迁移加载', async t => {
+  let sentinel = '';
+  const result = await syntheticCopy(t, async root => {
+    sentinel = await addExecutionSentinel(root);
+    const specifier = pathToFileURL(path.join(root, 'search.mjs')).href;
+    await writeText(path.join(root, 'qa-file-url-product.mjs'), `import ${JSON.stringify(specifier)};\n`);
+  });
+  assertArchitectureFailed(result, [
+    '[R45-R52 ARCH-00]',
+    'qa-file-url-product.mjs',
+    'unknown dependency "file:///',
+    'is not a Node built-in, declared external package',
+    'skipped migration loading until dependencies can be classified'
+  ], { forbidden: ['TEST_MODULE_EXECUTED'] });
+  await assert.rejects(access(sentinel), error => error.code === 'ENOENT');
 });
