@@ -201,9 +201,16 @@ test("R37 服务已保存但响应丢失后重试，只保存一版并进入详�
     await route.fetch();
     await route.abort();
   });
-  await page.getByRole("button", { name: "保存结论" }).tap();
+  // “正在保存…” 也是非空提示。等首次响应被丢弃、页面恢复可重试后再查服务端。
+  const failed = page.waitForEvent("requestfailed", {
+    predicate: request => request.method() === "POST" &&
+      /^\/api\/conclusions\/[^/]+\/revisions$/.test(new URL(request.url()).pathname)
+  });
+  const save = page.getByRole("button", { name: "保存结论" });
+  await save.tap();
+  await failed;
+  await save.and(page.locator(":enabled")).waitFor();
   const status = page.locator(".conclusion-status");
-  await page.waitForFunction(() => document.querySelector(".conclusion-status")?.textContent);
   assert.equal(await judgment.inputValue(), text, "失败后保留输入");
   assert.ok(await status.textContent(), "失败后有提示");
 
@@ -213,7 +220,7 @@ test("R37 服务已保存但响应丢失后重试，只保存一版并进入详�
   assert.ok(saved, "第一次提交已达服务端");
   assert.equal(saved.version, 1);
 
-  await page.getByRole("button", { name: "保存结论" }).tap();
+  await save.tap();
   await page.locator(".conclusion-text").filter({ hasText: text }).waitFor();
   assert.match(await page.locator(".conclusion-meta").textContent(), /版本 1/);
   assert.equal(await page.locator(".conclusion-version-list li").count(), 1);
