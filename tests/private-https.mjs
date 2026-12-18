@@ -10,6 +10,9 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import serviceEnvModule from './helpers/service-env.cjs';
+
+const { createServiceEnv } = serviceEnvModule;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const worktree = path.resolve(here, '..');
@@ -91,8 +94,8 @@ if (testConfig === productCaddyfile ||
 writeFileSync(caddyfile, testConfig);
 console.log('测试 Caddyfile 由 deploy/Caddyfile 派生：仅注入 bind/tls/auto_https disable_redirects。');
 
-const caddyEnv = { ...process.env, JOURNAL_ORIGIN: origin, SHIJI_PASSWORD_HASH: passwordHash, JOURNAL_PROXY_TOKEN: token };
-const nodeEnv = { ...process.env, JOURNAL_ORIGIN: origin, JOURNAL_PROXY_TOKEN: token, JOURNAL_DATA: dataDir, PORT: String(upstreamPort) };
+const caddyEnv = createServiceEnv({ JOURNAL_ORIGIN: origin, SHIJI_PASSWORD_HASH: passwordHash, JOURNAL_PROXY_TOKEN: token });
+const nodeEnv = createServiceEnv({ JOURNAL_ORIGIN: origin, JOURNAL_PROXY_TOKEN: token, JOURNAL_DATA: dataDir, PORT: String(upstreamPort) });
 
 // 认证配置缺失时 Caddy 不应接受这份配置
 let validateFailed = false;

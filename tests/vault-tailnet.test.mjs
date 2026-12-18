@@ -7,15 +7,20 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import serviceEnvModule from './helpers/service-env.cjs';
+
+const { createServiceEnv } = serviceEnvModule;
 
 // 第六阶段「Markdown Vault 与 Tailscale 手机入口」服务端部分（仅 Linux）：
 // R32 配置校验与信任边界。真实 Serve 与手机真机另行记录；这里直接对 Unix socket
 // 按 Serve 的转发形态发请求，验证 Node 侧的固定 origin、Host、Origin 与单一登录标识。
 // 用法：在已构建的发布目录运行 `node --test tests/vault-tailnet.test.mjs`，
 // 或用 SHIJI_RELEASE 指向发布目录。
-const RELEASE = process.env.SHIJI_RELEASE
+// Only the standalone release check may select a different server checkout.
+const RELEASE = process.env.npm_lifecycle_event !== "test:api" && process.env.SHIJI_RELEASE
   ? path.resolve(process.env.SHIJI_RELEASE)
-  : path.resolve(new URL('..', import.meta.url).pathname);
+  : path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const linux = process.platform === 'linux';
 
 const png = Buffer.from(
@@ -31,7 +36,7 @@ async function tempRoot() {
 
 function startTailnet({ env, root }) {
   const child = spawn(process.execPath, ['local.mjs', '--tailscale'], {
-    cwd: RELEASE, env, stdio: ['ignore', 'pipe', 'pipe']
+    cwd: RELEASE, env: createServiceEnv(env), stdio: ['ignore', 'pipe', 'pipe']
   });
   let stderr = '';
   let stdout = '';
@@ -66,7 +71,7 @@ function startTailnet({ env, root }) {
 
 async function expectStartFailure(env, label) {
   const child = spawn(process.execPath, ['local.mjs', '--tailscale'], {
-    cwd: RELEASE, env, stdio: ['ignore', 'pipe', 'pipe']
+    cwd: RELEASE, env: createServiceEnv(env), stdio: ['ignore', 'pipe', 'pipe']
   });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
@@ -164,7 +169,7 @@ test('R32 配置缺项、非私有 socket 目录与模式冲突时拒绝启动',
   // 模式冲突与仅恢复参数。
   for (const [label, args] of [['--private 与 --tailscale 冲突', ['local.mjs', '--private', '--tailscale']],
     ['--recover-stale-socket 缺少 --tailscale', ['local.mjs', '--recover-stale-socket']]]) {
-    const child = spawn(process.execPath, args, { cwd: RELEASE, env: { ...process.env, ...base }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, args, { cwd: RELEASE, env: createServiceEnv(base), stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     const code = await new Promise(resolve => child.once('close', resolve));

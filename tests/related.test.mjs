@@ -7,6 +7,9 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import serviceEnvModule from './helpers/service-env.cjs';
+
+const { createServiceEnv } = serviceEnvModule;
 
 // 第二轮「相关旧记录」服务端验收：R12 发现旧记录、R14 接受或忽略、R15 旧库升级与账号隔离。
 const png = Buffer.from(
@@ -33,7 +36,7 @@ function withServer(t, data) {
     async start() {
       child = spawn(process.execPath, ['local.mjs'], {
         cwd: new URL('../', import.meta.url),
-        env: { ...process.env, PORT: '0', JOURNAL_DATA: data },
+        env: createServiceEnv({ PORT: '0', JOURNAL_DATA: data }),
         stdio: ['ignore', 'pipe', 'pipe']
       });
       const lines = createInterface({ input: child.stdout });

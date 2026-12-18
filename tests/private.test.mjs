@@ -7,6 +7,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import serviceEnvModule from './helpers/service-env.cjs';
+
+const { createServiceEnv } = serviceEnvModule;
 
 // 第五阶段「单用户私有自托管」：R24 信任边界与配置校验、R25 持久目录与恢复。
 // 这两项直接对 Node 私有模式验证；完整 Caddy HTTPS 入口见 private-https.mjs。
@@ -33,12 +36,13 @@ function journalFactory(t, dirs) {
     for (const dir of dirs) await rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return async function start({ data, port, privateEnv }) {
-    const env = { ...process.env, PORT: String(port), JOURNAL_DATA: data };
+    const env = createServiceEnv({
+      PORT: String(port),
+      JOURNAL_DATA: data,
+      ...(privateEnv ?? {})
+    });
     const args = ['local.mjs'];
-    if (privateEnv) {
-      Object.assign(env, privateEnv);
-      args.push('--private');
-    }
+    if (privateEnv) args.push('--private');
     const child = spawn(process.execPath, args, {
       cwd: new URL('../', import.meta.url), env, stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -60,7 +64,7 @@ function journalFactory(t, dirs) {
 
 async function expectStartFailure(env) {
   const child = spawn(process.execPath, ['local.mjs', '--private'], {
-    cwd: new URL('../', import.meta.url), env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe']
+    cwd: new URL('../', import.meta.url), env: createServiceEnv(env), stdio: ['ignore', 'pipe', 'pipe']
   });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });

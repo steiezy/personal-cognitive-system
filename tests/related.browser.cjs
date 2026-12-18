@@ -5,6 +5,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // 第二轮「相关旧记录」浏览器验收：R12 建议、R13 回看原文、R14 接受或忽略（手机宽度）。
 const project = path.resolve(__dirname, "..");
@@ -30,7 +31,7 @@ async function withJournal(t) {
   const data = await mkdtemp(path.join(tmpdir(), "shiji-related-"));
   const child = spawn(process.execPath, ["local.mjs"], {
     cwd: project,
-    env: { ...process.env, JOURNAL_DATA: data, PORT: "0" },
+    env: createServiceEnv({ JOURNAL_DATA: data, PORT: "0" }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";

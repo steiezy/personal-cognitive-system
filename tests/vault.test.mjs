@@ -7,6 +7,9 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { decodeNote, readMessage } from '../vault-format.mjs';
+import serviceEnvModule from './helpers/service-env.cjs';
+
+const { createServiceEnv } = serviceEnvModule;
 
 // 第六阶段「Markdown Vault 与 Tailscale 手机入口」本机部分：
 // R27 原件与外部编辑、R28 原图/重启/检索、R29 重试与并发、
@@ -40,11 +43,12 @@ function serverFactory(t, dirs) {
     for (const dir of dirs) await rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return async function start({ vault, data, extraEnv = {} } = {}) {
-    const env = { ...process.env, PORT: '0', ...extraEnv };
-    delete env.JOURNAL_VAULT;
-    delete env.JOURNAL_DATA;
-    if (vault) env.JOURNAL_VAULT = vault;
-    if (data) env.JOURNAL_DATA = data;
+    const env = createServiceEnv({
+      PORT: '0',
+      ...extraEnv,
+      ...(vault ? { JOURNAL_VAULT: vault } : {}),
+      ...(data ? { JOURNAL_DATA: data } : {})
+    });
     const child = spawn(process.execPath, ['local.mjs'], {
       cwd: new URL('../', import.meta.url), env, stdio: ['ignore', 'pipe', 'pipe']
     });

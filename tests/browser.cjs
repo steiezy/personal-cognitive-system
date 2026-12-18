@@ -6,6 +6,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 const project = path.resolve(__dirname, "..");
 const photos = [
@@ -27,7 +28,7 @@ before(async () => {
   data = await mkdtemp(path.join(tmpdir(), "shiji-browser-"));
   server = spawn(process.execPath, ["local.mjs"], {
     cwd: project,
-    env: { ...process.env, JOURNAL_DATA: data, PORT: "0" },
+    env: createServiceEnv({ JOURNAL_DATA: data, PORT: "0" }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   url = await new Promise((resolve, reject) => {

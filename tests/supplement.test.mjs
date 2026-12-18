@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import serviceEnvModule from './helpers/service-env.cjs';
+
+const { createServiceEnv } = serviceEnvModule;
 
 // Orca 补测（服务端）。覆盖 R01 的「纯链接 / 纯图 / 默认大类」、
 // R09 的输入边界与有效格式，以及 R11 的本机备份。
@@ -31,7 +34,7 @@ async function fixture(t) {
     async start() {
       const child = spawn(process.execPath, ['local.mjs'], {
         cwd: new URL('../', import.meta.url),
-        env: { ...process.env, PORT: '0', JOURNAL_DATA: data },
+        env: createServiceEnv({ PORT: '0', JOURNAL_DATA: data }),
         stdio: ['ignore', 'pipe', 'pipe']
       });
       const lines = createInterface({ input: child.stdout });
@@ -195,7 +198,7 @@ test('R11 本机备份：从复制的数据目录单独启动后，搜索可定�
 
   const child = spawn(process.execPath, ['local.mjs'], {
     cwd: new URL('../', import.meta.url),
-    env: { ...process.env, PORT: '0', JOURNAL_DATA: backup },
+    env: createServiceEnv({ PORT: '0', JOURNAL_DATA: backup }),
     stdio: ['ignore', 'pipe', 'pipe']
   });
   const lines = createInterface({ input: child.stdout });

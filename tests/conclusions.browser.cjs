@@ -6,6 +6,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // 第七阶段浏览器验收：R34 创建与找回、R35 反向查看、R36 修订与追溯、
 // R37 重启持久性与冲突保留输入；另验 SQLite 模式隐藏入口。
@@ -38,10 +39,7 @@ function waitForUrl(child, stderrRef) {
 }
 
 async function startJournal(overrides) {
-  const env = { ...process.env, ...overrides, PORT: "0" };
-  delete env.JOURNAL_DATA;
-  delete env.JOURNAL_VAULT;
-  Object.assign(env, overrides);
+  const env = createServiceEnv({ PORT: "0", ...overrides });
   const child = spawn(process.execPath, ["local.mjs"], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
   return { child, base: await waitForUrl(child, { value: "" }) };
 }

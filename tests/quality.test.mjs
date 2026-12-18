@@ -424,3 +424,25 @@ test('R42 被忽略的产品源码文件报告未覆盖', async t => {
   });
   assertFailed(result, ['[R42]', 'vault.mjs', 'not covered', '推荐入口']);
 });
+
+test('R44 根包 npm test 与生命周期钩子不得间接启动真实服务', async t => {
+  const result = await syntheticCopy(t, async root => {
+    const file = path.join(root, 'package.json');
+    const pkg = JSON.parse(await readFile(file, 'utf8'));
+    pkg.scripts.test += ' && npm --prefix tests run test:live';
+    pkg.scripts.pretest = 'npm --prefix tests run test:server';
+    pkg.scripts['posttest:browser'] = 'node tests/private-https.mjs';
+    await writeFile(file, JSON.stringify(pkg));
+  });
+  assertFailed(result, ['[R44]', 'serve-live-check.mjs', 'vault-server-check.mjs', 'private-https.mjs']);
+});
+
+test('R54 根包 verify 必须运行静态检查和两套回归', async t => {
+  const result = await syntheticCopy(t, async root => {
+    const file = path.join(root, 'package.json');
+    const pkg = JSON.parse(await readFile(file, 'utf8'));
+    pkg.scripts.verify = 'npm test';
+    await writeFile(file, JSON.stringify(pkg));
+  });
+  assertFailed(result, ['[R44] package.json', 'verify skips verify:quick', 'verify skips test:browser']);
+});

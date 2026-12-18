@@ -6,6 +6,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // 第七阶段补充验收（Orca）：R34–R37 的独立浏览器复核。
 // 覆盖开发侧用例未覆盖的点：修订后旧来源的反向入口消失、旧版来源顺序与定位、
@@ -44,10 +45,7 @@ function waitForUrl(child, stderrRef) {
 }
 
 async function startJournal(overrides) {
-  const env = { ...process.env, ...overrides, PORT: "0" };
-  delete env.JOURNAL_DATA;
-  delete env.JOURNAL_VAULT;
-  Object.assign(env, overrides);
+  const env = createServiceEnv({ PORT: "0", ...overrides });
   const child = spawn(process.execPath, ["local.mjs"], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
   const base = await waitForUrl(child, { value: "" });
   if (blockedPort(base)) {
@@ -203,9 +201,16 @@ test("R37 服务已保存但响应丢失后重试，只保存一版并进入详�
     await route.fetch();
     await route.abort();
   });
-  await page.getByRole("button", { name: "保存结论" }).tap();
+  // “正在保存…” 也是非空提示。等首次响应被丢弃、页面恢复可重试后再查服务端。
+  const failed = page.waitForEvent("requestfailed", {
+    predicate: request => request.method() === "POST" &&
+      /^\/api\/conclusions\/[^/]+\/revisions$/.test(new URL(request.url()).pathname)
+  });
+  const save = page.getByRole("button", { name: "保存结论" });
+  await save.tap();
+  await failed;
+  await save.and(page.locator(":enabled")).waitFor();
   const status = page.locator(".conclusion-status");
-  await page.waitForFunction(() => document.querySelector(".conclusion-status")?.textContent);
   assert.equal(await judgment.inputValue(), text, "失败后保留输入");
   assert.ok(await status.textContent(), "失败后有提示");
 
@@ -215,7 +220,7 @@ test("R37 服务已保存但响应丢失后重试，只保存一版并进入详�
   assert.ok(saved, "第一次提交已达服务端");
   assert.equal(saved.version, 1);
 
-  await page.getByRole("button", { name: "保存结论" }).tap();
+  await save.tap();
   await page.locator(".conclusion-text").filter({ hasText: text }).waitFor();
   assert.match(await page.locator(".conclusion-meta").textContent(), /版本 1/);
   assert.equal(await page.locator(".conclusion-version-list li").count(), 1);

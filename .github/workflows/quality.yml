@@ -1,0 +1,50 @@
+name: Quality
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [static-quality, api-linux, browser]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm --prefix tests ci
+      - name: Check source, assets and architecture
+        if: matrix.check == 'static-quality'
+        run: npm run verify:quick
+      - name: Run API tests and require the Linux R32 cases
+        if: matrix.check == 'api-linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/api.tap"
+          npm test | tee "$report"
+          grep -E '^ok [0-9]+ - R32 ' "$report" >> "$GITHUB_STEP_SUMMARY"
+          test "$(grep -Ec '^ok [0-9]+ - R32 ' "$report")" -ge 3
+          grep -qx '# skipped 0' "$report"
+      - name: Install Chromium from the test lockfile
+        if: matrix.check == 'browser'
+        working-directory: tests
+        run: ./node_modules/.bin/playwright install --with-deps chromium
+      - name: Run browser tests
+        if: matrix.check == 'browser'
+        run: npm run test:browser
