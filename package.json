@@ -10,6 +10,7 @@
     "test": "npm --prefix tests run test:api",
     "test:browser": "npm --prefix tests run test:browser",
     "test:quality": "node --test tests/quality.test.mjs",
+    "test:architecture": "node --test tests/architecture.test.mjs",
     "verify:quick": "node scripts/verify-quick.mjs"
   },
   "engines": {

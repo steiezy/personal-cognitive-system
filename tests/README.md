@@ -149,6 +149,31 @@ R12–R15 与 R01–R11 回归均通过本机验收，相关改动已随 PR #2 �
 | R44 | 通过（D1/D3/D4/D5 已修复） | `local.mjs` 乱序别名与反向清单、`scripts.test` 漏浏览器/别名 `test:live`、`posttest` 钩子均失败；默认 CRLF 新检出与 LF 工作树完整 API/浏览器回归通过 |
 | R58–R60 | 通过 | D1–D5/O1 绑定产品与测试 SHA、输入、期望、实际与日志；计时、跳过项、O2 提示见复验证据 |
 
+## 第九阶段 · 003 工程质量 Q02（R45–R52，随包 R58–R60）
+
+本轮按 Q06 高风险流程独立验收，产品 `d0e102bc0dc77c270d544e97df14a284485e0245`（基线 main `c6e0d6d38dfb745c6e9e8288d8615c3022b3ea6b`，已含 Q01 PR #9），QA 测试 `e0b32237224ba468f58cd3f8ed0fc66a98139b1e`。结论 **PASS**；23 项独立合成正反例与边界探测、完整回归、计时、跳过项及非阻塞提示 O3/O4 见 [evidence-003-q02.md](evidence-003-q02.md)。
+
+| 编号 | 操作与通过条件 | Orca 状态 |
+| --- | --- | --- |
+| R45 | ARCH-01 客户端不得导入服务端；未引用客户端经中间模块/模板动态导入间接引入 `api.mjs` 及内置/外部包均拒绝并报完整链；仅经 HTTP 调用的客户端通过 | 通过 |
+| R46 | ARCH-02 基础计算与存储解耦；`search.mjs` 经中间文件到 `sql-journal.mjs`、`images.mjs` 经中间文件到 `api.mjs` 均报完整链；纯辅助模块/调用方传数据通过 | 通过 |
+| R47 | ARCH-03 Worker 依赖链无 Node 专属模块；`api.mjs` 经中间模块导入 `node:crypto` 与模板动态 `node:fs/promises` 均报链；纯模块与既有 `journal:assets`、注入路径通过 | 通过 |
+| R48 | ARCH-04 格式模块不得依赖 Vault 操作；`vault-format.mjs` 经中间再导出间接依赖 `vault.mjs` 拒绝；既有 `node:crypto` 与 `yaml` 正例通过（另记 O3 加固提示，不影响必测结论） | 通过 |
+| R49 | ARCH-05 两套存储实现互不导入；`related.mjs` 经中间模块导入 Vault 及 `vault.mjs` 反向导入 `related.mjs` 均拒绝并报完整链；既有 SQL 回退与 Vault 注入组合根通过 | 通过 |
+| R50 | ARCH-06 产品不得依赖测试；产品再导出测试工具及 `migrations.mjs` 导入测试均报 R50 并跳过 Worker/迁移加载，哨兵测试模块未执行；产品公开入口正例通过（另记 O4 边界提示，常规路径通过且未静默放过） | 通过 |
+| R51 | ARCH-07 产品模块无循环依赖；四模块经再导出与模板动态导入成环，报完整环路；新增无环菱形依赖通过 | 通过 |
+| R52 | ARCH-08 浏览器依赖必须可交付；新增客户端模块登记资产后由 Worker 实际提供并通过，磁盘存在但未登记的动态依赖保留原 R43 文案并附 `[R52 ARCH-08]` 拒绝 | 通过 |
+| R58–R60 | 高风险定级与低/中/高样例校准，成果绑定产品/测试/回执，逐项独立合成输入、期望、实际与日志，计时与未测项单列；旧 SHA 回执不用于当前版本，失败断言绑定非零退出码与具体规则 | 通过（O3/O4 与未运行项见证据） |
+
+### Q02 修复复验 · 产品 9e23cec（O4 关闭）
+
+2026-12-18，产品 `9e23cec795c4a958fca594f098d7c31431f699a5`（直接继承首轮 QA 回执 `8b139c4`），QA 测试 `7c88d65490d502a897324fa511e39a2fac0b3f30`，独立复验结论 **PASS**。保留首轮 23 项独立用例并追加 9 项 O4 复验，详见 [evidence-003-q02-retest.md](evidence-003-q02-retest.md)；首轮证据 [evidence-003-q02.md](evidence-003-q02.md) 保留。
+
+| 编号 | 复验状态 | 证据 |
+| --- | --- | --- |
+| R45–R52 / ARCH-00 | 通过（首轮 23 项独立正反例全部保留通过；R58–R60 复验通过） | QA 独立架构套件 32/32 通过（51.09 s）；完整 API 160 项 157 通过/0 失败/3 Linux 跳过、浏览器 34 通过；O3 仍为建议、O5 反斜杠边界仅记录 |
+| R50 / O4 | 通过（已关闭） | 文件 URL（带查询串/片段）、百分号编码测试路径（两种）、Windows 绝对路径及 Worker 链文件 URL 测试导入均报 `[R50 ARCH-06]` 并跳过 Worker/迁移加载，哨兵未执行；不可静态解析动态导入（迁移直接/中间产品模块/Worker 链）均报 `[R45-R52 ARCH-00]`，迁移加载被跳过且哨兵未执行；合法百分号编码/查询串/片段相对产品依赖退出 0 且不跳过迁移检查；非测试产品文件 URL 仍按 ARCH-00 拒绝并跳过迁移加载 |
+
 ## 测试回执
 
 开发侧记录：2026-11-25，Sol 在 `b4e2772` 用 Node 24.22.3 和 Edge 的 390 × 844 触屏视口通过 7 个服务端及搜索用例、3 个浏览器用例。测试迁入独立目录后，主负责人在 `e554bb7` 重新安装两套依赖，用上面的全量命令复跑，10 个用例均通过。Orca 正式回执待填写。
@@ -171,3 +196,5 @@ Orca 在上表回填「通过」「失败」「阻塞」或「待复测」，再
 | `91c1f3c5fdd39d8364ce17c863000f0cb380fc36` / `5811ac9bbf0839072fcb0ab2b46cca6ca9cb5247` | 2026-12-12 / Orca / 本机 Windows Node 26.13.1，Edge 390×844 触屏（Playwright 1.65.1） | R38–R41、R34–R37、R01–R33、H01 | 审查修复复验：R38–R41 全部通过，R34–R37 回归通过，R01–R31 回归通过；R32/R33 服务器专用用例未重跑（同上），H01 仍阻塞。全量 `npm --prefix tests test` 80 个用例：服务端/搜索 48（45 通过 + 3 跳过），浏览器 32 全部通过。服务端边界实测：新结论首版两个 ID 不同 400 且不产生版本或文件；相同的首版 201；已有更新版本时重放首版 200；同一 revisionId 改正文或来源 409；旧的不一致首版文件仍可读、可重放并在其上继续修订，未被迁移或删除。浏览器实测：保存 A 后切到 B，A 的迟到 201 只刷新列表、B 可继续保存；保存未返回时改正文并移除依据，201 后保留输入、再次保存得到版本 2 且依据为修改后的集合；首版提交失败后修改再保存只有一个版本且两个 ID 相同；列表加载失败显示错误与重试并可恢复。按新规则更新了此前把“首版两个 ID 可不同”当作合法新写入的用例。测试基础设施调整：浏览器用例固定 `--test-concurrency=4`，临时实例遇到 Node fetch 拒绝的动态端口时重试。全部使用临时 vault/数据目录。证据见 `tests/evidence-conclusions.md`。 | — |
 | `7e976d36170e862faa4104abdf06a5a2a08b05ff` / `b20d4e6e916bdfc24a2993f21c7e226ab0ab18cc` | 2026-12-18 / Orca / 本机 Windows Node v24.24.0，Edge 390×844 触屏（Playwright 1.65.1，Git core.autocrlf=true） | R42–R44、R58–R60、完整回归 | **FAIL**。快速检查默认工作树通过（1.38 s；含 QA 用例后 1.94 s），QA 独立 API 16 项 12 通过 4 失败（D2 未加引号 HTML 缺失入口漏报、D3 `local.mjs` 实际乱序清单漏报、D4 `tests/package.json` 的 `scripts.test` 漏掉浏览器套件仍通过、D5 `scripts.test` 追加 `&& npm run test:live` 间接引入真实服务脚本仍通过；只运行 verify:quick，未执行改过的测试脚本）；QA 独立 Edge 2 项通过（实际 Worker 首页/样式/app.js/drafts.js 逐字节一致，两级嵌套模块实际执行）。默认 CRLF 新检出 `npm --prefix tests test` 在 `quality.test.mjs:155` 失败（D1，23.65 s，浏览器套件未执行）；恢复 LF 后既有全量 69 项 API（66 通过 + 3 Linux 跳过）与 32 项浏览器全通过（47.6 s），最终测试 SHA 全量 API 85 项 78 通过/4 失败/3 跳过，浏览器单独 34/34 通过（23.1 s）；一次 API 复跑出现既有 R28 动态端口 `bad port` 波动，重跑恢复。未读写真实 Vault/服务；R32/R33 服务器专用 3 项、真实 HTTPS/Serve/systemd、Q05 与 H01 未在本轮执行。详见 `tests/evidence-003-q01.md`。 | 待开发修复 D1–D5 后以新产品 SHA 复测 |
 | `9de5d05b0efd2b20a751100eb1da12cc6a941876` / `810a09adbb2c3b60dabc2e9afe277de92ed077c7` | 2026-12-18 / Orca / 本机 Windows Node v24.24.0，Edge 390×844 触屏（Playwright 1.65.1，Git core.autocrlf=true） | R42–R44、R58–R60、完整回归 | **PASS**。`npm ci` 1.76 s、`tests ci` 1.33 s、`verify:quick` 1.32 s（最终 2.13 s）、`lint` 1.14 s 通过；开发质量 31/31、QA API 20/20（CRLF 20/20）通过。默认 CRLF 新检出工作树完整 `npm --prefix tests test` 62.81 s 通过：API 95 项 92 通过/0 失败/3 Linux 跳过 + 浏览器 34 项全通过；LF 工作树最终测试 SHA 完整回归 63.52 s 通过：API 99 项 96 通过/0 失败/3 Linux 跳过 + 浏览器 34 项全通过。D1–D5、O1 均复验通过；非阻塞提示 O2（根 `package.json` 自动入口脚本未纳入静态检查，当前根脚本安全）。未读写真实 Vault/服务；R32/R33 服务器专用 3 项、真实 HTTPS/Serve/systemd、Q05 与 H01 未运行。详见 `tests/evidence-003-q01-retest.md`。 | D1–D5/O1 复验通过 |
+| `d0e102bc0dc77c270d544e97df14a284485e0245` / `e0b32237224ba468f58cd3f8ed0fc66a98139b1e` | 2026-12-18 / Orca / 本机 Windows Node v24.24.0，Edge 390×844 触屏（Playwright 1.65.1，Git core.autocrlf=true） | R45–R52、R58–R60、完整回归 | **PASS**。`npm ci` 2.06 s、`tests ci` 1.36 s、基线 `verify:quick` 1.48 s、最终 `verify:quick` 2.03 s 均退出 0；QA 独立架构套件 23/23 通过（29.03 s）：R45 客户端间接/动态导入与内置/外部包、R46 search/images 经中间文件到存储、R47 Worker 经中间模块导入静态/模板动态 Node 内置、R48 vault-format 经中间再导出依赖 vault、R49 SQL 与 Vault 双向经中间模块互导、R50 再导出测试与 migrations 依赖测试跳过执行（哨兵未写）、R51 四模块再导出/模板动态成环、R52 未登记动态依赖保留 R43 文案并附 R52 标签及登记正例、ARCH-00 未声明作用域包/裸 test/非产品文件/不可静态解析动态导入/local 虚拟入口/api 生成物逐项拒绝，全部断言指定规则编号、完整链、推荐入口与非零退出码并排除无关语法错误。完整 `npm --prefix tests test` 116.51 s 退出 0：API 148 项 145 通过/0 失败/3 个 Linux 跳过（76.78 s），浏览器 34 项全通过（37.66 s）；较产品基线 125/122/3 + 34 仅新增 23 项 QA 用例无回归。未读写真实 Vault/服务；3 个 Linux 专项、R32/R33 服务器专用、真实 HTTPS/Serve/systemd、Q03/O2、Q05 与 H01 未运行。非阻塞提示 O3（vault-format 其他 Node 内置）与 O4（file: URL 测试导入报 ARCH-00 未触发 R50 跳过但仍非零拒绝）见 `tests/evidence-003-q02.md`。 | — |
+| `9e23cec795c4a958fca594f098d7c31431f699a5` / `7c88d65490d502a897324fa511e39a2fac0b3f30` | 2026-12-18 / Orca / 本机 Windows Node v24.24.0，Edge 390×844 触屏（Playwright 1.65.1，Git core.autocrlf=true） | R45–R52、R58–R60、O4 复验、完整回归 | **PASS**（O4 已关闭）。`npm ci` 4.50 s、`tests ci` 1.68 s、基线 `verify:quick` 2.54 s、最终测试 SHA `verify:quick` 1.83 s 均退出 0；QA 独立架构套件 32/32 通过（51.09 s，原 23 + 新 9）：文件 URL（带查询串/片段）、百分号编码测试路径（`./tests/%73earch.test.mjs?qa=1#probe`、`./%74ests/search.test.mjs#fragment`）、Windows 绝对路径、Worker 链文件 URL 测试导入均报 `[R50 ARCH-06]` 并输出 `R50: skipped Worker build and migration loading`，测试顶层哨兵均未产生；直接/中间产品模块/Worker 链不可静态解析动态导入均报 `[R45-R52 ARCH-00]`，迁移路径跳过加载且哨兵未执行；合法产品 `./qa-query-%74arget.mjs?qa=1#frag` 退出 0 且输出无 `skipped migration loading`；非测试文件 URL 仍按 ARCH-00 拒绝并跳过迁移加载；首轮 23 项反例与开发 29 项架构用例全部通过。完整 `npm --prefix tests test` 146.84 s 退出 0：API 160 项 157 通过/0 失败/3 Linux 跳过（108.87 s），浏览器 34 项全通过（35.68 s）；较首轮新增开发 3 + QA 9 共 12 项无回归。未读写真实 Vault/服务；3 个 Linux 专项、R32/R33 服务器专用、真实 HTTPS/Serve/systemd、Q03/O2、Q05 与 H01 未运行。O3 仍为格式层白名单建议；O5 反斜杠字样相对测试导入仍拒绝且哨兵未执行但未归 R50，仅记录。详见 `tests/evidence-003-q02-retest.md`。 | O4 修复复验通过 |

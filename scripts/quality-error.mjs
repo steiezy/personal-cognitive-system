@@ -1,9 +1,10 @@
-export function issue(rule, file, detail, action) {
-  return { rule, file, detail, action };
+export function issue(rule, file, detail, action, extra = {}) {
+  return { rule, file, detail, action, ...extra };
 }
 
 export function formatIssue(item) {
-  return `[${item.rule}] ${item.file}: ${item.detail}\n  推荐入口: ${item.action}`;
+  const architecture = item.architecture ? ` [${item.architecture}]` : "";
+  return `[${item.rule}]${architecture} ${item.file}: ${item.detail}\n  推荐入口: ${item.action}`;
 }
 
 export class QualityError extends Error {
