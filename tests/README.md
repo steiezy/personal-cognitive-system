@@ -127,6 +127,28 @@ R12–R15 与 R01–R11 回归均通过本机验收，相关改动已随 PR #2 �
 | R40 首版失败重试 | 首版提交失败后修改再保存，只有一个版本且 `revisionId === conclusionId`。 | 通过 |
 | R41 列表失败与重试 | 列表加载失败显示错误与重试，而不是空列表；已有数据时显示更新失败横幅；恢复后结论与反向入口可见。 | 通过 |
 
+## 第八阶段 · 003 工程质量 Q01（R42–R44，随包 R58–R60）
+
+本轮按 Q06 高风险流程独立验收，产品 `7e976d36170e862faa4104abdf06a5a2a08b05ff`，测试 `b20d4e6e916bdfc24a2993f21c7e226ab0ab18cc`，Q06 风险校准、正反例与缺陷见 [evidence-003-q01.md](evidence-003-q01.md)。结论 **FAIL**，修复后需换 SHA 复测。
+
+| 编号 | 操作与通过条件 | Orca 状态 |
+| --- | --- | --- |
+| R42 | 从锁文件安装后快速检查覆盖产品、构建脚本与测试，区分浏览器/Worker/Node ESM/测试 CJS；合法全局通过，未定义变量、重复键、不可达语句失败；不启动用户服务 | 通过（附覆盖守卫观察 O1） |
+| R43 | 用 esbuild 解析浏览器依赖并核对实际 Worker 资源；入口缺少文件、文件存在未随 Worker 提供、语法错误均失败；有效嵌套模块在页面加载，首页/样式/app.js/drafts.js 仍可访问 | 失败（D2：未加引号合法 HTML 入口属性漏报；其余正反例与 Edge 原页/嵌套模块通过） |
+| R44 | 核对 drizzle 文件、`meta/_journal.json` 与 `local.mjs` 实际迁移顺序，漏项/乱序/重复编号失败；API 与浏览器套件发现全部用例，含 `browser.cjs`，不自动运行真实服务脚本 | 失败（D3：`local.mjs` 实际循环清单未核对；D4：`scripts.test` 漏掉浏览器套件；D5：`scripts.test` 经 `test:live` 别名间接引入真实服务脚本；D1：新增 `quality.test.mjs` 在默认 CRLF 新检出工作树失败） |
+| R58–R60 | 高风险定级、结论绑定版本/输入/期望/实际/证据，旧 SHA/缺失检查/忽略退出码不能判通过，记录耗时与漏报 | 已执行并记录；结论绑定本文件产品与测试 SHA，详见证据文件 |
+
+### Q01 修复复验 · 产品 9de5d05
+
+2026-12-18，产品 `9de5d05b0efd2b20a751100eb1da12cc6a941876`，QA 测试 `810a09adbb2c3b60dabc2e9afe277de92ed077c7`，独立复验结论 **PASS**（D1–D5、O1 均修复；另记非阻塞提示 O2 见 [evidence-003-q01-retest.md](evidence-003-q01-retest.md)）。复验沿用 `qa/003-engineering-quality`，从 `5e7bc53` 快进到新产品，保留首轮记录。
+
+| 编号 | 复验状态 | 证据 |
+| --- | --- | --- |
+| R42 | 通过（O1 已修复） | 忽略 `api.mjs`/`vault.mjs` 并注入未定义变量时 `verify:quick` 退出 1 报 `[R42] ... not covered`；开发 31 项与 QA 20 项质量用例全通过 |
+| R43 | 通过（D2 已修复） | 未加引号及带空格大写属性引用缺失脚本均退出 1 报 `[R43] client/index.html`；嵌套模块/Edge 用例通过 |
+| R44 | 通过（D1/D3/D4/D5 已修复） | `local.mjs` 乱序别名与反向清单、`scripts.test` 漏浏览器/别名 `test:live`、`posttest` 钩子均失败；默认 CRLF 新检出与 LF 工作树完整 API/浏览器回归通过 |
+| R58–R60 | 通过 | D1–D5/O1 绑定产品与测试 SHA、输入、期望、实际与日志；计时、跳过项、O2 提示见复验证据 |
+
 ## 测试回执
 
 开发侧记录：2026-11-25，Sol 在 `b4e2772` 用 Node 24.22.3 和 Edge 的 390 × 844 触屏视口通过 7 个服务端及搜索用例、3 个浏览器用例。测试迁入独立目录后，主负责人在 `e554bb7` 重新安装两套依赖，用上面的全量命令复跑，10 个用例均通过。Orca 正式回执待填写。
@@ -147,3 +169,5 @@ Orca 在上表回填「通过」「失败」「阻塞」或「待复测」，再
 | `e9794a57199c3b9c3638c9f0a82c7b72b3a08bae` / `0e3e8660ce849abebeca193d7818ca4d6256cdac` | 2026-12-09 / Orca / 本机 Windows Node 24.22.3 + Edge 390×844；服务器 Debian 13 Node 24.23.0；Caddy 2.11.9 + OpenSSL 1.1.1s | R32 复验、R27–R31/R33 与 R01–R26 回归 | 修复 `e9794a5` 接受 Tailscale Serve Unix socket 的 `Host: localhost` 与单一 `X-Forwarded-Host` 后复验：真实 Serve 首页 200、`/api/health` 就绪、静态资源 200；伪造登录头仍以所有者身份返回（Serve 覆盖，不能越权）；`http://` 入口不可用。隔离 QA 实例 11/11：转发域名缺失/重复/错误、重复 Host、错误身份与来源均拒绝，图片读写正常，R33 生命周期保持；`vault-tailnet.test.mjs` 3/3。本机全量 51 个用例通过（35 服务端/搜索 + 16 浏览器；3 个 Linux 用例跳过），真实 Caddy HTTPS 15/15。真实入口仅只读访问页面、health 与静态资源，未查看私人内容、未写入正式库、未读取正式原图；手机真机仍未操作，H01 阻塞。证据见 `tests/evidence-hosted-vault.md`。 | — |
 | `95a2e4248bd99eeb6729da02bd5480915a3f87dc` / `c350ff70e96498cfe20c68e5b6c9b6a5a06fc9f0` | 2026-12-12 / Orca / 本机 Windows Node 26.13.1，Edge 390×844 触屏（Playwright 1.65.1） | R34–R37、R01–R33、H01 | 第七阶段「从多条原始记录整理一条结论」：R34–R37 全部通过，R01–R31 回归通过；R32/R33 的服务器专用用例本轮未在 Windows 重跑（3 个 Linux 用例按平台跳过，产品未改 `deploy/` 与服务入口），H01 仍阻塞（无手机真机）。全量 `npm --prefix tests test` 70 个用例：服务端/搜索 46（43 通过 + 3 跳过），浏览器 24 全部通过。开发侧 `conclusions.test.mjs` 4 个、`conclusions.browser.cjs` 4 个通过；Orca 补充 `conclusions.qa.test.mjs` 4 个（修订后反向链接只反映当前版、同一基准版本真并发仅一方成功、revisionId 不可跨结论复用、来源移走后历史引用保留、10 万字符/413 边界与 CRLF 归一）、`conclusions.qa.browser.cjs` 4 个（已移除来源的反向入口消失、旧版三条依据顺序与逐条定位、响应丢失后实际点重试只保存一版、原记录不可用、SQLite 直接访问结论路由提示）。全部使用临时 vault/数据目录；输入上限与「清空」操作按开发侧说明记为观察项。未发现阻断缺陷。证据见 `tests/evidence-conclusions.md`。 | — |
 | `91c1f3c5fdd39d8364ce17c863000f0cb380fc36` / `5811ac9bbf0839072fcb0ab2b46cca6ca9cb5247` | 2026-12-12 / Orca / 本机 Windows Node 26.13.1，Edge 390×844 触屏（Playwright 1.65.1） | R38–R41、R34–R37、R01–R33、H01 | 审查修复复验：R38–R41 全部通过，R34–R37 回归通过，R01–R31 回归通过；R32/R33 服务器专用用例未重跑（同上），H01 仍阻塞。全量 `npm --prefix tests test` 80 个用例：服务端/搜索 48（45 通过 + 3 跳过），浏览器 32 全部通过。服务端边界实测：新结论首版两个 ID 不同 400 且不产生版本或文件；相同的首版 201；已有更新版本时重放首版 200；同一 revisionId 改正文或来源 409；旧的不一致首版文件仍可读、可重放并在其上继续修订，未被迁移或删除。浏览器实测：保存 A 后切到 B，A 的迟到 201 只刷新列表、B 可继续保存；保存未返回时改正文并移除依据，201 后保留输入、再次保存得到版本 2 且依据为修改后的集合；首版提交失败后修改再保存只有一个版本且两个 ID 相同；列表加载失败显示错误与重试并可恢复。按新规则更新了此前把“首版两个 ID 可不同”当作合法新写入的用例。测试基础设施调整：浏览器用例固定 `--test-concurrency=4`，临时实例遇到 Node fetch 拒绝的动态端口时重试。全部使用临时 vault/数据目录。证据见 `tests/evidence-conclusions.md`。 | — |
+| `7e976d36170e862faa4104abdf06a5a2a08b05ff` / `b20d4e6e916bdfc24a2993f21c7e226ab0ab18cc` | 2026-12-18 / Orca / 本机 Windows Node v24.24.0，Edge 390×844 触屏（Playwright 1.65.1，Git core.autocrlf=true） | R42–R44、R58–R60、完整回归 | **FAIL**。快速检查默认工作树通过（1.38 s；含 QA 用例后 1.94 s），QA 独立 API 16 项 12 通过 4 失败（D2 未加引号 HTML 缺失入口漏报、D3 `local.mjs` 实际乱序清单漏报、D4 `tests/package.json` 的 `scripts.test` 漏掉浏览器套件仍通过、D5 `scripts.test` 追加 `&& npm run test:live` 间接引入真实服务脚本仍通过；只运行 verify:quick，未执行改过的测试脚本）；QA 独立 Edge 2 项通过（实际 Worker 首页/样式/app.js/drafts.js 逐字节一致，两级嵌套模块实际执行）。默认 CRLF 新检出 `npm --prefix tests test` 在 `quality.test.mjs:155` 失败（D1，23.65 s，浏览器套件未执行）；恢复 LF 后既有全量 69 项 API（66 通过 + 3 Linux 跳过）与 32 项浏览器全通过（47.6 s），最终测试 SHA 全量 API 85 项 78 通过/4 失败/3 跳过，浏览器单独 34/34 通过（23.1 s）；一次 API 复跑出现既有 R28 动态端口 `bad port` 波动，重跑恢复。未读写真实 Vault/服务；R32/R33 服务器专用 3 项、真实 HTTPS/Serve/systemd、Q05 与 H01 未在本轮执行。详见 `tests/evidence-003-q01.md`。 | 待开发修复 D1–D5 后以新产品 SHA 复测 |
+| `9de5d05b0efd2b20a751100eb1da12cc6a941876` / `810a09adbb2c3b60dabc2e9afe277de92ed077c7` | 2026-12-18 / Orca / 本机 Windows Node v24.24.0，Edge 390×844 触屏（Playwright 1.65.1，Git core.autocrlf=true） | R42–R44、R58–R60、完整回归 | **PASS**。`npm ci` 1.76 s、`tests ci` 1.33 s、`verify:quick` 1.32 s（最终 2.13 s）、`lint` 1.14 s 通过；开发质量 31/31、QA API 20/20（CRLF 20/20）通过。默认 CRLF 新检出工作树完整 `npm --prefix tests test` 62.81 s 通过：API 95 项 92 通过/0 失败/3 Linux 跳过 + 浏览器 34 项全通过；LF 工作树最终测试 SHA 完整回归 63.52 s 通过：API 99 项 96 通过/0 失败/3 Linux 跳过 + 浏览器 34 项全通过。D1–D5、O1 均复验通过；非阻塞提示 O2（根 `package.json` 自动入口脚本未纳入静态检查，当前根脚本安全）。未读写真实 Vault/服务；R32/R33 服务器专用 3 项、真实 HTTPS/Serve/systemd、Q05 与 H01 未运行。详见 `tests/evidence-003-q01-retest.md`。 | D1–D5/O1 复验通过 |

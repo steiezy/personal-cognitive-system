@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -203,7 +203,7 @@ test('R11 本机备份：从复制的数据目录单独启动后，搜索可定�
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
   const closed = new Promise(resolve => child.once('close', resolve));
   const base = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Backup did not start: ' + stderr)), 5000);
+    setTimeout(() => reject(new Error('Backup did not start: ' + stderr)), 5000);
     child.once('error', reject);
     lines.on('line', line => {
       const url = line.match(/^Journal ready at (http:\/\/127\.0\.0\.1:\d+)$/)?.[1];

@@ -4,7 +4,7 @@
 // 仅在环回地址与高端口运行；不改系统信任、不装服务、不部署到公网。
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -154,7 +154,7 @@ try {
     if (originHeader) requestHeaders.Origin = originHeader;
     if (contentType) requestHeaders['Content-Type'] = contentType;
     if (body) requestHeaders['Content-Length'] = body.length;
-    return new Promise((resolve, reject) => {
+    return new Promise(resolve => {
       const request = https.request({ host: '127.0.0.1', port: httpsPort, servername: 'journal.test', ca, method, path: route, headers: requestHeaders }, response => {
         const chunks = [];
         response.on('data', chunk => chunks.push(chunk));

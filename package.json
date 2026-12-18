@@ -6,14 +6,20 @@
   "scripts": {
     "build": "node build.mjs",
     "start": "node build.mjs && node local.mjs",
+    "lint": "eslint .",
     "test": "npm --prefix tests run test:api",
-    "test:browser": "npm --prefix tests run test:browser"
+    "test:browser": "npm --prefix tests run test:browser",
+    "test:quality": "node --test tests/quality.test.mjs",
+    "verify:quick": "node scripts/verify-quick.mjs"
   },
   "engines": {
     "node": ">=22.13"
   },
   "devDependencies": {
-    "esbuild": "0.25.12"
+    "acorn": "8.19.2",
+    "esbuild": "0.25.12",
+    "eslint": "10.17.0",
+    "globals": "17.15.0"
   },
   "dependencies": {
     "yaml": "2.9.1"

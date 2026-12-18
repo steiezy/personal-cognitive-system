@@ -80,12 +80,6 @@ async function decide(base, newId, oldId, decision) {
   return { status: response.status, body: await response.json() };
 }
 
-function insertMessage(db, { owner = 'local-owner', id = crypto.randomUUID(), text, category, createdAt = new Date().toISOString(), attachments = [], ready = 1 }) {
-  db.prepare('INSERT INTO messages (owner_id,id,created_at,text,category,attachments,ready) VALUES (?,?,?,?,?,?,?)')
-    .run(owner, id, createdAt, text, category, JSON.stringify(attachments), ready);
-  return id;
-}
-
 test('R12 跨大类建议：正文近义线索生成一条带理由的建议', { timeout: 20000 }, async t => {
   const data = await tempData();
   const server = withServer(t, data);
@@ -172,7 +166,7 @@ test('R14 接受后两端可查、刷新与重启持久，重复提交只有一�
   const server = withServer(t, data);
   const first = await server.start();
 
-  const old = await post(first.base, { text: '寻找输小赢大的牌局。', category: '牌局' });
+  await post(first.base, { text: '寻找输小赢大的牌局。', category: '牌局' });
   const fresh = await post(first.base, { text: '收益不对称的机会。', category: '投资' });
   const { newId, oldId } = fresh.body.relatedRecord;
 
@@ -206,7 +200,7 @@ test('R14 忽略后不再推荐，原消息保留', { timeout: 20000 }, async t 
   const server = withServer(t, data);
   const first = await server.start();
 
-  const old = await post(first.base, { text: '寻找输小赢大的牌局。', category: '牌局' });
+  await post(first.base, { text: '寻找输小赢大的牌局。', category: '牌局' });
   const fresh = await post(first.base, { text: '收益不对称的机会。', category: '投资' });
   const { newId, oldId } = fresh.body.relatedRecord;
 

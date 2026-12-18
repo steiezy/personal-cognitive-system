@@ -112,11 +112,6 @@ async function localPost(port, fields, files = []) {
   return { status: response.status, body: await response.json() };
 }
 
-async function localJson(port, route = '/api/messages') {
-  const response = await fetch(`http://127.0.0.1:${port}${route}`);
-  return { status: response.status, body: await response.json() };
-}
-
 test('R24 配置无效或认证配置缺失时服务不公开', { timeout: 30000 }, async t => {
   const data = await tempData();
   journalFactory(t, [data]);
