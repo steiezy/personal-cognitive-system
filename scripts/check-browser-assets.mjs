@@ -36,18 +36,59 @@ function extensionExpectation(file) {
   return null;
 }
 
+function parseAttributes(source) {
+  const attributes = [];
+  let index = 0;
+  while (index < source.length) {
+    while (index < source.length && /\s/.test(source[index])) index++;
+    if (index >= source.length) break;
+    if (source[index] === "/") {
+      index++;
+      continue;
+    }
+    const nameStart = index;
+    while (index < source.length && !/[\s=/>]/.test(source[index])) index++;
+    if (index === nameStart) {
+      index++;
+      continue;
+    }
+    const name = source.slice(nameStart, index).toLowerCase();
+    while (index < source.length && /\s/.test(source[index])) index++;
+    let value = "";
+    if (source[index] === "=") {
+      index++;
+      while (index < source.length && /\s/.test(source[index])) index++;
+      const quote = source[index];
+      if (quote === '"' || quote === "'") {
+        index++;
+        const valueStart = index;
+        while (index < source.length && source[index] !== quote) index++;
+        value = source.slice(valueStart, index);
+        if (source[index] === quote) index++;
+      } else {
+        const valueStart = index;
+        while (index < source.length && !/[\s"'`=<>]/.test(source[index])) index++;
+        value = source.slice(valueStart, index);
+      }
+    }
+    attributes.push({ name, value });
+  }
+  return attributes;
+}
+
 function referencedAssets(html) {
   const references = [];
   const tagPattern = /<(script|link)\b([^>]*)>/gi;
   for (const match of html.matchAll(tagPattern)) {
     const tag = match[1].toLowerCase();
-    const attribute = /\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(match[2]);
-    if (!attribute) continue;
-    const ref = attribute[1] ?? attribute[2] ?? "";
-    if (!ref || ref.startsWith("#") || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(ref)) continue;
-    const url = new URL(ref, "http://journal.local/");
-    if (url.origin !== "http://journal.local") continue;
-    references.push({ tag, ref, url: url.pathname });
+    for (const attribute of parseAttributes(match[2])) {
+      if (attribute.name !== "src" && attribute.name !== "href") continue;
+      const ref = attribute.value;
+      if (!ref || ref.startsWith("#") || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(ref)) continue;
+      const url = new URL(ref, "http://journal.local/");
+      if (url.origin !== "http://journal.local") continue;
+      references.push({ tag, ref, url: url.pathname });
+    }
   }
   return references;
 }

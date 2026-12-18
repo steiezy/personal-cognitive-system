@@ -1,3 +1,4 @@
+import { parse } from "acorn";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6,6 +7,175 @@ import { issue } from "./quality-error.mjs";
 
 function sameItems(left, right) {
   return left.length === right.length && left.every((item, index) => item === right[index]);
+}
+
+function walkAst(node, visit) {
+  if (!node || typeof node.type !== "string") return;
+  visit(node);
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "loc" || key === "range") continue;
+    if (Array.isArray(value)) {
+      for (const child of value) {
+        if (child && typeof child.type === "string") walkAst(child, visit);
+      }
+    } else if (value && typeof value.type === "string") {
+      walkAst(value, visit);
+    }
+  }
+}
+
+function declaredNames(pattern, names = []) {
+  if (!pattern) return names;
+  switch (pattern.type) {
+    case "Identifier":
+      names.push(pattern.name);
+      break;
+    case "ObjectPattern":
+      for (const property of pattern.properties) {
+        if (property.type === "RestElement") declaredNames(property.argument, names);
+        else declaredNames(property.value, names);
+      }
+      break;
+    case "ArrayPattern":
+      for (const element of pattern.elements) declaredNames(element, names);
+      break;
+    case "RestElement":
+      declaredNames(pattern.argument, names);
+      break;
+    case "AssignmentPattern":
+      declaredNames(pattern.left, names);
+      break;
+    default:
+      break;
+  }
+  return names;
+}
+
+function mentionsIdentifier(node, name) {
+  let found = false;
+  walkAst(node, child => {
+    if (!found && child.type === "Identifier" && child.name === name) found = true;
+  });
+  return found;
+}
+
+function isMigrationsEntriesCall(node, importedName) {
+  return node?.type === "CallExpression" &&
+    node.callee?.type === "MemberExpression" &&
+    !node.callee.computed &&
+    node.callee.object?.type === "Identifier" &&
+    node.callee.object.name === importedName &&
+    node.callee.property?.type === "Identifier" &&
+    node.callee.property.name === "entries";
+}
+
+function localMigrationUsageProblems(source) {
+  const problems = [];
+  const add = (message, recommendation) => problems.push({ message, recommendation });
+  let ast;
+  try {
+    ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
+  } catch (error) {
+    add(
+      `cannot parse local.mjs to verify its migration order (${error.message})`,
+      "Keep local.mjs valid ESM with a single openSqlite loop over migrations.entries() from ./migrations.mjs."
+    );
+    return problems;
+  }
+
+  let importedName = null;
+  for (const statement of ast.body) {
+    if (statement.type !== "ImportDeclaration" || statement.source?.value !== "./migrations.mjs") continue;
+    for (const specifier of statement.specifiers) {
+      if (specifier.type !== "ImportSpecifier") continue;
+      const imported = specifier.imported?.name ?? specifier.imported?.value;
+      if (imported === "migrations" && specifier.local?.type === "Identifier") importedName = specifier.local.name;
+    }
+  }
+  if (!importedName) {
+    add(
+      "local.mjs does not import the migration list from ./migrations.mjs",
+      'Import { migrations } from "./migrations.mjs" in local.mjs instead of keeping a second hardcoded list.'
+    );
+    return problems;
+  }
+
+  let openSqlite = null;
+  walkAst(ast, node => {
+    if (!openSqlite && node.type === "FunctionDeclaration" && node.id?.name === "openSqlite") openSqlite = node;
+  });
+  if (!openSqlite) {
+    add(
+      "local.mjs has no openSqlite function for applying migrations",
+      "Keep SQLite migrations inside openSqlite and iterate migrations.entries() from ./migrations.mjs."
+    );
+    return problems;
+  }
+
+  let shadowsBinding = false;
+  const notePattern = pattern => {
+    if (declaredNames(pattern).includes(importedName)) shadowsBinding = true;
+  };
+  walkAst(openSqlite, node => {
+    switch (node.type) {
+      case "VariableDeclarator":
+        notePattern(node.id);
+        break;
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+      case "ArrowFunctionExpression":
+        if (node.id?.name === importedName) shadowsBinding = true;
+        for (const param of node.params) notePattern(param);
+        break;
+      case "ClassDeclaration":
+      case "ClassExpression":
+        if (node.id?.name === importedName) shadowsBinding = true;
+        break;
+      case "CatchClause":
+        if (node.param) notePattern(node.param);
+        break;
+      case "AssignmentExpression":
+        if (node.left?.type === "Identifier" && node.left.name === importedName) shadowsBinding = true;
+        break;
+      case "UpdateExpression":
+        if (node.argument?.type === "Identifier" && node.argument.name === importedName) shadowsBinding = true;
+        break;
+      default:
+        break;
+    }
+  });
+  if (shadowsBinding) {
+    add(
+      `local.mjs shadows or reassigns ${importedName} inside openSqlite, so its migration order may not come from ./migrations.mjs`,
+      `Remove the inner ${importedName} declaration or assignment and iterate the imported ${importedName}.entries() list.`
+    );
+  }
+
+  const loops = [];
+  walkAst(openSqlite, node => {
+    if (node.type === "ForOfStatement") loops.push(node);
+  });
+  if (loops.length !== 1 || !isMigrationsEntriesCall(loops[0]?.right, importedName)) {
+    add(
+      `openSqlite must iterate the imported migration list with a single for-of loop over ${importedName}.entries()`,
+      `Remove any alternate or reversed migration list and keep for (const [index, filename] of ${importedName}.entries()) in openSqlite.`
+    );
+    return problems;
+  }
+
+  const loopBindings = [];
+  if (loops[0].left?.type === "VariableDeclaration") {
+    for (const declaration of loops[0].left.declarations) declaredNames(declaration.id, loopBindings);
+  } else {
+    declaredNames(loops[0].left, loopBindings);
+  }
+  if (loopBindings.length && !loopBindings.some(name => mentionsIdentifier(loops[0].body, name))) {
+    add(
+      `openSqlite iterates ${importedName}.entries() but never uses the loop variables`,
+      "Apply each migration file inside the openSqlite loop that iterates migrations.entries()."
+    );
+  }
+  return problems;
 }
 
 export async function checkMigrations({ root = repoRoot } = {}) {
@@ -154,13 +324,8 @@ export async function checkMigrations({ root = repoRoot } = {}) {
   const localPath = path.join(root, "local.mjs");
   try {
     const localSource = await readFile(localPath, "utf8");
-    if (!/^\s*import\s*\{[^}\n]*\bmigrations\b[^}\n]*\}\s*from\s*["']\.\/migrations\.mjs["'];?\s*$/m.test(localSource)) {
-      issues.push(issue(
-        "R44",
-        "local.mjs",
-        "local.mjs does not import the migration list from ./migrations.mjs",
-        "Import { migrations } from \"./migrations.mjs\" in local.mjs instead of keeping a second hardcoded list."
-      ));
+    for (const problem of localMigrationUsageProblems(localSource)) {
+      issues.push(issue("R44", "local.mjs", problem.message, problem.recommendation));
     }
   } catch (error) {
     issues.push(issue(

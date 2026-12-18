@@ -91,21 +91,28 @@ async function syntheticCopy(t, mutate) {
   return runVerifyQuick(root);
 }
 
+function normalizeText(text) {
+  return text.replace(/\r\n/g, '\n');
+}
+
 async function appendText(root, relative, text) {
   const file = path.join(root, relative);
-  await writeFile(file, await readFile(file, 'utf8') + text);
+  const source = normalizeText(await readFile(file, 'utf8'));
+  await writeFile(file, source + normalizeText(text));
 }
 
 async function prependText(root, relative, text) {
   const file = path.join(root, relative);
-  await writeFile(file, text + await readFile(file, 'utf8'));
+  const source = normalizeText(await readFile(file, 'utf8'));
+  await writeFile(file, normalizeText(text) + source);
 }
 
 async function replaceText(root, relative, before, after) {
   const file = path.join(root, relative);
-  const source = await readFile(file, 'utf8');
-  if (!source.includes(before)) throw new Error(`fixture text not found in ${relative}: ${before}`);
-  await writeFile(file, source.replace(before, after));
+  const source = normalizeText(await readFile(file, 'utf8'));
+  const target = normalizeText(before);
+  if (!source.includes(target)) throw new Error(`fixture text not found in ${relative}: ${before}`);
+  await writeFile(file, source.replace(target, normalizeText(after)));
 }
 
 function assertFailed(result, fragments) {
@@ -306,4 +313,114 @@ test('R44 真实服务器脚本的路径前缀、引号、反斜杠不会绕过�
     await writeFile(file, JSON.stringify(packageJson, null, 2) + '\n');
   });
   assertFailed(result, ['[R44]', 'serve-live-check.mjs', 'vault-server-check.mjs', 'private-https.mjs', 'must not auto-run', '推荐入口']);
+});
+
+for (const [name, change] of [
+  ['Windows 路径', scripts => { scripts.test += ' && node .\\serve-live-check.mjs'; }],
+  ['pretest 钩子', scripts => { scripts.pretest = 'npm run test:live'; }]
+]) {
+  test('R44 自动套件拒绝真实服务脚本入口 ' + name, async t => {
+    const result = await syntheticCopy(t, async root => {
+      const file = path.join(root, 'tests', 'package.json');
+      const pkg = JSON.parse(await readFile(file, 'utf8'));
+      change(pkg.scripts);
+      await writeFile(file, JSON.stringify(pkg));
+    });
+    assertFailed(result, ['[R44]', 'serve-live-check.mjs', 'must not auto-run']);
+  });
+}
+
+test('R43 夹具多行替换兼容 CRLF 检出', async t => {
+  const result = await syntheticCopy(t, async root => {
+    const file = path.join(root, 'scripts', 'browser-assets.mjs');
+    await writeFile(file, normalizeText(await readFile(file, 'utf8')).replace(/\n/g, '\r\n'));
+    await replaceText(
+      root,
+      'scripts/browser-assets.mjs',
+      'export const clientAssets = Object.freeze([\n  Object.freeze({ url: "/", file: "index.html", type: "text/html" }),',
+      'export const clientAssets = Object.freeze([\n  // CRLF fixture replacement.\n  Object.freeze({ url: "/", file: "index.html", type: "text/html" }),'
+    );
+  });
+  assertPassed(result);
+});
+
+test('R43 首页未加引号的合法属性引用不存在脚本时失败', async t => {
+  const result = await syntheticCopy(t, root => replaceText(
+    root,
+    'client/index.html',
+    '<script type="module" src="/app.js"></script>',
+    '<script type="module" src=/qa-missing-entry.js></script>'
+  ));
+  assertFailed(result, ['[R43]', 'client/index.html', '/qa-missing-entry.js', '推荐入口']);
+});
+
+test('R43 data-src 与 data-href 属性不当作真实入口', async t => {
+  const result = await syntheticCopy(t, async root => {
+    await replaceText(
+      root,
+      'client/index.html',
+      '<link rel="stylesheet" href="/style.css">',
+      '<link rel="stylesheet" data-href="/qa-missing-data.css" href="/style.css">'
+    );
+    await replaceText(
+      root,
+      'client/index.html',
+      '<script type="module" src="/app.js"></script>',
+      '<script type="module" data-src="/qa-missing-data.js" src="/app.js"></script>'
+    );
+  });
+  assertPassed(result);
+});
+
+test('R44 local.mjs 导入保留但改用另一份迁移数组时失败', async t => {
+  const result = await syntheticCopy(t, async root => {
+    await replaceText(root, 'local.mjs',
+      'const here = path.dirname(fileURLToPath(import.meta.url));',
+      [
+        'const here = path.dirname(fileURLToPath(import.meta.url));',
+        'const alternateMigrations = ["0003_course_chapters.sql", "0000_journal.sql", "0001_related_records.sql", "0002_continue_record.sql"];'
+      ].join('\n'));
+    await replaceText(root, 'local.mjs',
+      'for (const [index, filename] of migrations.entries()) {',
+      'for (const [index, filename] of alternateMigrations.entries()) {');
+  });
+  assertFailed(result, ['[R44]', 'local.mjs', 'openSqlite', '推荐入口']);
+});
+
+test('R44 local.mjs openSqlite 反向迭代迁移列表时失败', async t => {
+  const result = await syntheticCopy(t, root => replaceText(
+    root,
+    'local.mjs',
+    'for (const [index, filename] of migrations.entries()) {',
+    'for (const [index, filename] of [...migrations].reverse().entries()) {'
+  ));
+  assertFailed(result, ['[R44]', 'local.mjs', 'openSqlite', '推荐入口']);
+});
+
+test('R44 总入口 test 脚本遗漏浏览器套件时失败', async t => {
+  const result = await syntheticCopy(t, async root => {
+    const file = path.join(root, 'tests', 'package.json');
+    const packageJson = JSON.parse(await readFile(file, 'utf8'));
+    packageJson.scripts.test = 'npm run test:api';
+    await writeFile(file, JSON.stringify(packageJson, null, 2) + '\n');
+  });
+  assertFailed(result, ['[R44]', 'tests/package.json', 'test:browser', '推荐入口']);
+});
+
+test('R44 总入口 test 脚本经 npm 别名间接引入真实服务脚本时失败', async t => {
+  const result = await syntheticCopy(t, async root => {
+    const file = path.join(root, 'tests', 'package.json');
+    const packageJson = JSON.parse(await readFile(file, 'utf8'));
+    packageJson.scripts.test += ' && npm run test:live';
+    await writeFile(file, JSON.stringify(packageJson, null, 2) + '\n');
+  });
+  assertFailed(result, ['[R44]', 'tests/package.json', 'serve-live-check.mjs', 'must not auto-run', '推荐入口']);
+});
+
+test('R42 被忽略的产品源码文件报告未覆盖', async t => {
+  const result = await syntheticCopy(t, async root => {
+    await replaceText(root, 'eslint.config.js', '"data/**",', '"data/**",\n      "vault.mjs",');
+    await appendText(root, 'vault.mjs', '\nmissingVaultGlobalForProbe();\n');
+  });
+  assertFailed(result, ['[R42]', 'vault.mjs', 'not covered', '推荐入口']);
 });
