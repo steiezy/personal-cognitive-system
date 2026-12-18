@@ -3,7 +3,13 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { clientAssetPath, clientDir, loadClientAssets, repoRoot } from "./browser-assets.mjs";
-import { issue, QualityError } from "./quality-error.mjs";
+import { issue as baseIssue, QualityError } from "./quality-error.mjs";
+
+// R52 (ARCH-08) reuses this single R43 browser asset deliverability check.
+// Keep the original R43 message unchanged and add the architecture tag.
+function issue(rule, file, detail, action) {
+  return baseIssue(rule, file, detail, action, { architecture: "R52 ARCH-08" });
+}
 
 const BROWSER_ORIGIN = "http://journal.local";
 
