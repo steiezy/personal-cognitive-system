@@ -12,7 +12,9 @@
     "test:quality": "node --test tests/quality.test.mjs",
     "test:architecture": "node --test tests/architecture.test.mjs",
     "verify": "npm run verify:quick && npm test && npm run test:browser",
-    "verify:quick": "node scripts/verify-quick.mjs"
+    "verify:quick": "node scripts/verify-quick.mjs",
+    "pack:release": "node scripts/pack-release.mjs",
+    "verify:release": "node scripts/verify-release.mjs"
   },
   "engines": {
     "node": ">=22.13"
