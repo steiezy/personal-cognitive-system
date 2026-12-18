@@ -287,3 +287,40 @@ test('R44 QA：tests/package.json 的 test 脚本间接追加真实服务脚本�
   });
   assertFailed(result, ['[R44]', 'tests/package.json', '推荐入口']);
 });
+
+test('R42 QA：ESLint 忽略其它产品源码文件时报告未覆盖', async t => {
+  const result = await syntheticCopy(t, async root => {
+    await replaceIn(root, 'eslint.config.js', '"data/**",', '"data/**",\n      "api.mjs",');
+    await appendTo(root, 'api.mjs', '\nmissingApiGlobalForProbe();\n');
+  });
+  assertFailed(result, ['[R42]', 'api.mjs', 'not covered', '推荐入口']);
+});
+
+test('R43 QA：未加引号且带空格的大写入口属性引用不存在脚本失败', async t => {
+  const result = await syntheticCopy(t, root => replaceIn(root, 'client/index.html',
+    '<script type="module" src="/app.js"></script>',
+    '<script type="module" SRC = /qa-missing-entry.js></script>'));
+  assertFailed(result, ['[R43]', 'client/index.html', '/qa-missing-entry.js', '推荐入口']);
+});
+
+test('R44 QA：local.mjs 经中间别名反向迭代迁移清单时失败', async t => {
+  const result = await syntheticCopy(t, async root => {
+    await replaceIn(root, 'local.mjs',
+      'const here = path.dirname(fileURLToPath(import.meta.url));',
+      'const here = path.dirname(fileURLToPath(import.meta.url));\nconst reversedMigrations = [...migrations].reverse();');
+    await replaceIn(root, 'local.mjs',
+      'for (const [index, filename] of migrations.entries()) {',
+      'for (const [index, filename] of reversedMigrations.entries()) {');
+  });
+  assertFailed(result, ['[R44]', 'local.mjs', 'openSqlite', '推荐入口']);
+});
+
+test('R44 QA：tests/package.json 的 posttest 钩子间接运行真实服务脚本时失败', async t => {
+  const result = await syntheticCopy(t, async root => {
+    const packageFile = path.join(root, 'tests', 'package.json');
+    const packageJson = JSON.parse(await readText(packageFile));
+    packageJson.scripts.posttest = 'npm run test:live';
+    await writeText(packageFile, JSON.stringify(packageJson, null, 2) + '\n');
+  });
+  assertFailed(result, ['[R44]', 'tests/package.json', 'serve-live-check.mjs', 'must not auto-run', '推荐入口']);
+});
