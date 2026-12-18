@@ -4,8 +4,8 @@
   "private": true,
   "scripts": {
     "test": "npm run test:api && npm run test:browser",
-    "test:api": "npm --prefix .. run build && node --test --test-reporter=tap local.test.mjs search.test.mjs supplement.test.mjs related.test.mjs continue.test.mjs course.test.mjs private.test.mjs vault.test.mjs conclusions.test.mjs conclusions.qa.test.mjs vault-tailnet.test.mjs quality.test.mjs quality.qa.test.mjs architecture.test.mjs architecture.qa.test.mjs isolation.test.mjs",
-    "test:browser": "npm --prefix .. run build && node --test --test-concurrency=4 browser.cjs supplement.browser.cjs related.browser.cjs continue.browser.cjs course.browser.cjs vault.browser.cjs conclusions.browser.cjs conclusions.qa.browser.cjs quality.qa.browser.cjs",
+    "test:api": "npm --prefix .. run build && node --test --test-reporter=tap local.test.mjs search.test.mjs supplement.test.mjs related.test.mjs continue.test.mjs course.test.mjs private.test.mjs vault.test.mjs conclusions.test.mjs conclusions.qa.test.mjs vault-tailnet.test.mjs quality.test.mjs quality.qa.test.mjs architecture.test.mjs architecture.qa.test.mjs isolation.test.mjs isolation.qa.test.mjs",
+    "test:browser": "npm --prefix .. run build && node --test --test-concurrency=4 browser.cjs supplement.browser.cjs related.browser.cjs continue.browser.cjs course.browser.cjs vault.browser.cjs conclusions.browser.cjs conclusions.qa.browser.cjs quality.qa.browser.cjs isolation.qa.browser.cjs",
     "test:private-https": "node private-https.mjs",
     "test:server": "node vault-server-check.mjs",
     "test:live": "node serve-live-check.mjs"
