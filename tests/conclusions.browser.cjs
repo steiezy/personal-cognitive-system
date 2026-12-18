@@ -133,9 +133,9 @@ test("R34 从聊天选两条、搜索补选一条，保存后回到三条原话�
   const firstText = "依据一：复盘时看到单局输赢影响判断。";
   const secondText = "依据二：连续记录里出现过同样模式。";
   const thirdText = "依据三：搜索补选的反例。";
-  const first = await apiMessage(url, firstText, "随手聊", [image]);
-  const second = await apiMessage(url, secondText, "随手聊");
-  const third = await apiMessage(url, thirdText, "复盘");
+  await apiMessage(url, firstText, "随手聊", [image]);
+  await apiMessage(url, secondText, "随手聊");
+  await apiMessage(url, thirdText, "复盘");
 
   const page = await mobilePage(t);
   await messageWith(page, firstText).waitFor();
@@ -260,7 +260,7 @@ test("R36 修订时移除旧依据并加入新反例，旧版保留原判断与�
   const a = await apiMessage(url, aText, "修订");
   const b = await apiMessage(url, bText, "修订");
   const c = await apiMessage(url, cText, "修订");
-  const d = await apiMessage(url, dText, "修订");
+  await apiMessage(url, dText, "修订");
   const conclusionId = crypto.randomUUID();
   const originalText = "原来的判断：依据甲乙丙。";
   await apiConclusion(url, {

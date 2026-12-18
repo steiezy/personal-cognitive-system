@@ -31,7 +31,7 @@ async function check(name, fn) {
 
 // 只允许只读路由，避免误触私人内容。
 function allowed(route) {
-  return route === '/' || route === '/api/health' || /^\/[A-Za-z0-9._~\/-]+\.(?:js|css|png|svg|ico|webmanifest)$/.test(route);
+  return route === '/' || route === '/api/health' || /^\/[A-Za-z0-9._~/-]+\.(?:js|css|png|svg|ico|webmanifest)$/.test(route);
 }
 
 async function get(route, headers = {}) {

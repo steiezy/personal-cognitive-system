@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Readable } from "node:stream";
 import worker from "./dist/server/index.js";
+import { migrations } from "./migrations.mjs";
 import { openVault } from "./vault.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -92,7 +93,6 @@ async function openSqlite(data) {
   await mkdir(data, {recursive: true});
   const sqlite = new DatabaseSync(path.join(data, "journal.sqlite"));
   sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-  const migrations = ["0000_journal.sql", "0001_related_records.sql", "0002_continue_record.sql", "0003_course_chapters.sql"];
   for (const [index, filename] of migrations.entries()) {
     const version = index + 1;
     if (sqlite.prepare("PRAGMA user_version").get().user_version >= version) continue;
