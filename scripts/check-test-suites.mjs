@@ -166,33 +166,34 @@ export async function checkTestSuites({ root = repoRoot } = {}) {
   const scripts = packageJson?.scripts ?? {};
   let rootScripts = {};
   try {
-    const rootPackage = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
-    rootScripts = rootPackage?.scripts ?? {};
+    const rootManifest = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
+    rootScripts = rootManifest?.scripts ?? {};
   } catch {
     rootScripts = {};
   }
 
   const testsPackage = { label: "tests/package.json", dir: path.resolve(testsDir), scripts };
+  const rootPackage = { label: "package.json", dir: path.resolve(root), scripts: rootScripts };
   const packages = new Map([
     [testsPackage.dir, testsPackage],
-    [path.resolve(root), { label: "package.json", dir: path.resolve(root), scripts: rootScripts }]
+    [rootPackage.dir, rootPackage]
   ]);
   const suites = [
     { script: "test:api", label: "API", matches: isApiTest },
     { script: "test:browser", label: "browser", matches: isBrowserTest }
   ];
 
-  const checkRealServerToken = (scriptName, token) => {
+  const checkRealServerToken = (file, scriptName, token) => {
     const target = commandTargetName(token);
     if (REAL_SERVER_SCRIPTS.includes(target)) {
       pushIssue(
-        "tests/package.json",
+        file,
         `${scriptName} must not auto-run real server script tests/${target} (token ${token})`,
         `Remove ${token} from ${scriptName}; keep real-server checks behind their dedicated manual test:* script.`
       );
     } else if (target === "local.mjs") {
       pushIssue(
-        "tests/package.json",
+        file,
         `${scriptName} must not auto-run local service entry local.mjs (token ${token})`,
         `Remove ${token} from ${scriptName}; keep starting the local service out of automatic test scripts.`
       );
@@ -203,7 +204,7 @@ export async function checkTestSuites({ root = repoRoot } = {}) {
     const key = `${packageInfo.dir}::${scriptName}`;
     if (stack.includes(key)) {
       pushIssue(
-        "tests/package.json",
+        packageInfo.label,
         `automatic npm scripts have a cycle through ${scriptName}`,
         "Keep automatic test script aliases acyclic and explicit."
       );
@@ -220,7 +221,7 @@ export async function checkTestSuites({ root = repoRoot } = {}) {
     const parsed = splitAutomaticScript(command);
     if (parsed.error) {
       pushIssue(
-        "tests/package.json",
+        packageInfo.label,
         `${scriptName} uses unsupported automatic script syntax (${parsed.error})`,
         `Keep ${scriptName} as a plain && chain of npm run aliases or node commands so verify:quick can inspect it without executing it.`
       );
@@ -228,12 +229,12 @@ export async function checkTestSuites({ root = repoRoot } = {}) {
     }
     for (const tokens of parsed.segments) {
       if (!tokens.length) continue;
-      for (const token of tokens) checkRealServerToken(scriptName, token);
+      for (const token of tokens) checkRealServerToken(packageInfo.label, scriptName, token);
       const npm = parseNpmInvocation(tokens, packageInfo.dir);
       if (npm) {
         if (npm.error) {
           pushIssue(
-            "tests/package.json",
+            packageInfo.label,
             `${scriptName} has unsupported npm invocation (${npm.error})`,
             "Use only npm run <script> (optionally with --prefix) in automatic test scripts."
           );
@@ -242,7 +243,7 @@ export async function checkTestSuites({ root = repoRoot } = {}) {
         const targetPackage = packages.get(path.resolve(npm.directory));
         if (!targetPackage) {
           pushIssue(
-            "tests/package.json",
+            packageInfo.label,
             `${scriptName} runs npm script ${npm.scriptName} in an unsupported directory ${npm.directory}`,
             "Keep automatic test aliases inside tests/package.json or the repository root package.json."
           );
@@ -263,12 +264,36 @@ export async function checkTestSuites({ root = repoRoot } = {}) {
       const executable = commandTargetName(tokens[0]).toLowerCase();
       if (executable === "node" || executable === "node.exe") continue;
       pushIssue(
-        "tests/package.json",
+        packageInfo.label,
         `${scriptName} uses unsupported command ${tokens[0]} in an automatic test script`,
         "Keep automatic test scripts limited to npm run aliases and node commands; move manual tools outside test, test:api, and test:browser."
       );
     }
   };
+
+  // Follow both package entry points, including pre/post hooks, without running any scripts.
+  const rootEntries = {
+    test: ["test:api"],
+    "test:browser": ["test:browser"],
+    "verify:quick": [],
+    verify: ["test:api", "test:browser"]
+  };
+  for (const [entry, required] of Object.entries(rootEntries)) {
+    if (!rootScripts[entry]) {
+      pushIssue("package.json", "missing root script " + entry, "Restore the root " + entry + " command.");
+      continue;
+    }
+    const state = { invoked: new Set() };
+    inspectScript(rootPackage, entry, state, []);
+    for (const suite of required) {
+      if (!state.invoked.has(testsPackage.dir + "::" + suite)) {
+        pushIssue("package.json", entry + " skips " + suite, "Run npm --prefix tests run " + suite + " from the root entry.");
+      }
+    }
+    if (entry === "verify" && !state.invoked.has(rootPackage.dir + "::verify:quick")) {
+      pushIssue("package.json", "verify skips verify:quick", "Start verify with npm run verify:quick.");
+    }
+  }
 
   const automaticScripts = ["test", "test:api", "test:browser"];
   let testState = null;

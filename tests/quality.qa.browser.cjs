@@ -6,6 +6,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // Orca 003 Q01 独立浏览器验证：现有首页、样式与脚本由实际 Worker 提供；
 // 另在临时副本加入两级嵌套模块，用真实 Edge 加载并确认模块实际执行。
@@ -32,11 +33,7 @@ const REAL_SERVER_SCRIPTS = ["private-https.mjs", "serve-live-check.mjs", "vault
 let browser;
 
 function isolatedEnv(extra = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/^(?:JOURNAL_|SHIJI_)/.test(key)) delete env[key];
-  }
-  return { ...env, ...extra };
+  return createServiceEnv(extra);
 }
 
 async function readText(file) {

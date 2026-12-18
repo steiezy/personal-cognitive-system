@@ -6,6 +6,9 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { decodeNote, readConclusionVersion } from '../vault-format.mjs';
+import serviceEnvModule from './helpers/service-env.cjs';
+
+const { createServiceEnv } = serviceEnvModule;
 
 // 第七阶段「从多条原始记录整理一条结论」服务端验收：
 // R34 创建与找回、R35 反向查看、R36 修订与追溯、R37 持久性与重试。
@@ -29,11 +32,12 @@ function serverFactory(t, dirs) {
     for (const dir of dirs) await rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return async function start({ vault, data, extraEnv = {} } = {}) {
-    const env = { ...process.env, PORT: '0', ...extraEnv };
-    delete env.JOURNAL_VAULT;
-    delete env.JOURNAL_DATA;
-    if (vault) env.JOURNAL_VAULT = vault;
-    if (data) env.JOURNAL_DATA = data;
+    const env = createServiceEnv({
+      PORT: '0',
+      ...extraEnv,
+      ...(vault ? { JOURNAL_VAULT: vault } : {}),
+      ...(data ? { JOURNAL_DATA: data } : {})
+    });
     const child = spawn(process.execPath, ['local.mjs'], {
       cwd: new URL('../', import.meta.url), env, stdio: ['ignore', 'pipe', 'pipe']
     });

@@ -2,6 +2,20 @@
 
 本轮验收「随手记录，日后找回」。从一条含原话、链接和照片的消息开始，检查它保存在哪里，换个说法能否找回，点开后是不是当时那条。开发范围和后续迭代见[项目说明](../README.md)。
 
+## 003 Q03 · 本地与 GitHub 检查
+
+在项目根目录运行 `npm ci`、`npm --prefix tests ci`。Windows 默认使用已安装的 Edge。Linux 进入 tests/ 运行 `./node_modules/.bin/playwright install --with-deps chromium`，再回到项目根目录运行 `npm run verify`。完整入口依次运行下表三个命令，遇错停止。仅做日常快速检查时使用第一条。
+
+| GitHub 检查 | 本地命令 | 核对内容 |
+| --- | --- | --- |
+| static-quality | `npm run verify:quick` | 代码环境、资源、迁移、测试入口与依赖方向 |
+| api-linux | `npm test` | API、存储、质量和架构用例。Linux 要求三项 R32 均有通过记录且无跳过 |
+| browser | `npm run test:browser` | 锁文件对应的 Playwright 与 Chromium |
+
+面向 main 的 PR 及推送到 main 使用相同工作流。三个任务使用独立运行器与只读权限，不部署。合入前按当前 PR 最新提交逐项核对检查和独立 QA 回执，缺失、取消、过期、失败都不能当作通过。若仓库没有强制保护，由合并负责人完成核对。
+
+自动 API 套件始终使用当前检出目录，只有单独执行 vault-tailnet.test.mjs 时才读取 SHIJI_RELEASE。测试服务只使用用例指定的临时存储和端口。不要用真实个人库进行故障验证。真实 HTTPS、Tailscale Serve、systemd、test:live 和手机 H01 另行记录，不加入自动入口。
+
 ## 通过 Git 交接
 
 1. **开发。** Codex 在[开发工单](../docs/tasks/)中写明必测编号和通过条件，Claude Code 实现后直接将工单、分支、完整产品提交 SHA、验收编号与已知限制发给 Orca「测试负责人」。

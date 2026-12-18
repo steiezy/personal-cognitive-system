@@ -6,6 +6,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // Orca 补测（浏览器）。覆盖 R09 的输入边界与有效格式，以及 R10 的草稿存储。
 const project = path.resolve(__dirname, "..");
@@ -26,7 +27,7 @@ before(async () => {
   data = await mkdtemp(path.join(tmpdir(), "shiji-supplement-"));
   server = spawn(process.execPath, ["local.mjs"], {
     cwd: project,
-    env: { ...process.env, JOURNAL_DATA: data, PORT: "0" },
+    env: createServiceEnv({ JOURNAL_DATA: data, PORT: "0" }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   url = await new Promise((resolve, reject) => {

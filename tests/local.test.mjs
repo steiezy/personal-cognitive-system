@@ -6,6 +6,9 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import serviceEnvModule from './helpers/service-env.cjs';
+
+const { createServiceEnv } = serviceEnvModule;
 
 const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=',
@@ -32,7 +35,7 @@ async function fixture(t) {
     async start() {
       const child = spawn(process.execPath, ['local.mjs'], {
         cwd: new URL('../', import.meta.url),
-        env: { ...process.env, PORT: '0', JOURNAL_DATA: data },
+        env: createServiceEnv({ PORT: '0', JOURNAL_DATA: data }),
         stdio: ['ignore', 'pipe', 'pipe']
       });
       const lines = createInterface({ input: child.stdout });

@@ -6,6 +6,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // 第六阶段浏览器补测：R27/R28 在 vault 模式下，外部编辑器改写 Markdown 后，
 // 网页、搜索和定位仍读到同一 ID 的修改后正文、可点击链接与原图。
@@ -43,8 +44,7 @@ async function waitForUrl(child, stderrRef) {
 
 before(async () => {
   vault = await mkdtemp(path.join(tmpdir(), "shiji-vault-browser-"));
-  const env = { ...process.env, JOURNAL_VAULT: vault, PORT: "0" };
-  delete env.JOURNAL_DATA;
+  const env = createServiceEnv({ JOURNAL_VAULT: vault, PORT: "0" });
   server = spawn(process.execPath, ["local.mjs"], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
   url = await waitForUrl(server, { value: "" });
   const channel = process.env.PLAYWRIGHT_CHANNEL || (process.platform === "win32" ? "msedge" : undefined);

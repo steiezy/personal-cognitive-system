@@ -6,6 +6,9 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import serviceEnvModule from './helpers/service-env.cjs';
+
+const { createServiceEnv } = serviceEnvModule;
 
 // 第四阶段「按课程章节记录与复习」服务端验收：R19/R20 章节与顺序、R22 隔离/升级/重启。
 const MIGRATIONS = [
@@ -35,7 +38,7 @@ function withServer(t, data) {
     async start() {
       child = spawn(process.execPath, ['local.mjs'], {
         cwd: new URL('../', import.meta.url),
-        env: { ...process.env, PORT: '0', JOURNAL_DATA: data },
+        env: createServiceEnv({ PORT: '0', JOURNAL_DATA: data }),
         stdio: ['ignore', 'pipe', 'pipe']
       });
       const lines = createInterface({ input: child.stdout });

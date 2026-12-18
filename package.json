@@ -11,6 +11,7 @@
     "test:browser": "npm --prefix tests run test:browser",
     "test:quality": "node --test tests/quality.test.mjs",
     "test:architecture": "node --test tests/architecture.test.mjs",
+    "verify": "npm run verify:quick && npm test && npm run test:browser",
     "verify:quick": "node scripts/verify-quick.mjs"
   },
   "engines": {

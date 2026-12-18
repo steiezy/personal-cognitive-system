@@ -6,6 +6,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // 第七阶段补充验收（Orca）：R34–R37 的独立浏览器复核。
 // 覆盖开发侧用例未覆盖的点：修订后旧来源的反向入口消失、旧版来源顺序与定位、
@@ -44,10 +45,7 @@ function waitForUrl(child, stderrRef) {
 }
 
 async function startJournal(overrides) {
-  const env = { ...process.env, ...overrides, PORT: "0" };
-  delete env.JOURNAL_DATA;
-  delete env.JOURNAL_VAULT;
-  Object.assign(env, overrides);
+  const env = createServiceEnv({ PORT: "0", ...overrides });
   const child = spawn(process.execPath, ["local.mjs"], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
   const base = await waitForUrl(child, { value: "" });
   if (blockedPort(base)) {
