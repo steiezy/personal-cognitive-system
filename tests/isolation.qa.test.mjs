@@ -9,8 +9,10 @@ import { fileURLToPath } from 'node:url';
 import serviceEnvModule from './helpers/service-env.cjs';
 
 // Orca 003 Q03 独立验收用例：隔离辅助的独立继承配置、伪造父环境下的实际
-// API/浏览器用例、CI 工作流与包脚本同源，以及合成副本中的 R55 故障/恢复与
-// O2 根脚本钩子反例。仅使用临时目录与合成文件，不读写真实 Vault、凭据或服务。
+// API 用例、CI 工作流与包脚本同源，以及合成副本中的 R55 故障/恢复与
+// O2 根脚本钩子反例。浏览器用例隔离验证放在 isolation.qa.browser.cjs，
+// 由 test:browser 运行，避免 GitHub Linux API 任务依赖 Chromium。
+// 仅使用临时目录与合成文件，不读写真实 Vault、凭据或服务。
 
 const { createServiceEnv, isInheritedServiceEnvKey } = serviceEnvModule;
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -47,8 +49,8 @@ async function makeMarkerDirectory(parent, label) {
   return directory;
 }
 
-function forgedParentEnv(fakeVault, fakeData, { proxies }) {
-  const env = {
+function forgedParentEnv(fakeVault, fakeData) {
+  return {
     ...createServiceEnv({}, process.env),
     JOURNAL_VAULT: fakeVault,
     JOURNAL_DATA: fakeData,
@@ -60,17 +62,14 @@ function forgedParentEnv(fakeVault, fakeData, { proxies }) {
     SHIJI_LIVE_ORIGIN: 'https://qa-forged.test:9443',
     SHIJI_CADDY: path.join(fakeVault, 'qa-caddy'),
     SHIJI_PASSWORD_HASH: 'qa-forged-hash',
-    PORT: '70001'
+    PORT: '70001',
+    HTTP_PROXY: 'http://127.0.0.1:9',
+    HTTPS_PROXY: 'http://127.0.0.1:9',
+    ALL_PROXY: 'socks5://127.0.0.1:9',
+    NO_PROXY: 'localhost,127.0.0.1',
+    npm_config_proxy: 'http://127.0.0.1:9',
+    NODE_USE_ENV_PROXY: '1'
   };
-  if (proxies) {
-    env.HTTP_PROXY = 'http://127.0.0.1:9';
-    env.HTTPS_PROXY = 'http://127.0.0.1:9';
-    env.ALL_PROXY = 'socks5://127.0.0.1:9';
-    env.NO_PROXY = 'localhost,127.0.0.1';
-    env.npm_config_proxy = 'http://127.0.0.1:9';
-    env.NODE_USE_ENV_PROXY = '1';
-  }
-  return env;
 }
 
 function runNodeTestFile(name, env, { timeout = 120000 } = {}) {
@@ -264,27 +263,21 @@ test('R53 隔离辅助清除独立构造的继承存储、代理、身份与服�
   assert.equal('JOURNAL_SOCKET' in explicit, false);
 });
 
-test('R53 伪造父环境下实际 SQLite/Vault API 与浏览器用例通过且假 Vault 文件清单不变', { timeout: 240000 }, async t => {
+test('R53 伪造父环境下实际 SQLite/Vault API 用例通过且假 Vault 文件清单不变', { timeout: 240000 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'shiji-qa-forged-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   const fakeVault = await makeMarkerDirectory(root, 'fake vault');
   const fakeData = await makeMarkerDirectory(root, 'fake data');
   const fakeVaultBefore = await snapshotTree(fakeVault);
   const fakeDataBefore = await snapshotTree(fakeData);
-  const forgedWithProxies = forgedParentEnv(fakeVault, fakeData, { proxies: true });
+  const forged = forgedParentEnv(fakeVault, fakeData);
 
   for (const name of ['related.test.mjs', 'private.test.mjs', 'conclusions.qa.test.mjs']) {
-    const result = await runNodeTestFileStable(name, forgedWithProxies, { timeout: 120000 });
+    const result = await runNodeTestFileStable(name, forged, { timeout: 120000 });
     assert.equal(result.code, 0, `${name} 在伪造父环境下应通过：\n${outputOf(result)}`);
-    assert.deepEqual(await snapshotTree(fakeVault), fakeVaultBefore, `${name} 不应改写真假 Vault`);
+    assert.deepEqual(await snapshotTree(fakeVault), fakeVaultBefore, `${name} 不应改写继承的假 Vault`);
     assert.deepEqual(await snapshotTree(fakeData), fakeDataBefore, `${name} 不应改写继承的父数据目录`);
   }
-
-  const forgedBrowser = forgedParentEnv(fakeVault, fakeData, { proxies: false });
-  const browserResult = await runNodeTestFileStable('conclusions.browser.cjs', forgedBrowser, { timeout: 120000 });
-  assert.equal(browserResult.code, 0, `conclusions.browser.cjs 在伪造父环境下应通过：\n${outputOf(browserResult)}`);
-  assert.deepEqual(await snapshotTree(fakeVault), fakeVaultBefore, '浏览器用例不应改写继承的假 Vault');
-  assert.deepEqual(await snapshotTree(fakeData), fakeDataBefore, '浏览器用例不应改写继承的父数据目录');
 });
 
 test('R54 工作流与根/tests 包脚本同源、锁定 Chromium、接入隔离用例且只读隔离', async () => {
@@ -299,6 +292,7 @@ test('R54 工作流与根/tests 包脚本同源、锁定 Chromium、接入隔离
   assert.match(testsPackage.scripts['test:api'], /--test-reporter=tap\b/);
   assert.match(testsPackage.scripts['test:api'], /(?:^|\s)isolation\.test\.mjs(?:\s|$)/);
   assert.match(testsPackage.scripts['test:api'], /(?:^|\s)isolation\.qa\.test\.mjs(?:\s|$)/);
+  assert.match(testsPackage.scripts['test:browser'], /(?:^|\s)isolation\.qa\.browser\.cjs(?:\s|$)/);
 
   assert.match(workflow, /on:\s*\n\s*pull_request:\s*\n\s*branches:\s*\[main\]\s*\n\s*push:\s*\n\s*branches:\s*\[main\]/);
   assert.match(workflow, /permissions:\s*\n\s*contents:\s*read\s*(?:\n|$)/);
@@ -328,9 +322,11 @@ test('R54 工作流与根/tests 包脚本同源、锁定 Chromium、接入隔离
     if (!entry.isFile()) continue;
     if (entry.name.endsWith('.test.mjs')) {
       assert.ok(apiSuite.includes(entry.name), `test:api 应发现 ${entry.name}`);
+      assert.ok(!browserSuite.includes(entry.name), `浏览器套件不应运行 API 用例 ${entry.name}`);
     }
     if (entry.name === 'browser.cjs' || entry.name.endsWith('.browser.cjs')) {
       assert.ok(browserSuite.includes(entry.name), `test:browser 应发现 ${entry.name}`);
+      assert.ok(!apiSuite.includes(entry.name), `API 套件不应直接运行浏览器用例 ${entry.name}（api-linux 未安装 Chromium）`);
     }
   }
 });
