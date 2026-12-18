@@ -267,3 +267,23 @@ test('R44 QA：local.mjs 保留导入但实际使用另一份乱序迁移清单�
   });
   assertFailed(result, ['[R44]', 'local.mjs', '推荐入口']);
 });
+
+test('R44 QA：tests/package.json 的 test 脚本遗漏浏览器套件时失败', async t => {
+  const result = await syntheticCopy(t, async root => {
+    const packageFile = path.join(root, 'tests', 'package.json');
+    const packageJson = JSON.parse(await readText(packageFile));
+    packageJson.scripts.test = 'npm run test:api';
+    await writeText(packageFile, JSON.stringify(packageJson, null, 2) + '\n');
+  });
+  assertFailed(result, ['[R44]', 'tests/package.json', '推荐入口']);
+});
+
+test('R44 QA：tests/package.json 的 test 脚本间接追加真实服务脚本时失败', async t => {
+  const result = await syntheticCopy(t, async root => {
+    const packageFile = path.join(root, 'tests', 'package.json');
+    const packageJson = JSON.parse(await readText(packageFile));
+    packageJson.scripts.test += ' && npm run test:live';
+    await writeText(packageFile, JSON.stringify(packageJson, null, 2) + '\n');
+  });
+  assertFailed(result, ['[R44]', 'tests/package.json', '推荐入口']);
+});
