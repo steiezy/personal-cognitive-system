@@ -464,3 +464,155 @@ test('Worker 构建失败仍报告具体架构错误，且 local 生成物不误
   assert.ok(!output.includes('unknown dependency "./dist/server/index.js"'), `不应把 local 的生成物报成未知依赖：\n${output}`);
   assert.ok(!output.includes('[R45-R52 ARCH-00] local.mjs'), `不应报告 local.mjs 依赖分类错误：\n${output}`);
 });
+
+const DRAFTS_ASSET_LINE = '  Object.freeze({ url: "/drafts.js", file: "drafts.js", type: "application/javascript" })';
+
+test('R63 ARCH-09 正例：编辑状态纯数据与纯本地辅助、注释字符串及局部同名不误报', async t => {
+  const result = await syntheticCopy(t, async root => {
+    await writeText(path.join(root, 'client', 'conclusions', 'qa-pure-helper.js'), [
+      'export function pureLabel(fetch, document) {',
+      '  const window = { localStorage: "local" };',
+      '  const probe = { fetch: 1, document: 2, window, navigator: 3 };',
+      '  return fetch + document + window.localStorage + probe.fetch + probe.document + probe.navigator;',
+      '}',
+      ''
+    ].join('\n'));
+    await replaceIn(root, 'scripts/browser-assets.mjs', DRAFTS_ASSET_LINE, [
+      '  Object.freeze({ url: "/conclusions/qa-pure-helper.js", file: "conclusions/qa-pure-helper.js", type: "application/javascript" }),',
+      DRAFTS_ASSET_LINE
+    ].join('\n'));
+    await appendTo(root, 'client/conclusions/editor-state.js', [
+      '',
+      '// 注释里的 document fetch localStorage window 不是全局访问。',
+      'import { pureLabel } from "./qa-pure-helper.js";',
+      'export const qaPureText = "document fetch window localStorage indexedDB";',
+      'export function qaPureLocals(fetch, document, window, localStorage) {',
+      '  const indexedDB = { open: () => 0 };',
+      '  const probe = { fetch: 1, document: 2, window: 3, localStorage: 4, navigator: 5 };',
+      '  return pureLabel(fetch, document) + window + localStorage + indexedDB.open() +',
+      '    probe.fetch + probe.document + probe.window + probe.localStorage + probe.navigator;',
+      '}',
+      ''
+    ].join('\n'));
+  });
+  assertPassed(result);
+  assert.ok(outputOf(result).includes('verify:quick passed'));
+});
+
+test('R63 ARCH-09 反例：编辑状态直接访问 DOM、网络和存储全局失败并定位文件', async t => {
+  const result = await syntheticCopy(t, root => appendTo(root, 'client/conclusions/editor-state.js', [
+    '',
+    'export function qaLeakDirect() {',
+    '  const title = document.title;',
+    '  const response = fetch("/api/qa");',
+    '  localStorage.setItem("qa", "1");',
+    '  const db = indexedDB;',
+    '  const locks = navigator.locks;',
+    '  const remote = globalThis.fetch;',
+    '  const host = globalThis;',
+    '  const width = window.innerWidth;',
+    '  return [title, response, localStorage, db, locks, remote, host, width];',
+    '}',
+    ''
+  ].join('\n')));
+  assertFailed(result, [
+    '[R63 ARCH-09]',
+    'client/conclusions/editor-state.js',
+    '"document"',
+    '"fetch"',
+    '"localStorage"',
+    '"indexedDB"',
+    '"navigator"',
+    '"globalThis"',
+    '"window"',
+    'DOM',
+    '网络',
+    '存储',
+    '推荐入口'
+  ]);
+  const output = outputOf(result);
+  assert.match(output, /line \d+: editor state rules/);
+  assert.ok(!output.includes('browser JavaScript failed to compile'), `不应是语法或构建错误：\n${output}`);
+});
+
+test('R63 ARCH-09 反例：编辑状态经本地模块访问存储全局时报告完整依赖链', async t => {
+  const result = await syntheticCopy(t, async root => {
+    await writeText(path.join(root, 'client', 'conclusions', 'qa-storage-helper.js'), [
+      'export function readStored(key) {',
+      '  return sessionStorage.getItem(key);',
+      '}',
+      ''
+    ].join('\n'));
+    await replaceIn(root, 'scripts/browser-assets.mjs', DRAFTS_ASSET_LINE, [
+      '  Object.freeze({ url: "/conclusions/qa-storage-helper.js", file: "conclusions/qa-storage-helper.js", type: "application/javascript" }),',
+      DRAFTS_ASSET_LINE
+    ].join('\n'));
+    await appendTo(root, 'client/conclusions/editor-state.js', [
+      '',
+      'import { readStored } from "./qa-storage-helper.js";',
+      'export const qaReadStored = readStored;',
+      ''
+    ].join('\n'));
+  });
+  assertFailed(result, [
+    '[R63 ARCH-09]',
+    'client/conclusions/qa-storage-helper.js',
+    'line 2',
+    '"sessionStorage"',
+    'client/conclusions/editor-state.js -> client/conclusions/qa-storage-helper.js: sessionStorage',
+    '推荐入口'
+  ]);
+  const output = outputOf(result);
+  assert.ok(!output.includes('[R43]'), `已登记本地辅助模块不应触发交付资源错误：\n${output}`);
+});
+
+test('R63 ARCH-09 反例：编辑状态直接或经本地模块反向依赖视图与页面失败', async t => {
+  const directView = await syntheticCopy(t, root => appendTo(root, 'client/conclusions/editor-state.js', [
+    '',
+    'import { createConclusionEditorView } from "./editor-view.js";',
+    'export const qaViewBridge = createConclusionEditorView;',
+    ''
+  ].join('\n')));
+  assertFailed(directView, [
+    '[R63 ARCH-09]',
+    'client/conclusions/editor-state.js',
+    'reverse-depend',
+    'client/conclusions/editor-state.js -> client/conclusions/editor-view.js',
+    '推荐入口'
+  ]);
+
+  const indirectView = await syntheticCopy(t, async root => {
+    await writeText(path.join(root, 'client', 'conclusions', 'qa-view-helper.js'),
+      'export { createConclusionEditorView } from "./editor-view.js";\n');
+    await replaceIn(root, 'scripts/browser-assets.mjs', DRAFTS_ASSET_LINE, [
+      '  Object.freeze({ url: "/conclusions/qa-view-helper.js", file: "conclusions/qa-view-helper.js", type: "application/javascript" }),',
+      DRAFTS_ASSET_LINE
+    ].join('\n'));
+    await appendTo(root, 'client/conclusions/editor-state.js', [
+      '',
+      'import { createConclusionEditorView } from "./qa-view-helper.js";',
+      'export const qaViewBridge = createConclusionEditorView;',
+      ''
+    ].join('\n'));
+  });
+  assertFailed(indirectView, [
+    '[R63 ARCH-09]',
+    'client/conclusions/editor-state.js',
+    'reverse-depend',
+    'client/conclusions/editor-state.js -> client/conclusions/qa-view-helper.js -> client/conclusions/editor-view.js',
+    '推荐入口'
+  ]);
+
+  const pageDependency = await syntheticCopy(t, root => appendTo(root, 'client/conclusions/editor-state.js', [
+    '',
+    'import "../app.js";',
+    ''
+  ].join('\n')));
+  assertFailed(pageDependency, [
+    '[R63 ARCH-09]',
+    'client/conclusions/editor-state.js',
+    'reverse-depend',
+    'client/conclusions/editor-state.js -> client/app.js',
+    '推荐入口'
+  ]);
+});

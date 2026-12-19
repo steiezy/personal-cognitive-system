@@ -58,5 +58,5 @@ if (failures.length) {
   console.error(`verify:quick failed with ${failures.length} issue(s). 推荐入口: fix the reported files, then rerun npm run verify:quick.`);
   process.exitCode = 1;
 } else {
-  console.log("verify:quick passed: R42 lint, R43 built browser assets and served URLs, R44 migrations and test suite discovery, R45-R52 architecture rules.");
+  console.log("verify:quick passed: R42 lint, R43 built browser assets and served URLs, R44 migrations and test suite discovery, R45-R52/R63 architecture rules.");
 }

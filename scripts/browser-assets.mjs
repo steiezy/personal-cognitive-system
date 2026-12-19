@@ -9,6 +9,9 @@ export const clientAssets = Object.freeze([
   Object.freeze({ url: "/", file: "index.html", type: "text/html" }),
   Object.freeze({ url: "/style.css", file: "style.css", type: "text/css" }),
   Object.freeze({ url: "/app.js", file: "app.js", type: "application/javascript" }),
+  Object.freeze({ url: "/conclusions/editor-state.js", file: "conclusions/editor-state.js", type: "application/javascript" }),
+  Object.freeze({ url: "/conclusions/save-conclusion.js", file: "conclusions/save-conclusion.js", type: "application/javascript" }),
+  Object.freeze({ url: "/conclusions/editor-view.js", file: "conclusions/editor-view.js", type: "application/javascript" }),
   Object.freeze({ url: "/drafts.js", file: "drafts.js", type: "application/javascript" })
 ]);
 

@@ -1,4 +1,7 @@
 import {openDraftStore} from "./drafts.js";
+import {createNewEditor, createRevisionEditor, removeEditorSource, selectEditorSources, setEditorText} from "./conclusions/editor-state.js";
+import {saveConclusion} from "./conclusions/save-conclusion.js";
+import {createConclusionEditorView} from "./conclusions/editor-view.js";
 
 const $ = (id) => document.getElementById(id);
 const HOME = "随手聊";
@@ -85,6 +88,7 @@ let conclusionsStatus = "idle";
 let conclusionListRequest = 0;
 const selectedSources = new Set();
 let conclusionEditor = null;
+let nextEditorInstance = 0;
 function draftFor(routeCategory) {
   const key=JSON.stringify(routeCategory);
   if (!drafts.has(key)) {
@@ -688,91 +692,53 @@ function conclusionSourceCard(sourceId, conclusionId) {
   card.append(locate);
   return card;
 }
-function editorSourceRow(sourceId) {
+function describeEditorSource(sourceId) {
   const message=messagesById.get(sourceId);
-  const row=node("div","editor-source");
-  const info=node("div","editor-source-info");
-  info.append(node("p","source-excerpt",message ? sourceExcerpt(message) : "原记录不可用"));
-  if (message) info.append(node("p","source-meta",message.category+" · "+savedAt(message.createdAt)));
-  const remove=node("button","subtle-button","移除依据");
-  remove.type="button";
-  remove.setAttribute("aria-label","移除依据："+(message ? sourceExcerpt(message,30) : sourceId));
-  remove.addEventListener("click",()=>{
-    if (!conclusionEditor) return;
-    conclusionEditor.sourceIds=conclusionEditor.sourceIds.filter(id=>id!==sourceId);
-    drawEditorSources();
-  });
-  row.append(info,remove);
-  return row;
+  return {
+    excerpt: message ? sourceExcerpt(message) : "原记录不可用",
+    meta: message ? message.category+" · "+savedAt(message.createdAt) : null,
+    removeLabel: "移除依据："+(message ? sourceExcerpt(message,30) : sourceId)
+  };
 }
-function drawEditorSources() {
-  const editor=conclusionEditor;
-  if (!editor?.parts.sourcesEl) return;
-  if (!editor.sourceIds.length) {
-    editor.parts.sourcesEl.replaceChildren(node("p","editor-empty","还没有依据，点「添加依据」选择原记录。"));
-    return;
-  }
-  editor.parts.sourcesEl.replaceChildren(...editor.sourceIds.map(editorSourceRow));
-}
-function openSourceDialog() {
-  const editor=conclusionEditor;
-  if (!editor) return;
-  const checked=new Set(editor.sourceIds);
-  $("source-choices").replaceChildren(...messages.map(message=>{
-    const label=node("label","source-choice");
-    const input=node("input");
-    input.type="checkbox";
-    input.checked=checked.has(message.id);
-    input.dataset.id=message.id;
-    input.setAttribute("aria-label",sourceExcerpt(message,60) || "图片记录 "+message.id);
-    const info=node("span","source-choice-info");
-    info.append(node("span","source-choice-text",sourceExcerpt(message,120) || "（只含图片的记录）"),
-      node("small","source-choice-meta",message.category+" · "+savedAt(message.createdAt)));
-    label.append(input,info);
-    return label;
+function editorSourceOptions() {
+  return messages.map(message=>({
+    id: message.id,
+    ariaLabel: sourceExcerpt(message,60) || "图片记录 "+message.id,
+    text: sourceExcerpt(message,120) || "（只含图片的记录）",
+    meta: message.category+" · "+savedAt(message.createdAt)
   }));
-  $("source-dialog").showModal();
 }
-function drawConclusionEditor() {
-  const editor=conclusionEditor;
-  if (!editor) return;
-  const content=$("content");
-  content.classList.remove("empty");
-  content.replaceChildren();
-  const form=node("form","conclusion-editor");
-  const label=node("label","","判断"); label.htmlFor="conclusion-judgment";
-  const textarea=node("textarea","conclusion-judgment");
-  textarea.id=label.htmlFor; textarea.rows=5; textarea.maxLength=100000;
-  textarea.value=editor.text; textarea.placeholder="写下你的判断…";
-  textarea.addEventListener("input",()=>{ editor.text=textarea.value; });
-  const sourcesSection=node("section","editor-sources-section");
-  sourcesSection.append(node("h2","conclusion-heading","依据"));
-  const sourcesEl=node("div","editor-sources");
-  editor.parts.sourcesEl=sourcesEl;
-  const add=node("button","subtle-button editor-add","添加依据");
-  add.type="button";
-  add.addEventListener("click",openSourceDialog);
-  const save=node("button","solid","保存结论");
-  save.type="submit";
-  editor.parts.save=save;
-  const status=node("p","conclusion-status");
-  status.setAttribute("role","alert");
-  editor.parts.status=status;
-  form.append(label,textarea,sourcesSection,sourcesEl,add,save,status);
-  form.addEventListener("submit",event=>{ event.preventDefault(); void saveConclusionEditor(); });
-  content.append(form);
-  drawEditorSources();
-}
+const editorView=createConclusionEditorView({
+  host:$("content"),
+  dialog:$("source-dialog"),
+  choices:$("source-choices"),
+  describeSource:describeEditorSource,
+  sourceOptions:editorSourceOptions,
+  conclusionHref:conclusionId=>address("conclusion",{id:conclusionId}),
+  onTextChange:(text,instance)=>{
+    if (!conclusionEditor || conclusionEditor.instance!==instance) return;
+    conclusionEditor=setEditorText(conclusionEditor,text);
+  },
+  onRemoveSource:(sourceId,instance)=>{
+    if (!conclusionEditor || conclusionEditor.instance!==instance) return;
+    conclusionEditor=removeEditorSource(conclusionEditor,sourceId);
+    editorView.renderSources(conclusionEditor);
+  },
+  onAddSources:instance=>{
+    if (!conclusionEditor || conclusionEditor.instance!==instance) return;
+    editorView.openSourceDialog(conclusionEditor);
+  },
+  onSubmit:()=>{ void saveConclusionEditor(); }
+});
 function showNewConclusionEditor(params) {
   const ids=(params.get("ids")||"").split(",").map(value=>value.trim().toLowerCase())
     .filter(value=>UUID.test(value) && messagesById.has(value));
   const key="new:"+ids.join(",");
   if (!conclusionEditor || conclusionEditor.key!==key) {
     const conclusionId=uuid();
-    conclusionEditor={key, conclusionId, baseVersion:0, revisionId:conclusionId,
-      text:"", sourceIds:[...new Set(ids)], failedSignature:null, attempt:0, saving:false, parts:{}};
+    conclusionEditor=createNewEditor({key, instance:++nextEditorInstance, conclusionId, sourceIds:ids});
   }
-  drawConclusionEditor();
+  editorView.mount(conclusionEditor);
 }
 async function showConclusionEditor(conclusionId, run) {
   conclusionRequest?.abort();
@@ -789,11 +755,12 @@ async function showConclusionEditor(conclusionId, run) {
     }
     const key="revision:"+conclusionId+":"+current.version;
     if (!conclusionEditor || conclusionEditor.key!==key) {
-      conclusionEditor={key, conclusionId, baseVersion:current.version, revisionId:null,
-        text:current.text, sourceIds:[...current.sourceIds], failedSignature:null, attempt:0,
-        saving:false, parts:{}};
+      conclusionEditor=createRevisionEditor({
+        key, instance:++nextEditorInstance, conclusionId,
+        version:current.version, text:current.text, sourceIds:current.sourceIds
+      });
     }
-    drawConclusionEditor();
+    editorView.mount(conclusionEditor);
   } catch (error) {
     if (run!==currentRoute || controller.signal.aborted || error.name==="AbortError") return;
     if (error.status===404) empty("找不到这条结论","回到结论列表再看看。","bulb");
@@ -818,72 +785,34 @@ async function refreshConclusions() {
 }
 async function saveConclusionEditor() {
   const editor=conclusionEditor;
-  if (!editor || editor.saving) return;
-  const text=editor.text.replaceAll("\r\n","\n");
-  if (!text.trim()) { editor.parts.status.textContent="请写下判断。"; return; }
-  if (!editor.sourceIds.length) { editor.parts.status.textContent="请至少选择一条依据。"; return; }
-  const submittedSources=[...editor.sourceIds];
-  const signature=JSON.stringify({text,sourceIds:submittedSources});
-  if (!editor.revisionId || (editor.failedSignature!==null && editor.failedSignature!==signature)) {
-    editor.revisionId=editor.baseVersion===0 ? editor.conclusionId : uuid();
-  }
-  const attempt=++editor.attempt;
-  const scope=draftScope;
-  editor.saving=true;
-  editor.parts.save.disabled=true;
-  editor.parts.status.textContent="正在保存…";
-  try {
-    const data=await request("/api/conclusions/"+editor.conclusionId+"/revisions",{
+  if (!editor) return;
+  await saveConclusion({
+    editor,
+    getEditor:()=>conclusionEditor,
+    setEditor:next=>{ conclusionEditor=next; },
+    isMounted:instance=>editorView.isMounted(instance),
+    saveRevision:payload=>request("/api/conclusions/"+payload.conclusionId+"/revisions",{
       method:"POST",
-      headers:{"content-type":"application/json",...scope && {"x-journal-draft-scope":scope}},
-      body:JSON.stringify({revisionId:editor.revisionId,baseVersion:editor.baseVersion,text,sourceIds:submittedSources})
-    });
-    if (attempt!==editor.attempt) return;
-    editor.saving=false;
-    const saved=data.version;
-    if (!saved?.conclusionId || !Number.isSafeInteger(saved.version)) {
-      throw new Error("暂时无法确认保存结果，请重试。");
+      headers:{"content-type":"application/json",...draftScope && {"x-journal-draft-scope":draftScope}},
+      body:JSON.stringify({
+        revisionId:payload.revisionId,
+        baseVersion:payload.baseVersion,
+        text:payload.text,
+        sourceIds:payload.sourceIds
+      })
+    }),
+    refreshConclusions,
+    makeId:uuid,
+    view:editorView,
+    onSaved:(saved,refreshed)=>{
+      selectedSources.clear();
+      updateSelectionTray();
+      conclusionEditor=null;
+      $("notice").textContent=refreshed ? "结论已保存。" : "结论已保存，但结论列表暂时没有更新。";
+      const next=address("conclusion",{id:saved.conclusionId});
+      if(location.hash===next) renderPage(); else location.hash=next;
     }
-    if (conclusionEditor!==editor || !editor.parts.status?.isConnected) {
-      await refreshConclusions();
-      return;
-    }
-    const refreshed=await refreshConclusions();
-    if (attempt!==editor.attempt || conclusionEditor!==editor || !editor.parts.status?.isConnected) return;
-    const unchanged=editor.text.replaceAll("\r\n","\n")===text &&
-      editor.sourceIds.length===submittedSources.length &&
-      editor.sourceIds.every((source,index)=>source===submittedSources[index]);
-    if (!unchanged) {
-      editor.baseVersion=saved.version;
-      editor.revisionId=uuid();
-      editor.failedSignature=null;
-      editor.parts.save.disabled=false;
-      editor.parts.status.textContent="版本 "+saved.version+" 已保存；还有未保存的修改，请再次保存。";
-      return;
-    }
-    selectedSources.clear();
-    updateSelectionTray();
-    conclusionEditor=null;
-    $("notice").textContent=refreshed ? "结论已保存。" : "结论已保存，但结论列表暂时没有更新。";
-    const next=address("conclusion",{id:saved.conclusionId});
-    if(location.hash===next) renderPage(); else location.hash=next;
-  } catch (error) {
-    if (attempt!==editor.attempt) return;
-    editor.saving=false;
-    editor.failedSignature=signature;
-    if (conclusionEditor!==editor || !editor.parts.status?.isConnected) return;
-    editor.parts.save.disabled=false;
-    editor.parts.status.replaceChildren();
-    if (error.status===409) {
-      editor.parts.status.append(
-        document.createTextNode("这条结论已有更新，请打开最新版后再修订。 "));
-      const link=node("a","","打开最新版");
-      link.href=address("conclusion",{id:editor.conclusionId});
-      editor.parts.status.append(link);
-    } else {
-      editor.parts.status.textContent=error.message || "保存失败，请重试。";
-    }
-  }
+  });
 }
 function renderPage() {
   const run=++currentRoute;
@@ -1200,15 +1129,10 @@ $("selection-clear").addEventListener("click",()=>{
 });
 $("use-sources").addEventListener("click",()=>{
   const editor=conclusionEditor;
-  if (!editor) { $("source-dialog").close(); return; }
-  const checked=new Set([...$("source-choices").querySelectorAll("input[type=checkbox]")]
-    .filter(input=>input.checked).map(input=>input.dataset.id));
-  const kept=editor.sourceIds.filter(id=>checked.has(id));
-  const added=messages.filter(message=>checked.has(message.id) && !editor.sourceIds.includes(message.id))
-    .map(message=>message.id);
-  editor.sourceIds=kept.concat(added);
-  drawEditorSources();
-  $("source-dialog").close();
+  if (!editor) { editorView.closeSourceDialog(); return; }
+  conclusionEditor=selectEditorSources(editor,editorView.checkedSourceIds(),messages.map(message=>message.id));
+  editorView.renderSources(conclusionEditor);
+  editorView.closeSourceDialog();
 });
 $("attach").addEventListener("click",()=>$("file-picker").click());
 $("file-picker").addEventListener("change",event=>{
