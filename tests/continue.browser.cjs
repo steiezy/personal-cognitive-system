@@ -327,3 +327,35 @@ test("R17 写入排队时刷新，已存图文保留最新引用，取消后不�
   await reload();
   assert.equal(await ref.isHidden(), true);
 });
+
+test("R17 空白草稿接连换引用后刷新，标签隔离且取消不复活", async t => {
+  const base = await withJournal(t);
+  const page = await mobilePage(t, base);
+  await send(page, "甲原文");
+  await send(page, "乙原文");
+  const pick = text => messageWith(page, text).getByRole("button", { name: "接着记", exact: true }).tap();
+  const reload = async () => {
+    await page.reload();
+    await page.locator("#message-text:not([readonly])").waitFor();
+  };
+  const ref = page.locator("#draft-reference");
+  await holdDraftWritesUntilReload(page);
+  await pick("甲原文");
+  await pick("乙原文");
+  await reload();
+  assert.equal(await ref.isVisible(), true);
+  assert.match(await page.locator("#draft-reference-preview").textContent(), /乙原文/);
+  await reload();
+  assert.match(await page.locator("#draft-reference-preview").textContent(), /乙原文/);
+  const tab = await page.context().newPage();
+  await tab.goto(base);
+  await tab.locator("#message-text:not([readonly])").waitFor();
+  assert.equal(await tab.locator("#draft-reference").isHidden(), true);
+  await tab.close();
+  await holdDraftWritesUntilReload(page);
+  await page.getByRole("button", { name: "取消引用", exact: true }).tap();
+  await reload();
+  assert.equal(await ref.isHidden(), true);
+  await reload();
+  assert.equal(await ref.isHidden(), true);
+});
