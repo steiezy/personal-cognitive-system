@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -615,4 +615,18 @@ test('R63 ARCH-09 反例：编辑状态直接或经本地模块反向依赖视�
     'client/conclusions/editor-state.js -> client/app.js',
     '推荐入口'
   ]);
+});
+
+test('R63 ARCH-09 R69 编辑状态模块改名并同步资源后，失效的检查入口必须报错', async t => {
+  const result = await syntheticCopy(t, async root => {
+    const dir = path.join(root, 'client', 'conclusions');
+    await rename(path.join(dir, 'editor-state.js'), path.join(dir, 'renamed-state.js'));
+    for (const relative of ['client/app.js', 'client/conclusions/save-conclusion.js', 'scripts/browser-assets.mjs']) {
+      const file = path.join(root, relative);
+      const source = await readText(file);
+      await writeText(file, source.replaceAll('editor-state.js', 'renamed-state.js'));
+    }
+  });
+  assertFailed(result, ['[R63 ARCH-09]', 'client/conclusions/editor-state.js', 'missing', 'EDITOR_STATE_MODULE', '推荐入口']);
+  assert.doesNotMatch(outputOf(result), /\[R43\]|\[ARCH-00\]/);
 });
