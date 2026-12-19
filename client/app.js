@@ -1030,7 +1030,7 @@ async function restoreDrafts(scope, savedMessages) {
     const savedIds = new Set(savedMessages.map(message => message.id));
     for (const {routeCategory,id,category,text,files,attempted,parentId=null} of await store.getAll()) {
       if (savedIds.has(id)) {
-        void store.remove(routeCategory).catch(() => {});
+        void store.remove(routeCategory, id).catch(() => {});
         continue;
       }
       Object.assign(draftFor(routeCategory), {id,category,text,photos:files.map(previewPhoto),attempted,parentId});
@@ -1055,7 +1055,7 @@ async function persistDraft(draft) {
   const {routeCategory,id,category,text,photos,attempted,parentId} = draft;
   const save = hasDraftContent(draft)
     ? draftStore.put({routeCategory,id,category,text,files:photos.map(photo => photo.file),attempted,parentId})
-    : draftStore.remove(routeCategory);
+    : draftStore.remove(routeCategory, id);
   draft.pendingSave = save;
   const failed = await save.then(() => false, () => true);
   if (draft.pendingSave === save) {
@@ -1141,7 +1141,7 @@ async function sendMessage(event) {
       (m.parentId ?? null)!==draft.parentId || (m.chapterId ?? null)!==draft.chapterId) {
       throw new Error("暂时无法确认保存结果，请重试。");
     }
-    await store?.remove(draft.routeCategory).catch(() => {});
+    await store?.remove(draft.routeCategory, draft.id).catch(() => {});
     if (drafts.get(draft.key)!==draft) return;
     if (data.relatedRecord) relatedRecords.set(m.id,data.relatedRecord);
     messages=messages.filter(item=>item.id!==m.id).concat(m).sort(byDate);
