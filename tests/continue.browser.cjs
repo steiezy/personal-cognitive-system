@@ -273,3 +273,57 @@ test("R17 引用随草稿刷新恢复、切换草稿互不串用、服务已保�
   assert.equal(normal.length, 1);
   assert.equal(normal[0].parentId, undefined);
 });
+
+async function holdDraftWritesUntilReload(page) {
+  await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open("shiji-drafts");
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    // 占用同一对象仓库，让下一次写入排队。刷新会关闭旧页面的连接。
+    const tx = db.transaction("drafts", "readwrite");
+    const store = tx.objectStore("drafts");
+    await new Promise((resolve, reject) => {
+      const deadline = performance.now() + 10000;
+      const keepBusy = () => {
+        if (performance.now() >= deadline) return;
+        store.count().onsuccess = keepBusy;
+      };
+      tx.onabort = () => reject(tx.error);
+      store.count().onsuccess = () => { keepBusy(); resolve(); };
+    });
+    db.close();
+  });
+}
+
+test("R17 写入排队时刷新，已存图文保留最新引用，取消后不再恢复引用", async t => {
+  const base = await withJournal(t);
+  const page = await mobilePage(t, base);
+  const source = "原话：去山里。";
+  await send(page, source);
+  const text = "准备地图。";
+  await composer(page).fill(text);
+  await attach(page, [photo]);
+  const ref = page.locator("#draft-reference");
+  const reload = async () => {
+    await page.reload();
+    await page.locator("#message-text:not([readonly])").waitFor();
+    assert.equal(await composer(page).inputValue(), text);
+    assert.equal(await page.locator("#draft-images img").count(), 1);
+  };
+
+  await holdDraftWritesUntilReload(page);
+  await messageWith(page, source).getByRole("button", { name: "接着记", exact: true }).tap();
+  assert.equal(await ref.isVisible(), true);
+  await reload();
+  assert.equal(await ref.isVisible(), true, "引用尚未写完就刷新，不能丢失引用");
+  assert.match(await page.locator("#draft-reference-preview").textContent(), /去山里/);
+
+  await holdDraftWritesUntilReload(page);
+  await page.getByRole("button", { name: "取消引用", exact: true }).tap();
+  await reload();
+  assert.equal(await ref.isHidden(), true, "快速刷新不能撤销取消引用的操作");
+  await reload();
+  assert.equal(await ref.isHidden(), true);
+});
