@@ -1,4 +1,6 @@
 import { parse } from "acorn";
+import { Linter } from "eslint";
+import globals from "globals";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isBuiltin } from "node:module";
 import { readdir, readFile, stat } from "node:fs/promises";
@@ -14,7 +16,8 @@ const RULE = Object.freeze({
   formatVault: "R48 ARCH-04",
   storageSeparation: "R49 ARCH-05",
   productTests: "R50 ARCH-06",
-  cycles: "R51 ARCH-07"
+  cycles: "R51 ARCH-07",
+  editorStatePurity: "R63 ARCH-09"
 });
 
 const PRODUCT_EXTENSIONS = new Set([".js", ".mjs"]);
@@ -35,6 +38,103 @@ const SQL_MODULES = new Set(["api.mjs", "sql-journal.mjs", "related.mjs"]);
 const VAULT_MODULES = new Set(["vault.mjs"]);
 const FORMAT_MODULE = "vault-format.mjs";
 const VAULT_MODULE = "vault.mjs";
+const EDITOR_STATE_MODULE = "client/conclusions/editor-state.js";
+const EDITOR_STATE_FORBIDDEN_TARGETS = new Set([
+  "client/app.js",
+  "client/conclusions/editor-view.js"
+]);
+const FORBIDDEN_GLOBAL_GROUPS = Object.freeze([
+  ["DOM", [
+    "document", "window", "self", "frames", "parent", "top", "opener", "frameElement",
+    "Node", "Element", "HTMLElement", "Document", "DocumentFragment", "ShadowRoot", "Text", "Comment",
+    "Range", "Selection", "NodeList", "HTMLCollection", "NamedNodeMap", "DOMTokenList", "DOMRect",
+    "DOMMatrix", "DOMParser", "XMLSerializer", "Event", "CustomEvent", "MouseEvent", "KeyboardEvent",
+    "InputEvent", "PointerEvent", "FocusEvent", "SubmitEvent", "DragEvent", "ClipboardEvent",
+    "FormData", "File", "FileList", "FileReader", "Blob", "Image", "Option", "Audio",
+    "MutationObserver", "ResizeObserver", "IntersectionObserver", "PerformanceObserver",
+    "ReportingObserver", "requestAnimationFrame", "cancelAnimationFrame", "requestIdleCallback",
+    "cancelIdleCallback", "getComputedStyle", "matchMedia", "getSelection", "alert", "confirm", "prompt",
+    "scrollTo", "scrollBy", "scroll", "open", "close", "print", "postMessage", "addEventListener",
+    "removeEventListener", "dispatchEvent", "customElements", "visualViewport", "location", "history",
+    "screen", "performance"
+  ]],
+  ["网络", [
+    "fetch", "fetchLater", "XMLHttpRequest", "XMLHttpRequestEventTarget", "XMLHttpRequestUpload",
+    "WebSocket", "WebSocketStream", "EventSource", "WebTransport", "Request", "Response", "Headers",
+    "navigator", "BroadcastChannel", "MessageChannel", "MessagePort", "Worker", "SharedWorker",
+    "RTCPeerConnection", "RTCDataChannel", "RTCDtlsTransport", "RTCRtpSender", "RTCRtpReceiver",
+    "RTCSessionDescription", "RTCIceCandidate"
+  ]],
+  ["存储", [
+    "localStorage", "sessionStorage", "indexedDB", "IDBFactory", "IDBDatabase", "IDBObjectStore",
+    "IDBTransaction", "IDBRequest", "IDBOpenDBRequest", "IDBKeyRange", "IDBCursor", "IDBCursorWithValue",
+    "IDBIndex", "IDBVersionChangeEvent", "caches", "CacheStorage", "Cache", "cookieStore", "Storage",
+    "StorageManager", "FileSystem", "FileSystemDirectoryHandle", "FileSystemFileHandle",
+    "FileSystemHandle", "showDirectoryPicker", "showOpenFilePicker", "showSaveFilePicker", "openDatabase",
+    "navigator"
+  ]],
+  ["浏览器全局", ["globalThis"]]
+]);
+const FORBIDDEN_GLOBALS = new Map();
+for (const [category, names] of FORBIDDEN_GLOBAL_GROUPS) {
+  for (const name of names) {
+    const existing = FORBIDDEN_GLOBALS.get(name);
+    FORBIDDEN_GLOBALS.set(name, existing && existing !== category ? existing + "/" + category : category);
+  }
+}
+const ES_GLOBALS = new Set(Object.keys(globals.es2026 ?? globals.es2025 ?? globals.es2022 ?? {}));
+for (const name of Object.keys(globals.browser)) {
+  if (ES_GLOBALS.has(name) || FORBIDDEN_GLOBALS.has(name)) continue;
+  FORBIDDEN_GLOBALS.set(name, "浏览器全局");
+}
+
+function staticMemberName(node) {
+  if (!node.computed && node.property?.type === "Identifier") return node.property.name;
+  if (node.computed && node.property?.type === "Literal" && typeof node.property.value === "string") {
+    return node.property.value;
+  }
+  return null;
+}
+
+// 每个文件单独收集作用域信息，避免上一次检查的引用泄漏到下一个文件。
+function collectGlobalReferences(rel, source, issues) {
+  const references = [];
+  const rule = {
+    meta: { schema: [] },
+    create(context) {
+      return {
+        "Program:exit"() {
+          const scope = context.sourceCode.scopeManager.globalScope;
+          for (const { identifier } of scope.through) {
+            references.push({ name: identifier.name, line: identifier.loc.start.line });
+          }
+          // globalThis 是 ECMAScript 内置变量，引用已在全局作用域解析。
+          for (const { identifier } of scope.set.get("globalThis")?.references ?? []) {
+            const parent = identifier.parent;
+            const property = parent.type === "MemberExpression" && parent.object === identifier
+              ? staticMemberName(parent) : null;
+            references.push({
+              name: FORBIDDEN_GLOBALS.has(property) ? property : "globalThis",
+              line: identifier.loc.start.line
+            });
+          }
+        }
+      };
+    }
+  };
+  const messages = new Linter().verify(source, [{
+    languageOptions: { ecmaVersion: "latest", sourceType: "module" },
+    plugins: { architecturePurity: { rules: { "collect-globals": rule } } },
+    rules: { "architecturePurity/collect-globals": "error" }
+  }], { filename: rel, allowInlineConfig: false });
+  const failure = messages.find(message => message.fatal || !message.ruleId);
+  if (failure) {
+    issues.push(issue(RULE.editorStatePurity, rel,
+      `cannot analyze editor state references: ${failure.message}`,
+      "修复模块语法或检查配置，确保编辑状态及其依赖都能完成作用域分析。"));
+  }
+  return references;
+}
 
 function isRelativeSpecifier(specifier) {
   return specifier === "." || specifier === ".." ||
@@ -509,6 +609,51 @@ function checkCycles(adjacency, issues) {
   }
 }
 
+function reachableModulePaths(start, adjacency) {
+  const paths = new Map([[start, [start]]]);
+  const queue = [start];
+  while (queue.length) {
+    const current = queue.shift();
+    for (const next of adjacency.get(current) ?? []) {
+      if (paths.has(next)) continue;
+      paths.set(next, [...paths.get(current), next]);
+      queue.push(next);
+    }
+  }
+  return paths;
+}
+
+function checkEditorStatePurity(modules, adjacency, issues) {
+  if (!modules.has(EDITOR_STATE_MODULE)) return;
+  for (const pathFound of findPathsToTargets(EDITOR_STATE_MODULE, adjacency, EDITOR_STATE_FORBIDDEN_TARGETS)) {
+    issues.push(issue(
+      RULE.editorStatePurity,
+      EDITOR_STATE_MODULE,
+      `editor state rules reverse-depend on page/view module through ${pathFound.join(" -> ")}`,
+      "编辑状态规则只接收和返回普通数据，不得直接或经本地模块导入页面或视图（client/app.js、client/conclusions/editor-view.js）；导航和 DOM 由 app.js/editor-view.js 组装。"
+    ));
+  }
+  const paths = reachableModulePaths(EDITOR_STATE_MODULE, adjacency);
+  const entries = [...paths.entries()].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  for (const [rel, chain] of entries) {
+    if (!rel.startsWith("client/") || EDITOR_STATE_FORBIDDEN_TARGETS.has(rel)) continue;
+    const entry = modules.get(rel);
+    if (!entry?.source || !entry.parsed) continue;
+    const reported = new Set();
+    for (const reference of collectGlobalReferences(rel, entry.source, issues)) {
+      const category = FORBIDDEN_GLOBALS.get(reference.name);
+      if (!category || reported.has(reference.name)) continue;
+      reported.add(reference.name);
+      issues.push(issue(
+        RULE.editorStatePurity,
+        rel,
+        `line ${reference.line}: editor state rules reach forbidden ${category} global "${reference.name}" (${chain.join(" -> ")}: ${reference.name})`,
+        "编辑状态规则只接收和返回普通数据：从 client/conclusions/editor-state.js 及其本地依赖中移除 DOM/网络/存储全局访问，把 DOM 留在 client/conclusions/editor-view.js、请求和导航留在 client/app.js，并通过显式注入的能力调用。"
+      ));
+    }
+  }
+}
+
 export async function checkArchitecture({ root = repoRoot } = {}) {
   const rootAbs = path.resolve(root);
   const issues = [];
@@ -517,7 +662,7 @@ export async function checkArchitecture({ root = repoRoot } = {}) {
   const declaredPackages = await readDeclaredPackages(rootAbs, issues);
   const modules = new Map();
   for (const rel of moduleFiles) {
-    const entry = { rel, deps: [] };
+    const entry = { rel, deps: [], source: null, parsed: false };
     modules.set(rel, entry);
     let source;
     try {
@@ -531,6 +676,7 @@ export async function checkArchitecture({ root = repoRoot } = {}) {
       ));
       continue;
     }
+    entry.source = source;
     let ast;
     try {
       ast = parse(source, { ecmaVersion: "latest", sourceType: "module", locations: true });
@@ -543,6 +689,7 @@ export async function checkArchitecture({ root = repoRoot } = {}) {
       ));
       continue;
     }
+    entry.parsed = true;
     entry.deps = collectDependencies(ast, rel, issues);
   }
   for (const entry of modules.values()) {
@@ -573,6 +720,7 @@ export async function checkArchitecture({ root = repoRoot } = {}) {
   checkFormatVault(modules, adjacency, issues);
   checkStorageSeparation(modules, adjacency, issues);
   checkProductTests(modules, issues);
+  checkEditorStatePurity(modules, adjacency, issues);
   checkCycles(adjacency, issues);
   return issues;
 }

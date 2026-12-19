@@ -204,7 +204,11 @@ test("R56 打包生成平铺 tar.gz，REVISION 与 git HEAD 一致且只含运�
   const expectedMigrations = parseMigrationsModule(await readFile(path.join(repoDir, "migrations.mjs"), "utf8"));
   assert.deepEqual(manifest.migrations, expectedMigrations);
   for (const name of manifest.migrations) assert.ok(baseEntries.has(`drizzle/${name}`), `包内应有迁移 ${name}`);
-  assert.deepEqual(manifest.staticAssets.map(asset => asset.url), ["/", "/style.css", "/app.js", "/drafts.js"]);
+  assert.deepEqual(manifest.staticAssets.map(asset => asset.url), [
+    "/", "/style.css", "/app.js",
+    "/conclusions/editor-state.js", "/conclusions/save-conclusion.js", "/conclusions/editor-view.js",
+    "/drafts.js"
+  ]);
   for (const asset of manifest.staticAssets) {
     assert.equal(asset.sha256, sha256Hex(await readFile(path.join(repoDir, "client", asset.file))));
   }
