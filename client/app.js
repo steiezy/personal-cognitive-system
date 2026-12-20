@@ -946,11 +946,17 @@ const acceptedImages=new Set(["image/jpeg","image/png","image/webp","image/gif"]
 function hasDraftContent(draft) {
   return draft.text.length > 0 || draft.photos.length > 0 || draft.category !== draft.defaultCategory || Boolean(draft.parentId);
 }
-function previewPhoto(file) {
-  return {file, preview:URL.createObjectURL(file)};
+function previewPhoto(file, state = "saving") {
+  return {file, preview:URL.createObjectURL(file), state};
 }
 function releaseDraftPhotos(draft) {
   for (const photo of draft.photos) URL.revokeObjectURL(photo.preview);
+}
+function hasUnsavedPhotos() {
+  for (const draft of drafts.values()) {
+    if (draft.photos.some(photo => photo.state !== "saved")) return true;
+  }
+  return false;
 }
 async function restoreDrafts(scope, savedMessages) {
   try {
@@ -962,17 +968,23 @@ async function restoreDrafts(scope, savedMessages) {
         void store.remove(routeCategory, id).catch(() => {});
         continue;
       }
-      Object.assign(draftFor(routeCategory), {id,category,text,photos:files.map(previewPhoto),attempted,parentId});
+      Object.assign(draftFor(routeCategory), {id,category,text,photos:files.map(file => previewPhoto(file, "saved")),attempted,parentId});
     }
     return store;
   } catch {
     return null;
   }
 }
+function isActiveDraft(draft) {
+  return !$("compose-zone").hidden && routeInfo().view === "chat" &&
+    drafts.get(draft.key) === draft && currentDraft() === draft;
+}
 function renderDraftStatus(draft) {
-  if ($("compose-zone").hidden || routeInfo().view !== "chat" || currentDraft() !== draft) return;
+  if (!isActiveDraft(draft)) return;
   const warning = hasDraftContent(draft) && (!draftStore || draft.storageError);
-  $("draft-status").textContent = draft.status || (warning ? "此设备无法保存草稿，刷新后可能丢失。" : "");
+  const savingPhoto = draftStore && draft.photos.some(photo => photo.state === "saving");
+  $("draft-status").textContent = draft.status ||
+    (warning ? "此设备无法保存草稿，刷新后可能丢失。" : savingPhoto ? "正在保存图片，请稍后刷新" : "");
   $("draft-status").classList.toggle("error", draft.error || (!draft.status && warning));
 }
 function setDraftStatus(draft, message, error=false) {
@@ -980,17 +992,28 @@ function setDraftStatus(draft, message, error=false) {
   renderDraftStatus(draft);
 }
 async function persistDraft(draft) {
-  if (!draftStore) return;
-  const {routeCategory,id,category,text,photos,attempted,parentId} = draft;
+  const store = draftStore;
+  if (!store) return;
+  const {routeCategory,id,category,text,attempted,parentId} = draft;
+  // 只确认本次事务包含的图片。排队期间用户可能继续选图或切换草稿。
+  const photos = [...draft.photos];
   const save = hasDraftContent(draft)
-    ? draftStore.put({routeCategory,id,category,text,files:photos.map(photo => photo.file),attempted,parentId})
-    : draftStore.remove(routeCategory, id);
+    ? store.put({routeCategory,id,category,text,files:photos.map(photo => photo.file),attempted,parentId})
+    : store.remove(routeCategory, id);
   draft.pendingSave = save;
   const failed = await save.then(() => false, () => true);
-  if (draft.pendingSave === save) {
-    draft.storageError = failed;
-    renderDraftStatus(draft);
+  if (store !== draftStore || drafts.get(draft.key) !== draft) return;
+  if (draft.pendingSave === save) draft.storageError = failed;
+  else if (failed) return;
+
+  let showPreviews = false;
+  for (const photo of photos) {
+    if (photo.state === "saved") continue;
+    if (photo.state === "saving") showPreviews = true;
+    photo.state = failed ? "failed" : "saved";
   }
+  if (showPreviews && isActiveDraft(draft)) drawDraftPhotos(draft);
+  renderDraftStatus(draft);
 }
 function sizeTextarea() {
   const area=$("message-text");
@@ -1012,8 +1035,9 @@ function markEdited(draft) {
 }
 function drawDraftPhotos(draft) {
   const target=$("draft-images");
-  target.hidden=draft.photos.length===0;
-  target.replaceChildren(...draft.photos.map(photo=>{
+  const visible=draft.photos.filter(photo=>photo.state !== "saving" || !draftStore);
+  target.hidden=visible.length===0;
+  target.replaceChildren(...visible.map(photo=>{
     const thumb=node("div","draft-thumb");
     const img=node("img"); img.src=photo.preview; img.alt=photo.file.name || "待发送的照片";
     const remove=node("button","remove-photo","×"); remove.type="button"; remove.disabled=draft.busy;
@@ -1045,7 +1069,7 @@ function addFiles(files) {
   if(files.some(f=>!f.size || f.size>8*MB)) return setDraftStatus(draft,"照片须有内容，每张最多 8 MB。",true);
   const bytes=draft.photos.reduce((sum,p)=>sum+p.file.size,0)+files.reduce((sum,f)=>sum+f.size,0);
   if(bytes+new Blob([draft.text]).size+8192>20*MB) return setDraftStatus(draft,"这条消息太大了，请分开发送照片。",true);
-  draft.photos.push(...files.map(previewPhoto));
+  draft.photos.push(...files.map(file=>previewPhoto(file)));
   markEdited(draft); drawDraftPhotos(draft);
 }
 async function sendMessage(event) {
@@ -1174,5 +1198,10 @@ $("search-form").addEventListener("submit",event=>{
   if(location.hash===dest) renderPage(); else location.hash=dest;
 });
 $("retry-load").addEventListener("click",loadMessages);
+window.addEventListener("beforeunload",event=>{
+  if (!hasUnsavedPhotos()) return;
+  event.preventDefault();
+  event.returnValue=true;
+});
 window.addEventListener("hashchange",renderPage);
 void loadMessages();
