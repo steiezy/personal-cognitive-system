@@ -1,11 +1,11 @@
 ﻿const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { once } = require("node:events");
 const { mkdtemp, readdir, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { cleanupContext, cleanupDirectory, cleanupService, runCleanups, stopService } = require("./helpers/browser-cleanup.cjs");
 const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // 第七阶段补充验收（Orca）：R34–R37 的独立浏览器复核。
@@ -49,18 +49,10 @@ async function startJournal(overrides) {
   const child = spawn(process.execPath, ["local.mjs"], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
   const base = await waitForUrl(child, { value: "" });
   if (blockedPort(base)) {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await once(child, "close");
+    await stopService(child, "conclusions.qa.browser startJournal blocked port");
     return startJournal(overrides);
   }
   return { child, base };
-}
-
-async function stopJournal(target) {
-  if (!target?.child?.pid || target.child.exitCode !== null || target.child.signalCode !== null) return;
-  const closed = once(target.child, "close");
-  target.child.kill();
-  await require("./helpers/trace-shutdown.cjs")(target.child, closed, browser);
 }
 
 before(async () => {
@@ -76,14 +68,16 @@ after(async () => {
   try {
     await browser?.close();
   } finally {
-    await stopJournal(server);
-    if (vault) await rm(vault, { recursive: true, force: true, maxRetries: 5 });
+    await runCleanups([
+      () => stopService(server?.child, "conclusions.qa.browser after hook: Journal"),
+      () => vault && rm(vault, { recursive: true, force: true, maxRetries: 5 })
+    ]);
   }
 });
 
 async function mobilePage(t, target = url) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  t.after(() => context.close());
+  cleanupContext(t, context);
   const page = await context.newPage();
   context.setDefaultTimeout(5000);
   const errors = [];
@@ -259,11 +253,9 @@ test("R34/R36 来源记录被移走后显示「原记录不可用」，历史引
 
 test("R34 SQLite 模式：结论入口隐藏，直接打开结论路由提示不支持，原有记录可读", async t => {
   const data = await mkdtemp(path.join(tmpdir(), "shiji-conclusions-qa-sqlite-"));
+  cleanupDirectory(t, data, { maxRetries: 10, retryDelay: 100 });
   const sqlite = await startJournal({ JOURNAL_DATA: data });
-  t.after(async () => {
-    await stopJournal(sqlite);
-    await rm(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  });
+  cleanupService(t, sqlite.child);
   const legacyText = "SQLite 补充验收记录仍可读。";
   await apiMessage(sqlite.base, legacyText, "随手聊");
   assert.equal((await fetch(sqlite.base + "/api/conclusions")).status, 404);
@@ -445,7 +437,7 @@ test("R41 结论列表加载失败显示错误与重试，恢复后结论与反�
   await apiConclusion(url, { baseVersion: 0, text: conclusionText, sourceIds: [source.id] });
 
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  t.after(() => context.close());
+  cleanupContext(t, context);
   const page = await context.newPage();
   context.setDefaultTimeout(5000);
   const errors = [];

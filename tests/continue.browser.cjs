@@ -1,10 +1,11 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { mkdtemp, rm } = require("node:fs/promises");
+const { mkdtemp } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { cleanupContext, cleanupDirectory, cleanupService } = require("./helpers/browser-cleanup.cjs");
 const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // 第三阶段「从原话接着记」浏览器验收：R16 接着记与回看、R17 草稿恢复与重试（手机宽度）。
@@ -29,19 +30,15 @@ after(async () => {
 
 async function withJournal(t) {
   const data = await mkdtemp(path.join(tmpdir(), "shiji-continue-"));
+  cleanupDirectory(t, data);
   const child = spawn(process.execPath, ["local.mjs"], {
     cwd: project,
     env: createServiceEnv({ JOURNAL_DATA: data, PORT: "0" }),
     stdio: ["ignore", "pipe", "pipe"],
   });
+  cleanupService(t, child);
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
-  const closed = new Promise(resolve => child.once("close", resolve));
-  t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await require("./helpers/trace-shutdown.cjs")(child, closed, browser);
-    await rm(data, { recursive: true, force: true, maxRetries: 5 });
-  });
   const base = await new Promise((resolve, reject) => {
     let stdout = "";
     const timer = setTimeout(() => reject(new Error("Journal failed to start.\n" + stderr)), 10000);
@@ -62,7 +59,7 @@ async function mobilePage(t, base) {
     isMobile: true,
     hasTouch: true,
   });
-  t.after(() => context.close());
+  cleanupContext(t, context);
   const page = await context.newPage();
   context.setDefaultTimeout(6000);
   const errors = [];
