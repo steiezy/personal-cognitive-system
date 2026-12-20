@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,8 +10,10 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import browserCleanupModule from './helpers/browser-cleanup.cjs';
 import serviceEnvModule from './helpers/service-env.cjs';
 
+const { cleanupContext, cleanupDirectory, cleanupService, stopService } = browserCleanupModule;
 const { createServiceEnv, isInheritedServiceEnvKey } = serviceEnvModule;
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -502,4 +506,75 @@ test('防回归：所有自动启动 local.mjs 的用例都通过共享辅助构
   assert.match(tailnet, /path\.resolve\(process\.env\.SHIJI_RELEASE\)/);
   assert.match(tailnet, /fileURLToPath\(new URL\(['"]\.\.['"], import\.meta\.url\)\)/);
   assert.ok(!tailnet.includes('.pathname'));
+});
+
+function syntheticService(kill) {
+  return Object.assign(new EventEmitter(), { pid: 5151, exitCode: null, signalCode: null, kill });
+}
+
+test('R70 先关闭本用例的全部浏览器上下文，再停临时服务，最后删目录', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'journal-cleanup-order-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const calls = [];
+  cleanupContext(t, { close: async () => calls.push('parent') });
+  await t.test('子用例只清理自己的资源', async childTest => {
+    cleanupDirectory(childTest, directory);
+    cleanupService(childTest, syntheticService(function () {
+      assert.ok(existsSync(directory));
+      calls.push('service');
+      this.emit('close');
+    }));
+    for (const page of ['a', 'b']) {
+      cleanupContext(childTest, { close: async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        calls.push(page);
+      } });
+    }
+  });
+  assert.deepEqual(calls.slice(0, 2).sort(), ['a', 'b']);
+  assert.equal(calls[2], 'service');
+  assert.equal(existsSync(directory), false);
+});
+
+test('R70 关闭页面报错仍清理其他资源，所有错误均可见', async () => {
+  const calls = [];
+  const t = { name: '合成用例', after(fn) { this.cleanup = fn; } };
+  cleanupService(t, syntheticService(() => { throw new Error('signal failed'); }));
+  cleanupContext(t, { close: async () => { throw new Error('context failed'); } });
+  cleanupContext(t, { close: async () => calls.push('second') });
+  await assert.rejects(t.cleanup(), error => {
+    assert.deepEqual(error.errors.map(e => e.message), ['context failed', 'signal failed']);
+    return true;
+  });
+  assert.deepEqual(calls, ['second']);
+});
+
+test('R70 服务超时只强制结束仍存活的子进程，强制退出仍须报告用例和 PID', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const signals = [];
+  const child = syntheticService(function (signal = 'SIGTERM') {
+    signals.push(signal);
+    if (signal === 'SIGKILL') this.emit('close');
+  });
+  const stopped = stopService(child, '合成超时');
+  t.mock.timers.tick(4999);
+  assert.deepEqual(signals, ['SIGTERM']);
+  t.mock.timers.tick(1);
+  await assert.rejects(stopped, /合成超时.*5151.*5000ms/);
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(child.listenerCount('close'), 0);
+});
+
+test('R70 等待期间进程已退出却缺少 close 时，限时失败且不再发信号', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const child = syntheticService(function (signal) {
+    assert.equal(signal, undefined);
+    this.exitCode = 0;
+  });
+  const stopped = stopService(child, '已退出');
+  t.mock.timers.tick(5000);
+  t.mock.timers.tick(1000);
+  await assert.rejects(stopped, /已退出.*5151.*5000ms/);
+  await stopService(child, '重复清理');
+  assert.equal(child.listenerCount('close'), 0);
 });

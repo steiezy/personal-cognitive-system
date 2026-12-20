@@ -1,11 +1,11 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { once } = require("node:events");
 const { mkdtemp, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
 const { chromium } = require("playwright");
+const { cleanupContext, cleanupDirectory, cleanupService, runCleanups, stopService } = require("./helpers/browser-cleanup.cjs");
 const { createServiceEnv } = require("./helpers/service-env.cjs");
 
 // 第七阶段浏览器验收：R34 创建与找回、R35 反向查看、R36 修订与追溯、
@@ -44,13 +44,6 @@ async function startJournal(overrides) {
   return { child, base: await waitForUrl(child, { value: "" }) };
 }
 
-async function stopJournal(target) {
-  if (!target?.child?.pid || target.child.exitCode !== null || target.child.signalCode !== null) return;
-  const closed = once(target.child, "close");
-  target.child.kill();
-  await closed;
-}
-
 before(async () => {
   vault = await mkdtemp(path.join(tmpdir(), "shiji-conclusions-browser-"));
   server = await startJournal({ JOURNAL_VAULT: vault });
@@ -64,14 +57,16 @@ after(async () => {
   try {
     await browser?.close();
   } finally {
-    await stopJournal(server);
-    if (vault) await rm(vault, { recursive: true, force: true, maxRetries: 5 });
+    await runCleanups([
+      () => stopService(server?.child, "conclusions.browser after hook: Journal"),
+      () => vault && rm(vault, { recursive: true, force: true, maxRetries: 5 })
+    ]);
   }
 });
 
 async function mobilePage(t, target = url, beforeGoto) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  t.after(() => context.close());
+  cleanupContext(t, context);
   const page = await context.newPage();
   context.setDefaultTimeout(5000);
   const errors = [];
@@ -203,11 +198,9 @@ test("R34 从聊天选两条、搜索补选一条，保存后回到三条原话�
 
   // SQLite 模式：结论入口隐藏，原有记录可读。
   const data = await mkdtemp(path.join(tmpdir(), "shiji-conclusions-sqlite-"));
+  cleanupDirectory(t, data, { maxRetries: 10, retryDelay: 100 });
   const sqlite = await startJournal({ JOURNAL_DATA: data });
-  t.after(async () => {
-    await stopJournal(sqlite);
-    await rm(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  });
+  cleanupService(t, sqlite.child);
   const legacyText = "SQLite 模式的原有记录仍可读。";
   await apiMessage(sqlite.base, legacyText, "随手聊");
   const sqlitePage = await mobilePage(t, sqlite.base);
@@ -324,7 +317,7 @@ test("R37 重启后可读当前版与历史版，另一端修订后冲突保留�
     conclusionId, baseVersion: 1, text: secondText, sourceIds: [b.id, c.id],
   });
 
-  await stopJournal(server);
+  await stopService(server?.child, t.name + ": Journal");
   server = await startJournal({ JOURNAL_VAULT: vault });
   url = server.base;
 

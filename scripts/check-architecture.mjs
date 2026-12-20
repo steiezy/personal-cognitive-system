@@ -624,7 +624,15 @@ function reachableModulePaths(start, adjacency) {
 }
 
 function checkEditorStatePurity(modules, adjacency, issues) {
-  if (!modules.has(EDITOR_STATE_MODULE)) return;
+  if (!modules.has(EDITOR_STATE_MODULE)) {
+    issues.push(issue(
+      RULE.editorStatePurity,
+      EDITOR_STATE_MODULE,
+      `missing editor state entry module "${EDITOR_STATE_MODULE}"; ARCH-09 purity check is inactive for this path`,
+      "恢复缺失的编辑状态模块。若已迁移，请更新 scripts/check-architecture.mjs 中的 EDITOR_STATE_MODULE，并在新路径复核正反例。"
+    ));
+    return;
+  }
   for (const pathFound of findPathsToTargets(EDITOR_STATE_MODULE, adjacency, EDITOR_STATE_FORBIDDEN_TARGETS)) {
     issues.push(issue(
       RULE.editorStatePurity,
@@ -648,7 +656,7 @@ function checkEditorStatePurity(modules, adjacency, issues) {
         RULE.editorStatePurity,
         rel,
         `line ${reference.line}: editor state rules reach forbidden ${category} global "${reference.name}" (${chain.join(" -> ")}: ${reference.name})`,
-        "编辑状态规则只接收和返回普通数据：从 client/conclusions/editor-state.js 及其本地依赖中移除 DOM/网络/存储全局访问，把 DOM 留在 client/conclusions/editor-view.js、请求和导航留在 client/app.js，并通过显式注入的能力调用。"
+        `编辑状态规则只接收和返回普通数据：从 ${EDITOR_STATE_MODULE} 及其本地依赖中移除 DOM/网络/存储全局访问，把 DOM 留在 client/conclusions/editor-view.js、请求和导航留在 client/app.js，并通过显式注入的能力调用。`
       ));
     }
   }
