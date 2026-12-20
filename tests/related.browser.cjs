@@ -39,7 +39,7 @@ async function withJournal(t) {
   const closed = new Promise(resolve => child.once("close", resolve));
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) child.kill();
-    await closed;
+    await require("./helpers/trace-shutdown.cjs")(child, closed, browser);
     await rm(data, { recursive: true, force: true, maxRetries: 5 });
   });
   const base = await new Promise((resolve, reject) => {

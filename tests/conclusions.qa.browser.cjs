@@ -60,7 +60,7 @@ async function stopJournal(target) {
   if (!target?.child?.pid || target.child.exitCode !== null || target.child.signalCode !== null) return;
   const closed = once(target.child, "close");
   target.child.kill();
-  await closed;
+  await require("./helpers/trace-shutdown.cjs")(target.child, closed, browser);
 }
 
 before(async () => {
