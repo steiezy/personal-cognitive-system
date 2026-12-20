@@ -8,7 +8,8 @@
     "test:browser": "npm --prefix .. run build && node --test --test-concurrency=4 browser.cjs supplement.browser.cjs related.browser.cjs continue.browser.cjs course.browser.cjs vault.browser.cjs conclusions.browser.cjs conclusions.qa.browser.cjs quality.qa.browser.cjs isolation.qa.browser.cjs release.browser.cjs",
     "test:private-https": "node private-https.mjs",
     "test:server": "node vault-server-check.mjs",
-    "test:live": "node serve-live-check.mjs"
+    "test:live": "node serve-live-check.mjs",
+    "posttest:browser": "node helpers/trace-repeat.cjs"
   },
   "engines": {
     "node": ">=22.13"
