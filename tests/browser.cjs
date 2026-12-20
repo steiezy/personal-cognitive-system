@@ -71,13 +71,14 @@ after(async () => {
   }
 });
 
-async function mobilePage(t) {
+async function mobilePage(t, initScript) {
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 },
     isMobile: true,
     hasTouch: true,
   });
   t.after(() => context.close());
+  if (initScript) await context.addInitScript(initScript);
   const page = await context.newPage();
   context.setDefaultTimeout(5000);
   const errors = [];
@@ -145,6 +146,87 @@ async function checkOnlyOneSavedMessage(page, text, category) {
   assert.equal(matches.length, 1);
   assert.equal(matches[0].category, category);
 }
+
+async function assertDecodedImage(locator) {
+  await locator.waitFor();
+  assert.ok(await locator.evaluate(img => img.decode().then(() => img.naturalWidth > 0)));
+}
+
+async function waitForSavedDraft(page, { text, category, files }) {
+  await page.waitForFunction(async expected => {
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open("shiji-drafts");
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      const rows = await new Promise((resolve, reject) => {
+        const tx = db.transaction("drafts", "readonly");
+        const request = tx.objectStore("drafts").getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      return rows.some(row => row.text === expected.text && row.category === expected.category &&
+        (expected.files === undefined || row.files.length === expected.files));
+    } finally {
+      db.close();
+    }
+  }, { text, category, files });
+}
+
+// 在同一对象仓库保持写事务，释放前后都由用例控制，支持两个事务交错。
+async function holdDraftWrites(page) {
+  const gate = await page.evaluateHandle(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open("shiji-drafts");
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const tx = db.transaction("drafts", "readwrite");
+    const store = tx.objectStore("drafts");
+    let released = false;
+    function keepBusy() {
+      if (!released) store.count().onsuccess = keepBusy;
+    }
+    keepBusy();
+    db.close();
+    return () => { released = true; };
+  });
+  return { release: () => gate.evaluate(release => release()) };
+}
+
+async function reloadAndDismissBeforeUnload(page) {
+  const pending = page.waitForEvent("dialog");
+  await page.evaluate(() => {
+    window.stillHere = true;
+    requestAnimationFrame(() => location.reload());
+  });
+  const dialog = await pending;
+  await dialog.dismiss();
+  assert.equal(dialog.type(), "beforeunload");
+  assert.equal(await page.evaluate(() => window.stillHere), true);
+}
+
+async function reloadWithoutDialog(page) {
+  const dialogs = [];
+  const onDialog = dialog => {
+    dialogs.push(dialog.type());
+    return dialog.accept();
+  };
+  page.on("dialog", onDialog);
+  try {
+    await page.reload();
+    assert.deepEqual(dialogs, [], "刷新时不应弹出离开确认");
+  } finally {
+    page.off("dialog", onDialog);
+  }
+}
+
+async function goCategory(page, name) {
+  await page.evaluate(category => { location.hash = "#chat?category=" + encodeURIComponent(category); }, name);
+  await page.getByRole("heading", { name, exact: true }).waitFor();
+}
+
 
 test("mobile capture recalls and locates the original message with its neighbors", async t => {
   const page = await mobilePage(t);
@@ -294,4 +376,239 @@ test("reload restores an interrupted send and clears it after the server commits
   await page.getByRole("link", { name: new RegExp(category) }).tap();
   await messageWith(page, text).waitFor();
   assert.equal(await messageWith(page, text).count(), 1);
+});
+
+test("R71 图片写入排队时提示保存、取消刷新留在页面，释放后预览并在刷新后恢复", async t => {
+  const page = await mobilePage(t);
+  const category = "等待写入的相册";
+  const text = "排队写入的照片草稿。\n第二行也要保留。";
+  await composer(page).fill(text);
+  await chooseCategory(page, category);
+  await waitForSavedDraft(page, { text, category, files: 0 });
+
+  const hold = await holdDraftWrites(page);
+  await attach(page, photos);
+  assert.match(await page.locator("#draft-status").textContent(), /正在保存图片，请稍后刷新/);
+  assert.equal(await page.locator("#draft-images img").count(), 0, "写入完成前不应显示新图缩略图");
+
+  await reloadAndDismissBeforeUnload(page);
+  assert.equal(await composer(page).inputValue(), text);
+  assert.equal(await page.locator("#choose-category").innerText(), category);
+  assert.match(await page.locator("#draft-status").textContent(), /正在保存图片，请稍后刷新/);
+  assert.equal(await page.locator("#draft-images img").count(), 0);
+
+  await hold.release();
+  for (const photo of photos) {
+    await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photo.name, exact: true }));
+  }
+  assert.equal(await page.locator("#draft-status").textContent(), "");
+
+  await reloadWithoutDialog(page);
+  await page.waitForFunction(() => document.getElementById("message-text").readOnly === false);
+  assert.equal(await composer(page).inputValue(), text);
+  assert.equal(await page.locator("#choose-category").innerText(), category);
+  for (const photo of photos) {
+    await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photo.name, exact: true }));
+  }
+
+  await send(page);
+  const saved = messageWith(page, "排队写入的照片草稿");
+  await saved.waitFor();
+  for (const photo of photos) await checkSavedPhotoAsOriginal(page, saved, photo);
+
+  await reloadWithoutDialog(page);
+  await page.waitForFunction(() => document.getElementById("message-text").readOnly === false);
+  assert.equal(await composer(page).inputValue(), "");
+  assert.equal(await page.locator("#draft-images img").count(), 0);
+  await messageWith(page, "排队写入的照片草稿").waitFor();
+  await checkOnlyOneSavedMessage(page, text, category);
+});
+
+test("R71 较早的保存先完成时不解除后加图片的刷新保护", async t => {
+  const page = await mobilePage(t);
+  const text = "先后添加的照片草稿。";
+  await composer(page).fill(text);
+  await waitForSavedDraft(page, { text, category: "随手聊", files: 0 });
+
+  const firstHold = await holdDraftWrites(page);
+  await attach(page, [photos[0]]);
+  assert.match(await page.locator("#draft-status").textContent(), /正在保存图片，请稍后刷新/);
+  assert.equal(await page.locator("#draft-images img").count(), 0);
+  const secondHold = await holdDraftWrites(page);
+  await attach(page, [photos[1]]);
+  assert.match(await page.locator("#draft-status").textContent(), /正在保存图片，请稍后刷新/);
+  assert.equal(await page.locator("#draft-images img").count(), 0);
+
+  await firstHold.release();
+  await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photos[0].name, exact: true }));
+  assert.equal(await page.locator("#draft-images").getByRole("img", { name: photos[1].name, exact: true }).count(), 0);
+  assert.match(await page.locator("#draft-status").textContent(), /正在保存图片，请稍后刷新/);
+
+  await reloadAndDismissBeforeUnload(page);
+  assert.equal(await composer(page).inputValue(), text);
+  assert.equal(await page.locator("#draft-images").getByRole("img", { name: photos[1].name, exact: true }).count(), 0);
+
+  await secondHold.release();
+  await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photos[1].name, exact: true }));
+  assert.equal(await page.locator("#draft-status").textContent(), "");
+
+  await reloadWithoutDialog(page);
+  await page.waitForFunction(() => document.getElementById("message-text").readOnly === false);
+  assert.equal(await composer(page).inputValue(), text);
+  for (const photo of photos) {
+    await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photo.name, exact: true }));
+  }
+});
+
+test("R71 文字与引用写入排队时不触发离开确认", async t => {
+  const page = await mobilePage(t);
+  const source = "引用来源：整理书架。";
+  await composer(page).fill(source);
+  await send(page);
+  await messageWith(page, source).waitFor();
+
+  const text = "只留下文字和引用的草稿。";
+  await composer(page).fill(text);
+  await waitForSavedDraft(page, { text, category: "随手聊", files: 0 });
+
+  await holdDraftWrites(page);
+  await messageWith(page, source).getByRole("button", { name: "接着记", exact: true }).tap();
+  assert.equal(await page.locator("#draft-reference").isVisible(), true);
+  await composer(page).fill(text + "尚未写入。");
+  assert.equal(await page.locator("#draft-status").textContent(), "");
+
+  await reloadWithoutDialog(page);
+  await page.waitForFunction(() => document.getElementById("message-text").readOnly === false);
+  assert.equal(await page.locator("#draft-reference").isVisible(), true);
+  assert.match(await page.locator("#draft-reference-preview").textContent(), /整理书架/);
+  assert.equal(await composer(page).inputValue(), text);
+});
+
+test("R71 切换草稿路由后仍按全部草稿拦截未保存图片的刷新", async t => {
+  const page = await mobilePage(t);
+  const category = "跨路由草稿";
+  const text = "切换路由前添加的照片。";
+  await goCategory(page, category);
+  await composer(page).fill(text);
+  await waitForSavedDraft(page, { text, category, files: 0 });
+
+  const hold = await holdDraftWrites(page);
+  await attach(page, [photos[0]]);
+  assert.match(await page.locator("#draft-status").textContent(), /正在保存图片，请稍后刷新/);
+  assert.equal(await page.locator("#draft-images img").count(), 0);
+
+  await goCategory(page, "别的草稿");
+  assert.equal(await composer(page).inputValue(), "");
+  await reloadAndDismissBeforeUnload(page);
+  assert.equal(await composer(page).inputValue(), "");
+  assert.equal(new URL(page.url()).hash, "#chat?category=" + encodeURIComponent("别的草稿"));
+
+  await hold.release();
+  await goCategory(page, category);
+  await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photos[0].name, exact: true }));
+  assert.equal(await page.locator("#draft-status").textContent(), "");
+
+  await reloadWithoutDialog(page);
+  await page.waitForFunction(() => document.getElementById("message-text").readOnly === false);
+  assert.equal(await composer(page).inputValue(), text);
+  await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photos[0].name, exact: true }));
+});
+
+function failDraftWritesScript() {
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function(...args) {
+    if (window.__failDraftWrites) {
+      const error = new DOMException("模拟草稿写入失败", "QuotaExceededError");
+      try { this.transaction.abort(); } catch {}
+      throw error;
+    }
+    return put.apply(this, args);
+  };
+}
+
+test("R71 草稿写入失败时保留图片预览、风险提示、移除与发送", async t => {
+  const page = await mobilePage(t, failDraftWritesScript);
+  const text = "写入失败仍保留照片。";
+  await composer(page).fill(text);
+  await waitForSavedDraft(page, { text, category: "随手聊", files: 0 });
+  await page.evaluate(() => { window.__failDraftWrites = true; });
+  await attach(page, photos);
+
+  assert.match(await page.locator("#draft-status").textContent(), /无法保存草稿.*刷新后可能丢失/);
+  for (const photo of photos) {
+    await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photo.name, exact: true }));
+  }
+
+  await page.getByRole("button", { name: "移除 " + photos[0].name, exact: true }).tap();
+  assert.equal(await page.locator("#draft-images img").count(), 1);
+  assert.match(await page.locator("#draft-status").textContent(), /无法保存草稿.*刷新后可能丢失/);
+  await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photos[1].name, exact: true }));
+
+  await send(page);
+  const saved = messageWith(page, "写入失败仍保留照片。");
+  await saved.waitFor();
+  await checkSavedPhotoAsOriginal(page, saved, photos[1]);
+  assert.equal(await saved.locator("img").count(), 1);
+  assert.equal(await page.locator("#draft-images img").count(), 0);
+
+  await reloadWithoutDialog(page);
+  await page.waitForFunction(() => document.getElementById("message-text").readOnly === false);
+  await messageWith(page, "写入失败仍保留照片。").waitFor();
+  assert.equal(await composer(page).inputValue(), "");
+  assert.equal(await page.locator("#draft-images img").count(), 0);
+});
+
+test("R71 草稿存储不可用时保留图片预览、风险提示、移除与发送", async t => {
+  const page = await mobilePage(t, () => {
+    Object.defineProperty(window, "indexedDB", { get() { throw new Error("storage blocked"); } });
+  });
+  const text = "存储不可用仍保留照片。";
+  await composer(page).fill(text);
+  await attach(page, photos);
+
+  assert.match(await page.locator("#draft-status").textContent(), /无法保存草稿|刷新后可能丢失/);
+  for (const photo of photos) {
+    await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photo.name, exact: true }));
+  }
+
+  await page.getByRole("button", { name: "移除 " + photos[0].name, exact: true }).tap();
+  assert.equal(await page.locator("#draft-images img").count(), 1);
+  assert.match(await page.locator("#draft-status").textContent(), /无法保存草稿|刷新后可能丢失/);
+  await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photos[1].name, exact: true }));
+
+  await send(page);
+  const saved = messageWith(page, "存储不可用仍保留照片。");
+  await saved.waitFor();
+  await checkSavedPhotoAsOriginal(page, saved, photos[1]);
+  assert.equal(await saved.locator("img").count(), 1);
+});
+
+test("R71 切换草稿作用域后清理未保存图片的刷新保护", async t => {
+  const page = await mobilePage(t, failDraftWritesScript);
+  const text = "切换作用域前未保存的照片。";
+  await composer(page).fill(text);
+  await waitForSavedDraft(page, { text, category: "随手聊", files: 0 });
+  await page.evaluate(() => { window.__failDraftWrites = true; });
+  await attach(page, [photos[0]]);
+  assert.match(await page.locator("#draft-status").textContent(), /无法保存草稿.*刷新后可能丢失/);
+  await assertDecodedImage(page.locator("#draft-images").getByRole("img", { name: photos[0].name, exact: true }));
+
+  await page.route("**/api/messages", async route => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    const data = await response.json();
+    data.draftScope = "f".repeat(64);
+    await route.fulfill({ response, json: data });
+  });
+  await page.evaluate(() => document.getElementById("retry-load").click());
+  await page.waitForFunction(() => document.getElementById("message-text").value === "" &&
+    !document.getElementById("draft-images").querySelector("img"));
+  assert.equal(await page.locator("#draft-images img").count(), 0);
+  assert.equal(await page.locator("#draft-status").textContent(), "");
+
+  await reloadWithoutDialog(page);
+  await page.waitForFunction(() => document.getElementById("message-text").readOnly === false);
+  assert.equal(await composer(page).inputValue(), "");
+  assert.equal(await page.locator("#draft-images img").count(), 0);
+  await page.unroute("**/api/messages");
 });
