@@ -1176,7 +1176,7 @@ test('归档恢复：缺图快照未存全可重试，新快照不覆盖旧副�
   const env = { JOURNAL: vault, ARCHIVE: archive.capability };
 
   const firstId = crypto.randomUUID();
-  await sendMessage(env, { id: firstId, text: '先缺图 https://blog.qatopic.dev/partial-a' });
+  await sendMessage(env, { id: firstId, text: '先缺图 https://blog.qatopic.dev/partial-a?from=feed#frag' });
   let activity = await waitForLink(env, firstId, link => link.status === 'partial');
   assert.equal(activity.links[0].canRetry, true);
   assert.equal(activity.links[0].missingImages, 1);
@@ -1223,7 +1223,7 @@ test('归档恢复：缺图快照未存全可重试，新快照不覆盖旧副�
 
   // 缺图重试遇到新失败：保留上一次副本与重试入口，恢复后再次发布新快照。
   const secondId = crypto.randomUUID();
-  await sendMessage(env, { id: secondId, text: '重试失败也保留 https://blog.qatopic.dev/partial-c' });
+  await sendMessage(env, { id: secondId, text: '重试失败也保留 https://blog.qatopic.dev/partial-c?from=retry#frag' });
   let secondActivity = await waitForLink(env, secondId, link => link.status === 'partial');
   const previousSnapshotId = secondActivity.links[0].snapshotId;
   assert.equal(secondActivity.links[0].canRetry, true);

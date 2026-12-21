@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS archive_jobs (
   job_kind TEXT NOT NULL,
   url TEXT NOT NULL,
   display_url TEXT NOT NULL,
+  url_hash TEXT,
   state TEXT NOT NULL,
   attempt INTEGER NOT NULL,
   manual_article INTEGER NOT NULL DEFAULT 0,
@@ -90,6 +91,10 @@ CREATE TABLE IF NOT EXISTS archive_bookmarks (
 );
 CREATE INDEX IF NOT EXISTS archive_bookmarks_snapshot ON archive_bookmarks (scope, bookmark_id);
 `;
+
+function urlHash(value) {
+  return createHash("sha256").update(String(value)).digest("hex");
+}
 
 function storeError(code, cause) {
   const error = new Error(code);
@@ -215,6 +220,9 @@ export async function openArchiveStore(vaultRoot) {
     if (!jobColumns.includes("manual_article")) {
       db.exec("ALTER TABLE archive_jobs ADD COLUMN manual_article INTEGER NOT NULL DEFAULT 0");
     }
+    if (!jobColumns.includes("url_hash")) {
+      db.exec("ALTER TABLE archive_jobs ADD COLUMN url_hash TEXT");
+    }
     db.exec(
       "INSERT OR IGNORE INTO archive_publication_history " +
       "(scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at) " +
@@ -302,10 +310,10 @@ export async function openArchiveStore(vaultRoot) {
         for (const intent of intents) {
           const result = run(
             "INSERT OR IGNORE INTO archive_jobs " +
-            "(id, scope, message_id, revision, link_index, job_kind, url, display_url, state, attempt, created_at, updated_at) " +
-            "VALUES (?,?,?,?,?,?,?,?,'pending',1,?,?)",
+            "(id, scope, message_id, revision, link_index, job_kind, url, display_url, url_hash, state, attempt, created_at, updated_at) " +
+            "VALUES (?,?,?,?,?,?,?,?,?,'pending',1,?,?)",
             randomUUID(), scope, messageId, revision, intent.linkIndex, intent.jobKind,
-            intent.url, intent.displayUrl, now, now
+            intent.url, intent.displayUrl, urlHash(intent.url), now, now
           );
           if (Number(result.changes) > 0) created++;
         }
@@ -337,18 +345,18 @@ export async function openArchiveStore(vaultRoot) {
           }
           run(
             "UPDATE archive_jobs SET state='pending', attempt=attempt+1, manual_article=?, error_code=NULL, " +
-            "error_detail=NULL, snapshot_id=NULL, url=?, display_url=?, started_at=NULL, finished_at=NULL, " +
+            "error_detail=NULL, snapshot_id=NULL, url=?, display_url=?, url_hash=?, started_at=NULL, finished_at=NULL, " +
             "updated_at=? WHERE id=?",
-            manualArticle ? 1 : 0, url, displayUrl, now, existingJob.id
+            manualArticle ? 1 : 0, url, displayUrl, urlHash(url), now, existingJob.id
           );
           return { created: false, reset: true, job: get("SELECT * FROM archive_jobs WHERE id=?", existingJob.id) };
         }
         const id = randomUUID();
         run(
           "INSERT INTO archive_jobs " +
-          "(id, scope, message_id, revision, link_index, job_kind, url, display_url, state, attempt, manual_article, " +
-          "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'pending',1,?,?,?)",
-          id, scope, messageId, revision, linkIndex, jobKind, url, displayUrl,
+          "(id, scope, message_id, revision, link_index, job_kind, url, display_url, url_hash, state, attempt, manual_article, " +
+          "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',1,?,?,?)",
+          id, scope, messageId, revision, linkIndex, jobKind, url, displayUrl, urlHash(url),
           manualArticle ? 1 : 0, now, now
         );
         return { created: true, reset: false, job: get("SELECT * FROM archive_jobs WHERE id=?", id) };

@@ -67,6 +67,14 @@ function staticLinkError(link) {
   return checked.ok ? null : checked.code;
 }
 
+function sourceMatchesJob(job, link) {
+  if (!link || !link.url || typeof link.raw !== "string") return false;
+  if (typeof job.url_hash === "string" && job.url_hash) {
+    return hashText(link.raw) === job.url_hash;
+  }
+  return link.raw === job.url || displayUrl(link.url) === job.url;
+}
+
 function errorCode(error) {
   const code = typeof error?.code === "string" ? error.code : "";
   if (code.startsWith("http_") && /^\d{3}$/u.test(code.slice(5))) return code;
@@ -376,7 +384,7 @@ export async function openArchive({
     if (!current || current.revision !== job.revision) return null;
     const links = extractMessageLinks(current.row.text);
     const link = links.find(item => item.linkIndex === job.link_index);
-    if (!link || link.raw !== job.url || !link.url) return null;
+    if (!link || !sourceMatchesJob(job, link)) return null;
     return { current, links, link };
   }
 
@@ -466,7 +474,7 @@ export async function openArchive({
           description,
           siteName,
           sourceUrl: displayUrl(result.sourceUrl ?? source.link.raw),
-          urlHash: hashText(job.url),
+          urlHash: hashText(latest.link.raw),
           jobId: job.id,
           now: nowIso()
         });
@@ -570,7 +578,7 @@ export async function openArchive({
           revision: job.revision,
           linkIndex: job.link_index,
           jobKind: job.job_kind,
-          urlHash: hashText(job.url)
+          urlHash: hashText(source.link.raw)
         },
         blocks: article.blocks,
         images: manifestImages,
@@ -946,7 +954,7 @@ export async function openArchive({
         let resetCount = 0;
         for (const job of jobs) {
           const link = links.find(item => item.linkIndex === job.link_index);
-          if (!link || link.raw !== job.url || !link.url) {
+          if (!link || !sourceMatchesJob(job, link)) {
             if (job.state === "running" || job.state === "pending") {
               activeStore.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
             }

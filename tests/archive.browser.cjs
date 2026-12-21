@@ -109,6 +109,8 @@ async function seedArchiveVault(directory) {
           { type: "paragraph", text: richParagraph, links: [{ start: richLinkStart, end: richLinkStart + 2, href: "https://blog.qatopic.dev/docs" }] },
           { type: "quote", text: "引用段落保留原意。" },
           { type: "list", text: "第一步先确认问题。", ordered: true },
+          { type: "list", text: "第二步阅读原文。", ordered: true },
+          { type: "list", text: "第三步保存副本。", ordered: true },
           { type: "code", text: richCode },
           { type: "code", text: richCode },
           { type: "table", rows: [["概念", "说明"], ["组件", "界面单元"]], headerRows: 1, caption: "表：概念速查" },
@@ -245,7 +247,10 @@ test("002-A Vault 归档：书签、正文结构化副本、搜索找回、失�
   assert.equal(await inlineLink.getAttribute("target"), "_blank");
   assert.match(await inlineLink.getAttribute("rel"), /noopener/);
   assert.equal(await page.locator(".archive-block-quote").textContent(), "引用段落保留原意。");
-  assert.equal(await page.locator("ol.archive-block-list li").textContent(), "第一步先确认问题。");
+  assert.equal(await page.locator("ol.archive-block-list").count(), 1);
+  assert.deepEqual(await page.locator("ol.archive-block-list > li").allTextContents(), [
+    "第一步先确认问题。", "第二步阅读原文。", "第三步保存副本。"
+  ]);
   assert.deepEqual(await page.locator(".archive-block-code code").allTextContents(), [richCode, richCode]);
   assert.equal(await page.locator(".archive-table caption").textContent(), "表：概念速查");
   assert.deepEqual(await page.locator(".archive-table th").allTextContents(), ["概念", "说明"]);

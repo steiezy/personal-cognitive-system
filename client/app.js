@@ -650,7 +650,9 @@ function drawArchiveSnapshot(data, params) {
   content.append(header);
   const article = node("article", "archive-snapshot-body");
   const images = Array.isArray(data.images) ? data.images : [];
-  for (const block of Array.isArray(data.blocks) ? data.blocks : []) {
+  const blocks = Array.isArray(data.blocks) ? data.blocks : [];
+  for (let index = 0; index < blocks.length; index++) {
+    const block = blocks[index];
     if (!block || typeof block !== "object") continue;
     if (block.type === "image") {
       const image = images[block.imageIndex];
@@ -689,10 +691,18 @@ function drawArchiveSnapshot(data, params) {
       pre.append(node("code", "", String(block.text ?? "")));
       article.append(pre);
     } else if (block.type === "list") {
-      const list = node(block.ordered ? "ol" : "ul", "archive-block archive-block-list");
-      const item = node("li");
-      fillArchiveInline(item, block);
-      list.append(item);
+      const ordered = Boolean(block.ordered);
+      const list = node(ordered ? "ol" : "ul", "archive-block archive-block-list");
+      let cursor = index;
+      while (cursor < blocks.length) {
+        const candidate = blocks[cursor];
+        if (!candidate || candidate.type !== "list" || Boolean(candidate.ordered) !== ordered) break;
+        const item = node("li");
+        fillArchiveInline(item, candidate);
+        list.append(item);
+        cursor++;
+      }
+      index = cursor - 1;
       article.append(list);
     } else {
       const paragraph = node("p", "archive-block");
