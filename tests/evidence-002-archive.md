@@ -1,6 +1,6 @@
 # 002-A 第一包「公开文章归档」独立验收证据
 
-日期：2026-12-21。执行者：Orca「测试负责人」。结论：**FAIL（本机）**，阻断缺陷 D1/D1b、D2、D3a/D3b；修复后需以新产品 SHA 在同一 QA 会话复测。
+日期：2026-12-21。执行者：Orca「测试负责人」。首次验收结论：**FAIL（本机）**（绑定产品 `f4d374c`），阻断缺陷 D1/D1b、D2、D3a/D3b；修复后复测结论：**PASS（本机；GitHub CI 待核）**（绑定产品 `1286786`，见文末「修复复测」）。
 
 ## 版本与环境
 
@@ -76,3 +76,44 @@
 - O1（低风险观察）：Vault 为单用户且 `local.mjs` 固定 `local-owner`；合成双 scope 调用 `handleApi` 时，尚未建立 `archive_messages` 行的外部/历史记录会被其他 scope 读到链接列表并手动转存（已归档记录的状态/副本/配图/重试/手动均正确 404）。若未来归档能力暴露多账户，应在历史/外部记录上先绑定来源所有权。
 - O2：基线全量首轮 `tests/related.test.mjs`「R14 并发决定读回首次决定」偶发 1 次失败（`:246` 期望 1 实际 0），隔离复跑 3 次均通过且后续全量通过；未定位根因，不归因于本包改动。
 - O3：链接提取正则（沿用客户端既有模式）在多个 URL 紧贴中文字符/ASCII 括号且无空格或标点时可能合并为一个链接；常规分隔通过，未作为阻断项。
+
+## 修复复测 · 产品 128678606afae908a88c48fb59d7968e3a9dab11（2026-12-21）
+
+结论：**PASS（本机；GitHub CI 待核）**。D1/D1b、D2、D3a/D3b 全部关闭；上一份 FAIL 记录保留在上方，仅绑定 `f4d374c`，不复用于本 SHA。
+
+### 版本、接入与差异
+
+- 产品 SHA：`128678606afae908a88c48fb59d7968e3a9dab11`（分支 `claude/002-archive`，父 `f4d374c31568e73b720ef4cd0b81ce2ed768d440`，基线 main `e925c7a7c77335fef94b739e97a1f55e4190e0a9`，工作区干净）。
+- 相对 `f4d374c` 差异 9 文件 +318/-39：`api.mjs`（200 等权也调用归档确认）、`archive-extract.mjs`（`attributeValue` 属性名大小写不敏感，用于 password 与图片 src/alt 等）、`archive.mjs`（提交标记处理：`recoverOutbox` 启动核对并去重、按 `archiveIntent` 构建任务、`submitMessage` 确认后消费标记）、`vault.mjs`（`archive-outbox/` 落盘标记、0700/0600、createNote 失败清理、`listArchiveOutbox`/`consumeArchiveOutbox`）、`tests/quality.qa.browser.cjs` 与 `tests/release.browser.cjs`（按锁文件复制生产依赖/补模块清单）、`tests/archive.test.mjs`、`README.md`、`docs/deployment.md`。未新增 ARCH、未改 CI/权限/依赖锁定。
+- QA 同一分支 `qa/002-archive` 合并产品 `1286786`（合并提交 `8247530`），保留首次测试 `ae1fcc7` 与首次回执 `9a36ab7`。新增/更新 QA 复测用例后提交测试 SHA `0cb17d33e398d797dfd5e6c98aa5650aafba57de`：`tests/archive.qa.test.mjs` 13 项（新增提交标记恢复边界 `:1522`、无标记 200 重试 `:1657`；原 D1/D1b/D2 用例 `:1629/:1722/:731` 保留，补充 `TYPE = "Password"` 与图片大写属性），`tests/archive.qa.browser.cjs` 3 项（历史笔记夹具改为无提交标记，模拟升级前/外部 Markdown）。
+- 环境：Windows 11，Node `v26.13.1`，npm `12.2.3`，Edge（Playwright 1.65.1）390×844 与 1280×800。工作台三份原文本轮重新逐个打开核对（`F:/AI Workplace/projects/pcs/README.md`、`F:/AI Workplace/coordination.md`、`F:/AI Workplace/development.md`），仅用临时 Vault/数据目录与合成输入，未访问正式库或真实公网站点。
+
+### 复测执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | 通过（约 2.13 s / 1.15 s） |
+| `npm run verify:quick` / `npm run lint` | 退出 0（R42–R44、R45–R52/R63 通过） |
+| `npm --prefix tests run test:api` | **226 项：223 通过 / 0 失败 / 3 Linux R32 跳过**，98.64 s（npm 99.68 s） |
+| `npm --prefix tests run test:browser` | **50 项：50 通过 / 0 失败 / 0 跳过**，46.39 s（npm 47.00 s） |
+| 独立 `tests/archive.qa.test.mjs` | **13/13 通过**（首次 3 个缺陷用例转通过 + 2 个新增提交标记/200 重试用例通过；首轮其余归档通过项全部保持） |
+| 独立 `tests/archive.qa.browser.cjs` | **3/3 通过**（D3 相关既有套件含在下方全量 50/50） |
+| 产品 `1286786` 干净 detached 工作树 `pack:release` | 通过：`files=1372`，`packageSha256=968d643cd716a505f26817a47b5294d8a98674be7b1d3b0d6a2298bce7b2dc3b`，`manifestSha256=6b5103369aa14a7738166782b27f65fd6fd9d162914f8f30df6bbc73a6627972`，`revision=128678606afae908a88c48fb59d7968e3a9dab11` |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)` |
+| 解包产物归档/提交标记抽查 | 通过：`vault.saveMessage` 写出 `archive-outbox/<id>.json` 标记；启动解包 `archive.mjs` 自动恢复 1 次抓取并发布副本 200，`sourceUrl` 无查询参数、内容无 `secret`，处理后标记清空 |
+
+复测日志：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-002-retest-api-full.log`、`qa-002-retest-browser-full.log`、`qa-002-retest-api-own2.log`。
+
+### 缺陷关闭核对
+
+- **D1 关闭（R72/R75 保存与派发之间中断）**：新消息在 `vault.saveMessage` 发布记录前先原子写 `archive-outbox/<id>.json`（含 messageId、正文+大类哈希、createdAt；目录 0700、文件 0600）。`openArchive` 启动 `recoverOutbox` 仅对 Vault 记录存在且 createdAt/正文大类哈希匹配的标记登记去重意图并派发，处理后清理标记；记录缺失或哈希/时间不匹配（如保存前崩溃）仅清理不联网。复测确认：`archive.qa.test.mjs:1629` 直接 Vault 保存后重启自动补发并保存副本；`:1522` 覆盖拒抓「只留网址」、不明确「要不要打开」、无链接、哈希不匹配、无记录、非法文件名/损坏标记，全部不联网且匹配/不匹配标记清理正确；标记不可写时消息仍正常保存并归档；历史/外部写入无标记笔记启动不自动抓取（浏览器历史笔记同样验证 0 次抓取、可手动转存）；备份副本离线读取仍通过。原 pending/running 关停重启、发布前清理、外部改写/删除 stale、旧 attempt 保护用例保持通过。
+- **D1b 关闭（R72/R75 200 等权重试）**：`api.mjs` 对 201 与等价返回 200 均调用归档确认；`vault.saveMessage` 同 ID 不同内容仍 409。复测确认：无提交标记记录启动不抓取，`POST` 同 ID 同内容返回 200 后补建任务并成功保存（抓取 1 次），再次 200 不重复建任务/抓取（`archive_jobs` 仅 1 条、快照 ID 不变），冲突正文 409 不改变任务；拒抓消息 200 重试保持 `opted_out`、不联网（`:1657`、`:1722`）。
+- **D2 关闭（R79 登录页大小写）**：`archive-extract.mjs` 用 `attributeValue` 不区分属性名大小写并修剪值空白，用于 password 输入检测与图片 src/alt 等属性。复测确认 `<input type="password">`、`type="PASSWORD"`、`TYPE="Password"`、`TYPE=PASSWORD`、无引号大写、`TYPE = "Password"` 均抛 `login_required`；`<IMG SRC="/upper.png" ALT="大写图">` 正常解析（`:731`、`:525`）。小写/正常页面、图片 lazy/srcset、恶意页面不执行与不额外请求保持通过。
+- **D3a/D3b 关闭（回归夹具）**：`quality.qa.browser.cjs` 补入 6 个 `archive*.mjs` 并按 `package-lock.json` 复制全部生产依赖（保留 globals）；`release.browser.cjs` 同样按锁文件复制全部生产依赖。全量浏览器 50/50 通过，原 R43 QA 嵌套模块与 R56/R57、R56 包外源码 `release.browser` 用例均通过；真实产品 SHA pack/verify 通过。
+
+### 范围、未测与遗留观察
+
+- R72/R75/R76/R77/R79/R80 的**归档子项**本机通过（含 R76/R77 双客户端原站断开并服务重启后读取原话、原 URL、时间、上下文、本地正文与配图字节；跨账户归档状态/副本/配图/重试/手动 404；非 Vault SQLite 无能力/404/无目录无面板；原搜索/草稿/图片/课程/结论行为回归通过）。
+- 轻回应与追问、模型解读、视频、长期记忆、历史导入、线上部署、真实手机 H01 仍不在本包/未测；3 个 Linux R32 用例与 POSIX `chmod` 在 Windows 跳过；Windows ACL 继承；未对真实公网站点联网（保持生产策略，mock/注入传输 + 本地 0 请求验证）。GitHub Actions 真实运行与分支保护由派单方核对。
+- 观察保留，非阻断：O1 合成双 scope 下无 `archive_messages` 行的外部/历史记录仍按 Vault 单用户 `local-owner` 语义可读/可手动转存（Vault 单所有者，`recoverOutbox` 无所有者时也归 `local-owner`；并发/多账户未来需绑定来源所有权）；O2 基线既有 `related.test.mjs` R14 并发波动首轮出现 1 次，之后隔离与全量未复现；O3 URL 紧贴 CJK/ASCII 括号无分隔仍沿用既有客户端提取规则。
+- 首次 FAIL 与复测 PASS 分别绑定 `f4d374c`/`ae1fcc7` 与 `1286786`/`0cb17d3`；代码若再变需重新复测。
