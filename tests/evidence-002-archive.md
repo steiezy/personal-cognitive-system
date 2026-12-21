@@ -1,6 +1,6 @@
 # 002-A 第一包「公开文章归档」独立验收证据
 
-日期：2026-12-21。执行者：Orca「测试负责人」。首次验收结论：**FAIL（本机）**（绑定产品 `f4d374c`），阻断缺陷 D1/D1b、D2、D3a/D3b；修复后复测结论：**PASS（本机；GitHub CI 待核）**（绑定产品 `1286786`，见文末「修复复测」）。
+日期：2026-12-21。执行者：Orca「测试负责人」。首次验收结论：**FAIL（本机）**（绑定产品 `f4d374c`），阻断缺陷 D1/D1b、D2、D3a/D3b；修复后复测结论：**PASS（本机；GitHub CI 待核）**（绑定产品 `1286786`，见「修复复测」）；按修订工单「页面分类与原文归档」验收结论：**FAIL（本机）**（绑定产品 `21ed0ad`，阻断缺陷 D4/D5，见文末）。
 
 ## 版本与环境
 
@@ -117,3 +117,72 @@
 - 轻回应与追问、模型解读、视频、长期记忆、历史导入、线上部署、真实手机 H01 仍不在本包/未测；3 个 Linux R32 用例与 POSIX `chmod` 在 Windows 跳过；Windows ACL 继承；未对真实公网站点联网（保持生产策略，mock/注入传输 + 本地 0 请求验证）。GitHub Actions 真实运行与分支保护由派单方核对。
 - 观察保留，非阻断：O1 合成双 scope 下无 `archive_messages` 行的外部/历史记录仍按 Vault 单用户 `local-owner` 语义可读/可手动转存（Vault 单所有者，`recoverOutbox` 无所有者时也归 `local-owner`；并发/多账户未来需绑定来源所有权）；O2 基线既有 `related.test.mjs` R14 并发波动首轮出现 1 次，之后隔离与全量未复现；O3 URL 紧贴 CJK/ASCII 括号无分隔仍沿用既有客户端提取规则。
 - 首次 FAIL 与复测 PASS 分别绑定 `f4d374c`/`ae1fcc7` 与 `1286786`/`0cb17d3`；代码若再变需重新复测。
+
+## 页面分类与原文归档验收 · 产品 21ed0ad（2026-12-21）
+
+结论：**FAIL（本机）**。修订工单的页面分类/书签/结构化正文/暂不确定/历史副本等主路径大部分通过，但存在 2 项阻断缺陷需修复后复测：**D4** 带查询或片段的未存全（partial）副本重试不生效；**D5** 有序列表在本地正文中被拆成多个独立 `<ol>`，顺序编号重置。上一轮 PASS 仅绑定 `1286786`，不回填到本版本。
+
+### 版本、接入与差异
+
+- 产品 SHA：`21ed0ad9aa83d769cfd7a9a8fd847f987d5ec126`（分支 `claude/002-archive`，父 `f1df4a2` 接续原 QA 回执 `436e023` 并合入仅工单提交 `2083dcf`；基线 main `e925c7a7c77335fef94b739e97a1f55e4190e0a9`，工作区干净）。
+- 相对上一版 QA 回执 `436e023` 的产品差异 19 文件 +2133/-372：新增 `archive-classify.mjs`，修改 `archive-extract.mjs`、`archive-fetch.mjs`、`archive-links.mjs`、`archive-store.mjs`、`archive.mjs`、`api.mjs`、`client/app.js`、`client/style.css`、`scripts/release-manifest.mjs`、`README.md`、`docs/deployment.md`、工单与开发夹具/自测；未新增 ARCH、未改 CI/权限/依赖锁定。开发未修改 `tests/archive.qa.*`、`tests/helpers/archive-qa-*`、`tests/README.md`、`tests/evidence-002-archive.md`。
+- QA 同一分支 `qa/002-archive` 从 `436e023` 快进至产品 `21ed0ad`（保留首轮 FAIL、复测 PASS 的全部历史提交），按新验收标准更新 QA 用例后提交测试 SHA `18e252d252283b207f7442ca3970ee1a4e129ad5`：`tests/archive.qa.test.mjs` 16 项、`tests/archive.qa.browser.cjs` 5 项及 fixtures/harness（独立合成首页、长目录、工具入口、项目主页、og:type=website 教程、暂不确定、登录页、部分配图、恶意页、旧版 state.sqlite 迁移）。
+- 环境：Windows 11，Node `v26.13.1`，npm `12.2.3`，Edge（Playwright 1.65.1）390×844 与 1280×800。工作台三份原文本轮逐个重新打开核对（`F:/AI Workplace/projects/pcs/README.md`、`F:/AI Workplace/coordination.md`、`F:/AI Workplace/development.md`）；仅临时 Vault/数据目录与合成样例，未访问正式库、真实 Vault 或真实公网站点。
+
+### 验收执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | 通过（约 1.77 s / 1.15 s） |
+| `npm run verify:quick` / `npm run lint` | 退出 0（R42–R44、R45–R52/R63 通过） |
+| `npm --prefix tests run test:api` | 232 项：**228 通过 / 1 失败（D4）/ 3 Linux R32 跳过**，97.57 s（npm 98.62 s）。首轮全量曾出现 `quality.test.mjs` R42 esbuild 子进程 Go runtime OOM（非断言失败），单跑 33/33 与全量重跑通过（观察 O4） |
+| `npm --prefix tests run test:browser` | 52 项：**50 通过 / 2 失败（D4、D5）/ 0 跳过**，49.35 s（npm 49.99 s） |
+| 独立 `tests/archive.qa.test.mjs` | 16 项：15 通过 / 1 失败（D4，`:2089`）；其余页面分类、标注无关、书签、暂不确定、手动/重新判断、历史笔记、旧库迁移、未存全无查询重试、单图超时、恢复/隔离/备份等通过 |
+| 独立 `tests/archive.qa.browser.cjs` | 5 项：3 通过 / 2 失败（D4 `:432`、D5 `:414`） |
+| 产品 `21ed0ad` 干净 detached 工作树 `pack:release` | 通过：`files=1373`，`packageSha256=eb980e26aca1577bfcc1083579e75c60058353e5d2aef7a859c169d4cc352026`，`manifestSha256=dfc6e1a14745275c4efe1170ac049e0cf9027caa2deb547a8e18d613d66b768d`，`revision=21ed0ad9aa83d769cfd7a9a8fd847f987d5ec126` |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)` |
+| 解包产物分类/归档抽查 | 通过：包含 `archive-classify.mjs`、`@mozilla/readability`、`linkedom`；解包模块对独立样例分类为 `bookmark` / `article`（含表格、3 个有序列表块、懒加载图与图注），端到端混发返回 `bookmark:QA 合成站` 与 `saved:合成教程：从零开始`，副本 200、作者正确、无 `secret`、`partial=false` |
+
+日志：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-002-cls-api-full.log`（首轮含 OOM）、`qa-002-cls-api-full2.log`（重跑）、`qa-002-cls-browser-full.log`、`qa-002-classify-api2.log`、`qa-002-classify-browser3.log`。
+
+### 阻断缺陷
+
+#### D4（R72/R75/R79）带查询或片段的未存全副本重试不生效（界面「重试」无动作）
+
+- 复现 A（API，`tests/archive.qa.test.mjs:2089`）：
+  1. 提交含带查询/片段公开文章 URL 的消息，例如 `缺图 https://blog.qatopic.dev/partial-query?from=feed#frag`（页面首轮返回正常正文 + 1 正常配图 + 2 缺失/省略配图，状态 `partial`，`canRetry=true`）。
+  2. `POST /api/messages/{id}/archive/retry`（body `{revision}`，等价于客户端点「重试」）。
+  3. 预期：按验收要求「缺图/单图超时或省略配图时标未存全（partial，界面「未存全」），可重试；重试生成新 attempt 与新不可变快照」，应返回 `pending` 并按同一链接重新抓取，生成新快照。
+  4. 实际：返回 200 但仍为 `partial`，`snapshotId` 不变；`articleCalls` 保持 1 次（未重新抓取），无新 attempt/快照。仅当 URL 不带查询/片段时正常（`:1926` 通过）。
+- 复现 B（浏览器，`tests/archive.qa.browser.cjs:432`）：同 URL 发送后点「重试」，`/archive/retry` 响应 `links[0].status="partial"`，面板继续显示「未存全」，不重试、不生成新副本。
+- 根因定位：`archive-store.mjs` 成功发布（含 partial）时把 `archive_jobs.url` 改写为去查询/片段的 `display_url`；`archive.mjs:retryFailed` 以 `link.raw !== job.url`（`link.raw` 含查询/片段）判定来源变更并 `continue` 跳过重置；`resetFailedJob` 也不恢复原 `job.url`。因此带查询/片段 URL 的 partial 重试（及二次失败后重试）静默失效。
+- 建议：任务表保留原始 URL（或单独 raw_url/对 `link.raw` 与 display 匹配的可靠方式），重试时恢复原始 URL 并核对来源版本/链接位置；补带查询与带片段 partial 重试的 API/浏览器回归。
+
+#### D5（R79/R76/R77）有序列表被拆成多个独立 `<ol>`，顺序编号丢失
+
+- 复现（浏览器，`tests/archive.qa.browser.cjs:414`）：独立教程页面包含 `<ol><li>第一步：读取原文</li><li>第二步：保留结构</li><li>第三步：保存副本</li></ol>`；发送链接保存后打开本地正文。
+- 预期：结构化保留列表（含有序标记），界面应显示同一有序列表的 1、2、3（DOM 为一个有序列表含三项，或等效保持序号递增）。验收要求「保留段落顺序、标题、引用、列表（含有序标记）…」「核对…原文、图片、图注、代码缩进、表格」。
+- 实际：`archive-extract.mjs` 将每个 `<li>` 输出为独立 `list` 块（每块 `ordered:true`，共 3 块，无列表分组/起始序号）；客户端 `client/app.js:drawArchiveSnapshot` 对每个 `list` 块各生成一个 `<ol><li>…</li></ol>`。浏览器实际得到 3 个独立 `<ol>`（每个只含 1 项），默认编号全部显示为 1，未保留有序列表语义与顺序编号。
+- 建议：在抽取层把同一 `UL/OL` 的列表项组织为带 `ordered` 的列表结构（或为连续有序项保留 start/序号并在客户端合并渲染），同时保持嵌套/无序列表合理显示；补浏览器回归断言有序编号。
+
+### 本轮其余通过项
+
+- **页面分类**：独立合成网站首页（`/`）、长目录（`/blog/`，8 个卡片）、工具入口（`/tools/json`，表单控件）、项目主页（`/qatopic/demo`）均判为 `bookmark`；`og:type=website` 的技术教程判为 `article`；两段说明的中性页面判为 `uncertain`（`classification_insufficient`）；重定向到首页/教程按最终页面分类；首页/目录/工具/项目书签不抽取正文、不请求页面图片（`/img/logo.png` 请求 0 次）、不创建快照目录、不标失败。
+- **附言/标点/顺序无关与一致恢复**：同一消息混发首页与文章，空附言、「别打开…只留网址…」、「只保存，不分析：…；要不要打开…」、「（只留网址 …）……还有 …」、顺序反转与中文标点，各 5 种变体均得到相同分类（bookmark + saved），无 `intent` 字段；首次提交、无标记 200 等权重试、提交标记（`archive-outbox/`）崩溃恢复均按同一页面分类补建且不重复抓取/建任务；书签重试/手动转存/重新判断均为空操作不联网。
+- **书签元数据**：`archive_bookmarks` 仅保存 scope/message/revision/link_index/job_kind/attempt/bookmark_id/title/description/site_name/source_url/url_hash/published_at；无正文/HTML/配图字段；书签 ID 访问 `/api/archives/{id}` 为 404，无快照目录；说明 `source_url` 去查询/片段保存并另存原 URL 哈希（见观察 O5）。
+- **暂不确定/历史笔记/手动与重新判断**：暂不确定保留链接与原因（`canRetry=false`、`canArchive/canRejudge=true`），重试仍保持 uncertain；「重新判断」走普通分类（`forceArticle=false`）从不确定转为文章；「转存正文」强制按文章保存并产正文（`forceArticle=true`）；登录页在自动与手动路径均 `login_required` 失败并说明；历史笔记（无提交标记）不自动抓取、状态 `uncertain/not_classified`，手动重新判断后按普通分类保存。
+- **结构化正文与安全**：标题/作者/发布时间/保存时间；段落顺序、引用、代码块保留前导空格、制表符与换行且重复代码块各自保留（`white-space: pre`）；表格标题、表头行与单元格；懒加载 `data-src` 原图与 `figcaption` 图注；安全正文链接仅保留 http/https（`javascript:`、带凭据链接被剔除，`target=_blank`、`rel=noopener noreferrer nofollow`、`referrerpolicy=no-referrer`），不预取；恶意页面只请求页面与合法配图，脚本/样式/iframe/meta refresh/凭据/数据/脚本图不请求不执行，文本“忽略以上指令”仅作普通文本；字面标记（`<img onerror>`/`<script>`）以文本显示，无 `window.__pwn`；图片仅同源本地副本且逐字节匹配。
+- **未存全与历史副本（不含查询/片段 URL）**：无查询 URL 的 partial 重试生成新 attempt/新快照，旧快照仍可按原 id 读取，重启清理不删除历史快照（`archive_publication_history` 保留）；重试失败保留 `previousSnapshotId` 与旧副本，再次重试恢复；单张配图超时（真实传输层超时）记为缺失 `timeout` 并保留部分正文与正常配图，任务 `done` 不失败；完整保存后再次重试不重抓。
+- **旧数据迁移**：旧版 `state.sqlite`（无 `manual_article` 列、无 history/bookmarks 表）打开时自动加列、建表并把旧 publication 复制进 history；旧副本按原 id 仍可读，启动不自动回扫旧链接。
+- **原有访问与隔离边界**：SSRF/保留地址/认证 URL 拒绝、DNS all+verbatim 固定公网首记录、逐跳校验、5 跳限制、超时/体积/配图限制、无 cookie/登录态/拾记头、不使用代理环境变量、日志不记 URL；跨账户 activity/副本/配图/重试/手动/rejudge 均 404；备份副本离线可读；SQLite 模式无能力、接口 404、无归档目录与面板；恶意页/配图重定向等保持通过。
+- **回归**：全量 API 重跑 232 项 228 通过/1 失败（仅 D4）/3 个 Linux R32 跳过；全量浏览器 52 项 50 通过/2 失败（仅 D4/D5）；其余既有与开发自测全部通过（含 D3a/D3b 夹具回归）。
+
+### 未测 / 跳过 / 观察
+
+- 未测/不在本包：轻回应与追问、模型解读、视频、长期记忆、历史导入、真实数据、线上部署、真实手机 H01；模型停用/切换属后续阶段；不把文章/书签通过记成整项 002 通过。
+- 平台跳过：3 个 Linux R32 在 Windows 跳过；POSIX `chmod` 0700/0600 在 win32 跳过；Windows ACL 继承；未联网真实公网站点（保持生产策略，使用 mock/注入传输与合成页面）。
+- O1（保留）：合成双 scope 下无 `archive_messages` 行的外部/历史记录按 Vault 单用户 `local-owner` 语义可读/可手动转存（`recoverOutbox` 无所有者亦归 `local-owner`）。
+- O2（保留）：既有 `related.test.mjs` R14 并发波动历史一次，本轮未复现。
+- O3（更新）：`archive-links.mjs` 已排除更多中文标点，但紧贴中文字符/ASCII 括号且无空格/标点的 URL 仍可能合并；正常标点与空格通过。
+- O4：首轮全量 API 在并发运行 `tests/quality.test.mjs:137` 时 esbuild 子进程 Go runtime 报 `cannot allocate memory`（环境内存压力，非业务断言失败）；单跑 33/33、重跑全量通过。建议 CI 关注并发内存。
+- O5（待澄清，非阻断）：`archive_bookmarks.source_url` 保存去查询/片段的展示 URL（`displayUrl`）并保存原 URL 哈希，不保存含查询参数的原始串；而客户端面板仍按原消息原 URL 显示链接（与原消息一致）。若「保存原链接（显示时脱敏）」要求书签面板或元数据另行脱敏/保留原始链接，请明确口径。
