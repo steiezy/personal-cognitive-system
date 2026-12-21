@@ -431,32 +431,41 @@ async function loadArchiveActivity(messageId, force = false) {
 }
 function archiveStatusText(link) {
   switch (link.status) {
-    case "pending": return "等待转存服务器副本…";
-    case "running": return "正在保存服务器副本…";
+    case "pending": return "等待转存…";
+    case "running": return "正在转存…";
+    case "bookmark": return "已收藏";
     case "saved": return "已保存服务器副本" + (link.savedAt ? " · 保存于 " + savedAt(link.savedAt) : "");
     case "partial": {
       const missing = Number(link.missingImages) || 0;
-      return "已保存服务器副本（配图不全" + (missing ? "，缺 " + missing + " 张" : "") + "）" +
+      return "未存全：已保存服务器副本" + (missing ? "，缺少 " + missing + " 张配图" : "") +
         (link.savedAt ? " · 保存于 " + savedAt(link.savedAt) : "");
     }
+    case "uncertain": return "待判断：尚未存正文" + (link.reason ? "（" + link.reason + "）" : "");
     case "failed": return "未保存服务器副本：" + (link.reason || "暂时无法保存。");
-    case "opted_out": return "仅保留网址：按你的要求未联网转存";
-    case "unclear": return "未自动转存：保存指令不明确，可手动转存";
-    default: return "尚未转存服务器副本，可手动转存";
+    default: return "待判断：尚未存正文";
   }
 }
 function archiveLinkRow(message, link) {
   const row = node("div", "archive-link");
   row.dataset.linkIndex = String(link.linkIndex);
   const state = node("span", "archive-state archive-state-" + link.status, archiveStatusText(link));
-  row.append(node("span", "archive-link-url", link.url), state);
+  row.append(node("span", "archive-link-url", link.url));
+  if (link.status === "bookmark") {
+    if (link.title) row.append(node("span", "archive-bookmark-title", link.title));
+    if (link.description) row.append(node("span", "archive-bookmark-desc", link.description));
+  }
+  row.append(state);
   const actions = node("div", "archive-actions");
   if ((link.status === "saved" || link.status === "partial") && link.snapshotId) {
     const open = node("a", "archive-open", "打开本地正文");
     open.href = address("archive", {id: link.snapshotId, message: message.id});
     actions.append(open);
+  } else if (link.status === "failed" && link.previousSnapshotId) {
+    const open = node("a", "archive-open archive-open-previous", "打开上一次副本");
+    open.href = address("archive", {id: link.previousSnapshotId, message: message.id});
+    actions.append(open);
   }
-  if (link.status === "failed" && link.canRetry) {
+  if ((link.status === "failed" || link.status === "partial") && link.canRetry) {
     const retry = node("button", "subtle-button archive-retry", "重试");
     retry.type = "button";
     retry.addEventListener("click", () => void archiveAction(message, link, "retry", retry));
@@ -467,6 +476,12 @@ function archiveLinkRow(message, link) {
     save.type = "button";
     save.addEventListener("click", () => void archiveAction(message, link, "archive", save));
     actions.append(save);
+  }
+  if (link.canRejudge) {
+    const rejudge = node("button", "subtle-button archive-rejudge", "重新判断");
+    rejudge.type = "button";
+    rejudge.addEventListener("click", () => void archiveAction(message, link, "rejudge", rejudge));
+    actions.append(rejudge);
   }
   if (actions.childElementCount) row.append(actions);
   return row;
@@ -516,9 +531,10 @@ async function archiveAction(message, link, kind, button) {
   if (!revision) { void loadArchiveActivity(message.id, true); return; }
   button.disabled = true;
   const original = button.textContent;
-  button.textContent = kind === "retry" ? "重试中…" : "排队中…";
+  button.textContent = kind === "retry" ? "重试中…" : kind === "rejudge" ? "判断中…" : "排队中…";
   try {
-    const path = "/api/messages/" + message.id + "/archive" + (kind === "retry" ? "/retry" : "");
+    const suffix = kind === "retry" ? "/retry" : kind === "rejudge" ? "/rejudge" : "";
+    const path = "/api/messages/" + message.id + "/archive" + suffix;
     const payload = kind === "retry" ? {revision} : {revision, linkIndex: link.linkIndex};
     const data = await request(path, {
       method: "POST",
@@ -527,7 +543,11 @@ async function archiveAction(message, link, kind, button) {
     });
     entry.data = data;
     entry.error = "";
-    $("notice").textContent = kind === "retry" ? "已重新排队转存失败的链接。" : "已开始转存服务器副本。";
+    $("notice").textContent = kind === "retry"
+      ? "已重新排队转存未完成的链接。"
+      : kind === "rejudge"
+        ? "已重新排队判断页面性质。"
+        : "已开始转存服务器副本。";
     renderArchivePanels(message.id);
     scheduleArchivePoll(message.id);
   } catch (error) {
@@ -560,6 +580,57 @@ async function showArchive(params, run) {
     else empty("服务器副本暂时打不开", error.message + " 可以再打开一次。", "book");
   }
 }
+function safeArchiveLinkHref(raw) {
+  if (typeof raw !== "string" || !raw || raw.length > 4096) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (parsed.username || parsed.password) return "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+function fillArchiveInline(parent, block) {
+  const text = typeof block.text === "string" ? block.text : "";
+  const links = Array.isArray(block.links) ? block.links.slice().sort((a, b) => a.start - b.start) : [];
+  let cursor = 0;
+  for (const link of links) {
+    if (!link || !Number.isInteger(link.start) || !Number.isInteger(link.end) ||
+        link.start < cursor || link.end <= link.start || link.end > text.length) continue;
+    const href = safeArchiveLinkHref(link.href);
+    if (!href) continue;
+    if (link.start > cursor) parent.append(document.createTextNode(text.slice(cursor, link.start)));
+    const anchor = node("a", "archive-inline-link", text.slice(link.start, link.end));
+    anchor.href = href;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer nofollow";
+    anchor.setAttribute("referrerpolicy", "no-referrer");
+    parent.append(anchor);
+    cursor = link.end;
+  }
+  if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+}
+function appendArchiveTable(article, block) {
+  const rows = Array.isArray(block.rows) ? block.rows : [];
+  if (!rows.length) return;
+  const table = node("table", "archive-block archive-table");
+  if (block.caption) table.append(node("caption", "archive-table-caption", block.caption));
+  const headerRows = Number.isInteger(block.headerRows) ? Math.min(block.headerRows, rows.length) : 0;
+  let head = null;
+  let body = null;
+  rows.forEach((cells, rowIndex) => {
+    const isHeader = rowIndex < headerRows;
+    const container = isHeader ? (head || (head = table.appendChild(document.createElement("thead"))))
+      : (body || (body = table.appendChild(document.createElement("tbody"))));
+    const tr = node("tr");
+    for (const cell of Array.isArray(cells) ? cells : []) {
+      tr.append(node(isHeader ? "th" : "td", "", typeof cell === "string" ? cell : ""));
+    }
+    container.append(tr);
+  });
+  article.append(table);
+}
 function drawArchiveSnapshot(data, params) {
   const content = $("content");
   content.classList.remove("empty");
@@ -568,47 +639,69 @@ function drawArchiveSnapshot(data, params) {
   header.append(node("h2", "archive-snapshot-title", data.title || "未命名文章"));
   const metaParts = ["服务器副本 · 保存于 " + savedAt(data.savedAt)];
   if (data.siteName) metaParts.push(data.siteName);
+  if (data.author) metaParts.push("作者：" + data.author);
+  if (data.publishedAt) metaParts.push("发布：" + data.publishedAt);
   header.append(node("p", "archive-snapshot-meta", metaParts.join(" · ")));
   if (data.sourceUrl) header.append(node("p", "archive-snapshot-source", data.sourceUrl));
   if (data.partial) {
     const missing = Number(data.missingImages) || 0;
-    if (missing > 0) header.append(node("p", "archive-snapshot-warning", "配图不全，缺少 " + missing + " 张。"));
+    if (missing > 0) header.append(node("p", "archive-snapshot-warning", "未存全，缺少 " + missing + " 张配图。"));
   }
   content.append(header);
   const article = node("article", "archive-snapshot-body");
   const images = Array.isArray(data.images) ? data.images : [];
   for (const block of Array.isArray(data.blocks) ? data.blocks : []) {
+    if (!block || typeof block !== "object") continue;
     if (block.type === "image") {
       const image = images[block.imageIndex];
       if (!image) continue;
       const src = image.status === "saved" ? imageUrl(image.url) : "";
+      const caption = image.caption || image.alt || "";
       if (src) {
         const figure = node("figure", "archive-figure");
         const img = node("img");
         img.src = src; img.alt = image.alt || "文章配图"; img.loading = "lazy"; img.decoding = "async";
         figure.append(img);
-        if (image.alt) figure.append(node("figcaption", "archive-figcaption", image.alt));
+        if (caption) figure.append(node("figcaption", "archive-figcaption", caption));
         article.append(figure);
       } else {
-        article.append(node("p", "archive-missing-image", "配图缺失" + (image.alt ? "：" + image.alt : "") + (image.message ? "（" + image.message + "）" : "")));
+        const detail = caption ? "：" + caption : "";
+        const reason = image.message ? "（" + image.message + "）" : "";
+        article.append(node("p", "archive-missing-image", "配图未存全" + detail + reason));
       }
+      continue;
+    }
+    if (block.type === "table") {
+      appendArchiveTable(article, block);
       continue;
     }
     if (block.type === "heading") {
       const level = Math.min(6, Math.max(2, Number(block.level) + 1));
-      article.append(node("h" + level, "archive-block archive-block-heading", block.text));
+      const heading = node("h" + level, "archive-block archive-block-heading");
+      fillArchiveInline(heading, block);
+      article.append(heading);
     } else if (block.type === "quote") {
-      article.append(node("blockquote", "archive-block archive-block-quote", block.text));
+      const quote = node("blockquote", "archive-block archive-block-quote");
+      fillArchiveInline(quote, block);
+      article.append(quote);
     } else if (block.type === "code") {
-      article.append(node("pre", "archive-block archive-block-code", block.text));
+      const pre = node("pre", "archive-block archive-block-code");
+      pre.append(node("code", "", String(block.text ?? "")));
+      article.append(pre);
     } else if (block.type === "list") {
-      article.append(node("p", "archive-block archive-block-list", "• " + block.text));
+      const list = node(block.ordered ? "ol" : "ul", "archive-block archive-block-list");
+      const item = node("li");
+      fillArchiveInline(item, block);
+      list.append(item);
+      article.append(list);
     } else {
-      article.append(node("p", "archive-block", block.text));
+      const paragraph = node("p", "archive-block");
+      fillArchiveInline(paragraph, block);
+      article.append(paragraph);
     }
   }
   if (Number(data.omittedImages) > 0) {
-    article.append(node("p", "archive-missing-image", "另有 " + data.omittedImages + " 张配图超过保存上限，未保存。"));
+    article.append(node("p", "archive-missing-image", "未存全：另有 " + data.omittedImages + " 张配图超过保存上限，未保存。"));
   }
   content.append(article);
   const sourceMessage = messagesById.get(data.messageId || params.get("message"));

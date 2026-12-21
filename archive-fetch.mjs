@@ -6,6 +6,7 @@ import { urlToHttpOptions } from "node:url";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { displayUrl, isPublicAddress, validateUrlSyntax } from "./archive-policy.mjs";
 import { extractArticle } from "./archive-extract.mjs";
+import { decidePageKind, hasPasswordInput, inspectPageSignals, parsePageDocument } from "./archive-classify.mjs";
 import { rasterImageType } from "./images.mjs";
 
 export const ARCHIVE_LIMITS = Object.freeze({
@@ -272,6 +273,20 @@ function decodeHtml(body, contentType) {
   return new TextDecoder("utf-8").decode(body);
 }
 
+function bookmarkResult(signals, finalUrl) {
+  const meta = signals.metadata;
+  const title = (meta.title || finalUrl.hostname || "未命名入口").slice(0, 300);
+  const description = String(meta.description || "").slice(0, 500);
+  const siteName = (meta.siteName || finalUrl.hostname).slice(0, 200);
+  return {
+    kind: "bookmark",
+    title,
+    description,
+    siteName,
+    sourceUrl: displayUrl(finalUrl)
+  };
+}
+
 export async function fetchArticlePage(urlString, options = {}) {
   const limits = options.limits ?? ARCHIVE_LIMITS;
   const response = await fetchPublicResource(urlString, {
@@ -291,14 +306,35 @@ export async function fetchArticlePage(urlString, options = {}) {
     throw new ArchiveFetchError("unsupported_format");
   }
   const html = decodeHtml(response.body, contentType);
-  let extracted;
+  const forceArticle = options.forceArticle === true;
+  const sourceDocument = parsePageDocument(html);
+  if (hasPasswordInput(sourceDocument)) throw new ArchiveFetchError("login_required");
+  const signals = inspectPageSignals(sourceDocument, response.finalUrl.href);
+  const early = decidePageKind(signals, { extracted: null, extractionError: null, forceArticle });
+  if (!forceArticle && early.kind === "bookmark") return bookmarkResult(signals, response.finalUrl);
+
+  let extracted = null;
+  let extractionError = null;
   try {
     extracted = extractArticle(html, { url: response.finalUrl.href, limits });
   } catch (error) {
-    throw new ArchiveFetchError(typeof error?.code === "string" ? error.code : "no_content");
+    extractionError = error;
+    if (error?.code === "login_required") throw new ArchiveFetchError("login_required");
+    if (error?.code === "too_large") throw new ArchiveFetchError("too_large");
+  }
+  const decision = decidePageKind(signals, { extracted, extractionError, forceArticle });
+  if (decision.kind === "bookmark") return bookmarkResult(signals, response.finalUrl);
+  if (decision.kind === "uncertain" || !extracted) {
+    return {
+      kind: "uncertain",
+      reasonCode: decision.kind === "uncertain" ? decision.reasonCode : "extraction_unreliable",
+      title: signals.metadata.title || "",
+      sourceUrl: displayUrl(response.finalUrl)
+    };
   }
   return {
     ...extracted,
+    kind: "article",
     sourceUrl: displayUrl(response.finalUrl)
   };
 }

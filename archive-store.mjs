@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS archive_jobs (
   display_url TEXT NOT NULL,
   state TEXT NOT NULL,
   attempt INTEGER NOT NULL,
+  manual_article INTEGER NOT NULL DEFAULT 0,
   error_code TEXT,
   error_detail TEXT,
   snapshot_id TEXT,
@@ -55,6 +56,39 @@ CREATE TABLE IF NOT EXISTS archive_publications (
   PRIMARY KEY (scope, message_id, revision, link_index, job_kind)
 );
 CREATE INDEX IF NOT EXISTS archive_publications_snapshot ON archive_publications (scope, snapshot_id);
+CREATE TABLE IF NOT EXISTS archive_publication_history (
+  scope TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  link_index INTEGER NOT NULL,
+  job_kind TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  snapshot_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  title TEXT NOT NULL,
+  missing_images INTEGER NOT NULL,
+  image_count INTEGER NOT NULL,
+  published_at TEXT NOT NULL,
+  PRIMARY KEY (scope, message_id, revision, link_index, job_kind, snapshot_id)
+);
+CREATE INDEX IF NOT EXISTS archive_publication_history_snapshot ON archive_publication_history (scope, snapshot_id);
+CREATE TABLE IF NOT EXISTS archive_bookmarks (
+  scope TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  link_index INTEGER NOT NULL,
+  job_kind TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  bookmark_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  site_name TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  url_hash TEXT NOT NULL,
+  published_at TEXT NOT NULL,
+  PRIMARY KEY (scope, message_id, revision, link_index, job_kind)
+);
+CREATE INDEX IF NOT EXISTS archive_bookmarks_snapshot ON archive_bookmarks (scope, bookmark_id);
 `;
 
 function storeError(code, cause) {
@@ -177,6 +211,16 @@ export async function openArchiveStore(vaultRoot) {
     db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;");
     await enforceFileMode(dbFile);
     db.exec(SCHEMA);
+    const jobColumns = db.prepare("PRAGMA table_info(archive_jobs)").all().map(row => row.name);
+    if (!jobColumns.includes("manual_article")) {
+      db.exec("ALTER TABLE archive_jobs ADD COLUMN manual_article INTEGER NOT NULL DEFAULT 0");
+    }
+    db.exec(
+      "INSERT OR IGNORE INTO archive_publication_history " +
+      "(scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at) " +
+      "SELECT scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at " +
+      "FROM archive_publications"
+    );
   } catch (error) {
     try { db?.close(); } catch {}
     throw storeError("ARCHIVE_STORE_UNAVAILABLE", error);
@@ -269,10 +313,20 @@ export async function openArchiveStore(vaultRoot) {
       });
     },
 
-    enqueueManual({ scope, messageId, revision, linkIndex, jobKind, url, displayUrl, now }) {
+    resetOrCreateJob({
+      scope, messageId, revision, linkIndex, jobKind, url, displayUrl, now, manualArticle = false
+    }) {
       return transaction(() => {
         const existingMessage = get("SELECT scope FROM archive_messages WHERE message_id=?", messageId);
         if (existingMessage && existingMessage.scope !== scope) return { ownerConflict: true };
+        if (!existingMessage) {
+          run(
+            "INSERT INTO archive_messages (message_id, scope, revision, created_at) VALUES (?,?,?,?)",
+            messageId, scope, revision, now
+          );
+        } else {
+          run("UPDATE archive_messages SET revision=? WHERE message_id=?", revision, messageId);
+        }
         const existingJob = get(
           "SELECT * FROM archive_jobs WHERE scope=? AND message_id=? AND revision=? AND link_index=? AND job_kind=?",
           scope, messageId, revision, linkIndex, jobKind
@@ -281,29 +335,28 @@ export async function openArchiveStore(vaultRoot) {
           if (existingJob.state === "pending" || existingJob.state === "running") {
             return { created: false, reset: false, job: existingJob };
           }
-          if (existingJob.state === "done") {
-            const publication = get(
-              "SELECT * FROM archive_publications WHERE scope=? AND message_id=? AND revision=? AND link_index=? AND job_kind=?",
-              scope, messageId, revision, linkIndex, jobKind
-            );
-            if (publication) return { created: false, reset: false, job: existingJob };
-          }
           run(
-            "UPDATE archive_jobs SET state='pending', attempt=attempt+1, error_code=NULL, error_detail=NULL, " +
-            "snapshot_id=NULL, started_at=NULL, finished_at=NULL, updated_at=? WHERE id=?",
-            now, existingJob.id
+            "UPDATE archive_jobs SET state='pending', attempt=attempt+1, manual_article=?, error_code=NULL, " +
+            "error_detail=NULL, snapshot_id=NULL, url=?, display_url=?, started_at=NULL, finished_at=NULL, " +
+            "updated_at=? WHERE id=?",
+            manualArticle ? 1 : 0, url, displayUrl, now, existingJob.id
           );
           return { created: false, reset: true, job: get("SELECT * FROM archive_jobs WHERE id=?", existingJob.id) };
         }
         const id = randomUUID();
         run(
           "INSERT INTO archive_jobs " +
-          "(id, scope, message_id, revision, link_index, job_kind, url, display_url, state, attempt, created_at, updated_at) " +
-          "VALUES (?,?,?,?,?,?,?,?,'pending',1,?,?)",
-          id, scope, messageId, revision, linkIndex, jobKind, url, displayUrl, now, now
+          "(id, scope, message_id, revision, link_index, job_kind, url, display_url, state, attempt, manual_article, " +
+          "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'pending',1,?,?,?)",
+          id, scope, messageId, revision, linkIndex, jobKind, url, displayUrl,
+          manualArticle ? 1 : 0, now, now
         );
         return { created: true, reset: false, job: get("SELECT * FROM archive_jobs WHERE id=?", id) };
       });
+    },
+
+    enqueueManual(input) {
+      return store.resetOrCreateJob({ ...input, manualArticle: true });
     },
 
     getJobByKey({ scope, messageId, revision, linkIndex, jobKind }) {
@@ -336,13 +389,73 @@ export async function openArchiveStore(vaultRoot) {
 
     getPublicationBySnapshot(scope, snapshotId) {
       return get(
+        "SELECT * FROM archive_publication_history WHERE scope=? AND snapshot_id=?",
+        scope, snapshotId
+      ) ?? get(
         "SELECT * FROM archive_publications WHERE scope=? AND snapshot_id=?",
         scope, snapshotId
       ) ?? null;
     },
 
     listPublicationSnapshotIds() {
-      return all("SELECT DISTINCT snapshot_id FROM archive_publications").map(row => row.snapshot_id);
+      const rows = all(
+        "SELECT snapshot_id FROM archive_publications UNION SELECT snapshot_id FROM archive_publication_history"
+      );
+      return rows.map(row => row.snapshot_id);
+    },
+
+    getBookmarkByKey({ scope, messageId, revision, linkIndex, jobKind }) {
+      return get(
+        "SELECT * FROM archive_bookmarks WHERE scope=? AND message_id=? AND revision=? AND link_index=? AND job_kind=?",
+        scope, messageId, revision, linkIndex, jobKind
+      ) ?? null;
+    },
+
+    getBookmarkBySnapshot(scope, bookmarkId) {
+      return get(
+        "SELECT * FROM archive_bookmarks WHERE scope=? AND bookmark_id=?",
+        scope, bookmarkId
+      ) ?? null;
+    },
+
+    publishBookmark({
+      attempt, bookmarkId, title, description, siteName, sourceUrl, urlHash, jobId, now
+    }) {
+      return transaction(() => {
+        const job = get("SELECT * FROM archive_jobs WHERE id=?", jobId);
+        const expectedAttempt = attempt;
+        if (!job || job.state !== "running" || job.attempt !== expectedAttempt) {
+          return { ok: false, reason: "job_changed" };
+        }
+        const existing = get(
+          "SELECT * FROM archive_bookmarks WHERE scope=? AND message_id=? AND revision=? AND link_index=? AND job_kind=?",
+          job.scope, job.message_id, job.revision, job.link_index, job.job_kind
+        );
+        if (existing && existing.attempt > expectedAttempt) return { ok: false, reason: "superseded" };
+        run(
+          "INSERT INTO archive_bookmarks " +
+          "(scope, message_id, revision, link_index, job_kind, attempt, bookmark_id, title, description, site_name, source_url, url_hash, published_at) " +
+          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) " +
+          "ON CONFLICT(scope, message_id, revision, link_index, job_kind) DO UPDATE SET " +
+          "attempt=excluded.attempt, bookmark_id=excluded.bookmark_id, title=excluded.title, description=excluded.description, " +
+          "site_name=excluded.site_name, source_url=excluded.source_url, url_hash=excluded.url_hash, published_at=excluded.published_at",
+          job.scope, job.message_id, job.revision, job.link_index, job.job_kind, expectedAttempt,
+          bookmarkId, title, description, siteName, sourceUrl, urlHash, now
+        );
+        const done = run(
+          "UPDATE archive_jobs SET state='done', error_code=NULL, error_detail=NULL, snapshot_id=?, " +
+          "url=display_url, finished_at=?, updated_at=? WHERE id=? AND attempt=? AND state='running'",
+          bookmarkId, now, now, jobId, expectedAttempt
+        );
+        if (Number(done.changes) !== 1) throw storeError("ARCHIVE_STORE_CONFLICT");
+        return {
+          ok: true,
+          bookmark: get(
+            "SELECT * FROM archive_bookmarks WHERE scope=? AND message_id=? AND revision=? AND link_index=? AND job_kind=?",
+            job.scope, job.message_id, job.revision, job.link_index, job.job_kind
+          )
+        };
+      });
     },
 
     claimNextJob(now) {
@@ -389,6 +502,14 @@ export async function openArchiveStore(vaultRoot) {
       ).changes);
     },
 
+    markJobUncertain({ id, attempt, code = "classification_uncertain", detail = null, now }) {
+      return Number(run(
+        "UPDATE archive_jobs SET state='uncertain', error_code=?, error_detail=?, snapshot_id=NULL, " +
+        "url=display_url, finished_at=?, updated_at=? WHERE id=? AND attempt=? AND state='running'",
+        code, detail, now, now, id, attempt
+      ).changes);
+    },
+
     markJobDone({ id, attempt, snapshotId, now }) {
       return Number(run(
         "UPDATE archive_jobs SET state='done', error_code=NULL, error_detail=NULL, snapshot_id=?, " +
@@ -397,11 +518,13 @@ export async function openArchiveStore(vaultRoot) {
       ).changes);
     },
 
-    resetFailedJob({ id, now }) {
+    resetFailedJob({ id, manualArticle, now }) {
+      const keepManual = manualArticle === undefined ? null : (manualArticle ? 1 : 0);
       return Number(run(
         "UPDATE archive_jobs SET state='pending', attempt=attempt+1, error_code=NULL, error_detail=NULL, " +
-        "snapshot_id=NULL, started_at=NULL, finished_at=NULL, updated_at=? WHERE id=? AND state='failed'",
-        now, id
+        "snapshot_id=NULL, started_at=NULL, finished_at=NULL, updated_at=?, " +
+        "manual_article=COALESCE(?, manual_article) WHERE id=? AND state IN ('failed', 'done')",
+        now, keepManual, id
       ).changes) === 1;
     },
 
@@ -463,6 +586,13 @@ export async function openArchiveStore(vaultRoot) {
             "ON CONFLICT(scope, message_id, revision, link_index, job_kind) DO UPDATE SET " +
             "attempt=excluded.attempt, snapshot_id=excluded.snapshot_id, state=excluded.state, title=excluded.title, " +
             "missing_images=excluded.missing_images, image_count=excluded.image_count, published_at=excluded.published_at",
+            job.scope, job.message_id, job.revision, job.link_index, job.job_kind, attempt, snapshotId,
+            state, title, missingImages, imageCount, publishedAt
+          );
+          run(
+            "INSERT OR REPLACE INTO archive_publication_history " +
+            "(scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at) " +
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             job.scope, job.message_id, job.revision, job.link_index, job.job_kind, attempt, snapshotId,
             state, title, missingImages, imageCount, publishedAt
           );

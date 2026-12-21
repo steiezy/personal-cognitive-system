@@ -9,6 +9,7 @@ export const MANIFEST_VERSION = 1;
 export const RUNTIME_ROOT_FILES = Object.freeze([
   "local.mjs",
   "archive.mjs",
+  "archive-classify.mjs",
   "archive-links.mjs",
   "archive-policy.mjs",
   "archive-extract.mjs",

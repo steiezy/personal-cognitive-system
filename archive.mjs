@@ -3,7 +3,7 @@ import { ExtractError } from "./archive-extract.mjs";
 import {
   ARCHIVE_LIMITS, ArchiveFetchError, fetchArticlePage, fetchImageResource
 } from "./archive-fetch.mjs";
-import { archiveIntent, extractMessageLinks } from "./archive-links.mjs";
+import { extractMessageLinks } from "./archive-links.mjs";
 import { displayUrl, validateUrlSyntax } from "./archive-policy.mjs";
 import { openArchiveStore } from "./archive-store.mjs";
 import { rasterImageType } from "./images.mjs";
@@ -36,7 +36,11 @@ const REASONS = Object.freeze({
   tls_error: "网站证书校验失败。",
   source_changed: "原消息已更新。",
   superseded: "已有更新的服务器副本。",
-  internal_error: "保存时出错，请重试。"
+  internal_error: "保存时出错，请重试。",
+  classification_conflict: "页面特征不一致，暂不确定是书签还是文章。",
+  classification_insufficient: "页面信息不足，暂不确定是书签还是文章。",
+  extraction_unreliable: "未能可靠提取正文，暂不确定是书签还是文章。",
+  not_classified: "尚未判断页面性质，可手动转存或重新判断。"
 });
 
 function hashText(value) {
@@ -94,6 +98,32 @@ function raceAbort(promise, signal, isTimedOut) {
   });
 }
 
+function validBlockLinks(links, textLength) {
+  if (!Array.isArray(links) || links.length > 1000) return { ok: false };
+  const output = [];
+  let previousEnd = 0;
+  for (const link of links) {
+    if (!link || typeof link !== "object") return { ok: false };
+    const { start, end, href } = link;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < previousEnd ||
+        start < 0 || end <= start || end > textLength) {
+      return { ok: false };
+    }
+    if (typeof href !== "string" || !href || href.length > 4096) return { ok: false };
+    let parsed;
+    try {
+      parsed = new URL(href);
+    } catch {
+      return { ok: false };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false };
+    if (parsed.username || parsed.password) return { ok: false };
+    output.push({ start, end, href });
+    previousEnd = end;
+  }
+  return { ok: true, value: output };
+}
+
 function validBlocks(blocks, imageCount) {
   if (!Array.isArray(blocks) || blocks.length > ARCHIVE_LIMITS.maxBlocks) return null;
   const output = [];
@@ -105,15 +135,60 @@ function validBlocks(blocks, imageCount) {
       output.push({ type: "image", imageIndex: block.imageIndex });
       continue;
     }
+    if (block.type === "table") {
+      if (!Array.isArray(block.rows) || block.rows.length < 1 || block.rows.length > 500) return null;
+      if (block.caption !== undefined && (typeof block.caption !== "string" || block.caption.length > 500)) return null;
+      const rows = [];
+      let chars = typeof block.caption === "string" ? block.caption.length : 0;
+      for (const row of block.rows) {
+        if (!Array.isArray(row) || row.length < 1 || row.length > 50) return null;
+        const cells = [];
+        for (const cell of row) {
+          if (typeof cell !== "string" || cell.length > 10000) return null;
+          chars += cell.length;
+          cells.push(cell);
+        }
+        rows.push(cells);
+      }
+      totalChars += chars;
+      if (totalChars > ARCHIVE_LIMITS.maxTextChars) return null;
+      let headerRows = 0;
+      if (block.headerRows !== undefined) {
+        if (!Number.isInteger(block.headerRows) || block.headerRows < 0 || block.headerRows > rows.length) return null;
+        headerRows = block.headerRows;
+      }
+      output.push({
+        type: "table",
+        rows,
+        ...(headerRows ? { headerRows } : {}),
+        ...(typeof block.caption === "string" && block.caption ? { caption: block.caption } : {})
+      });
+      continue;
+    }
     if (!["paragraph", "heading", "quote", "list", "code"].includes(block.type)) return null;
     if (typeof block.text !== "string" || !block.text || block.text.length > ARCHIVE_LIMITS.maxTextChars) return null;
     totalChars += block.text.length;
     if (totalChars > ARCHIVE_LIMITS.maxTextChars) return null;
+    let links = null;
+    if (block.links !== undefined) {
+      if (block.type === "code") return null;
+      const checked = validBlockLinks(block.links, block.text.length);
+      if (!checked.ok) return null;
+      if (checked.value.length) links = checked.value;
+    }
     if (block.type === "heading") {
       if (!Number.isInteger(block.level) || block.level < 1 || block.level > 6) return null;
-      output.push({ type: "heading", level: block.level, text: block.text });
+      output.push({ type: "heading", level: block.level, text: block.text, ...(links ? { links } : {}) });
+    } else if (block.type === "list") {
+      if (block.ordered !== undefined && typeof block.ordered !== "boolean") return null;
+      output.push({
+        type: "list",
+        text: block.text,
+        ...(block.ordered ? { ordered: true } : {}),
+        ...(links ? { links } : {})
+      });
     } else {
-      output.push({ type: block.type, text: block.text });
+      output.push({ type: block.type, text: block.text, ...(links ? { links } : {}) });
     }
   }
   return output;
@@ -125,6 +200,7 @@ function validImages(images) {
   for (const image of images) {
     if (!image || typeof image !== "object") return null;
     const alt = typeof image.alt === "string" ? image.alt.slice(0, 500) : "";
+    const caption = typeof image.caption === "string" && image.caption ? image.caption.slice(0, 1000) : "";
     if (image.status === "saved") {
       if (typeof image.sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(image.sha256) ||
           typeof image.file !== "string" || !Object.hasOwn(EXTENSIONS, image.type) ||
@@ -133,10 +209,14 @@ function validImages(images) {
         return null;
       }
       output.push({
-        status: "saved", alt, type: image.type, size: image.size, sha256: image.sha256, file: image.file
+        status: "saved", alt, ...(caption ? { caption } : {}),
+        type: image.type, size: image.size, sha256: image.sha256, file: image.file
       });
     } else if (image.status === "missing") {
-      output.push({ status: "missing", alt, reason: typeof image.reason === "string" ? image.reason : "internal_error" });
+      output.push({
+        status: "missing", alt, ...(caption ? { caption } : {}),
+        reason: typeof image.reason === "string" ? image.reason : "internal_error"
+      });
     } else {
       return null;
     }
@@ -177,8 +257,7 @@ export async function openArchive({
     }
   }
 
-  function buildIntents(links, intent) {
-    if (intent.action !== "archive") return [];
+  function buildIntents(links) {
     return links.filter(link => !staticLinkError(link)).map(link => ({
       linkIndex: link.linkIndex,
       jobKind: JOB_KIND,
@@ -213,14 +292,13 @@ export async function openArchive({
           await consumeOutbox(entry.messageId);
           continue;
         }
-        const intent = archiveIntent(current.row.text);
         const result = activeStore.recordIntents({
           scope,
           messageId: entry.messageId,
           revision: current.revision,
           createdAt: current.row.created_at,
           now: nowIso(),
-          intents: buildIntents(links, intent)
+          intents: buildIntents(links)
         });
         if (result.ok) {
           createdTotal += result.created;
@@ -302,6 +380,13 @@ export async function openArchive({
     return { current, links, link };
   }
 
+  function jobKey(job) {
+    return {
+      scope: job.scope, messageId: job.message_id, revision: job.revision,
+      linkIndex: job.link_index, jobKind: job.job_kind
+    };
+  }
+
   async function processJob(job) {
     const controller = new AbortController();
     let timedOut = false;
@@ -316,13 +401,17 @@ export async function openArchive({
       }
     };
     try {
-      const publication = store.getPublicationByKey({
-        scope: job.scope, messageId: job.message_id, revision: job.revision,
-        linkIndex: job.link_index, jobKind: job.job_kind
-      });
-      if (publication) {
+      const publication = store.getPublicationByKey(jobKey(job));
+      if (publication && job.attempt <= publication.attempt) {
         store.markJobDone({
           id: job.id, attempt: job.attempt, snapshotId: publication.snapshot_id, now: nowIso()
+        });
+        return;
+      }
+      const bookmark = store.getBookmarkByKey(jobKey(job));
+      if (bookmark && job.attempt <= bookmark.attempt && (!publication || bookmark.attempt >= publication.attempt)) {
+        store.markJobDone({
+          id: job.id, attempt: job.attempt, snapshotId: bookmark.bookmark_id, now: nowIso()
         });
         return;
       }
@@ -339,11 +428,62 @@ export async function openArchive({
       }, limits.jobTimeoutMs);
 
       const remaining = () => Math.max(1, Math.min(limits.requestTimeoutMs, deadline - Date.now()));
-      const article = await raceAbort(
-        fetchArticle(source.link.raw, { limits, signal: controller.signal, timeoutMs: remaining() }),
+      const forceArticle = job.manual_article === 1;
+      const result = await raceAbort(
+        fetchArticle(source.link.raw, {
+          limits, signal: controller.signal, timeoutMs: remaining(), forceArticle
+        }),
         controller.signal,
         () => timedOut
       );
+
+      if (result && result.kind === "uncertain") {
+        const latest = await sourceForJob(job);
+        if (!latest) {
+          store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+          return;
+        }
+        const reasonCode = Object.hasOwn(REASONS, result.reasonCode) ? result.reasonCode : "classification_insufficient";
+        store.markJobUncertain({
+          id: job.id, attempt: job.attempt, code: reasonCode, now: nowIso()
+        });
+        return;
+      }
+
+      if (result && result.kind === "bookmark") {
+        const latest = await sourceForJob(job);
+        if (!latest) {
+          store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+          return;
+        }
+        const title = String(result.title ?? "").slice(0, 300) || source.link.url.hostname || "未命名入口";
+        const description = String(result.description ?? "").slice(0, 500);
+        const siteName = String(result.siteName ?? "").slice(0, 200) || source.link.url.hostname;
+        const published = store.publishBookmark({
+          attempt: job.attempt,
+          bookmarkId: randomUUID(),
+          title,
+          description,
+          siteName,
+          sourceUrl: displayUrl(result.sourceUrl ?? source.link.raw),
+          urlHash: hashText(job.url),
+          jobId: job.id,
+          now: nowIso()
+        });
+        if (!published.ok) {
+          console.error("journal_archive_publish_skipped", job.id, published.reason);
+          try {
+            store.markJobStale({
+              id: job.id, attempt: job.attempt,
+              code: published.reason === "superseded" ? "superseded" : "source_changed",
+              now: nowIso()
+            });
+          } catch {}
+        }
+        return;
+      }
+
+      const article = result;
       if (!article || typeof article !== "object" || !Array.isArray(article.images) || !Array.isArray(article.blocks)) {
         throw new ArchiveFetchError("internal_error");
       }
@@ -353,29 +493,36 @@ export async function openArchive({
       let totalImageBytes = 0;
       for (const image of article.images) {
         const alt = typeof image?.alt === "string" ? image.alt.slice(0, 500) : "";
+        const caption = typeof image?.caption === "string" && image.caption ? image.caption.slice(0, 1000) : "";
         if (!image?.src) {
-          images.push({ status: "missing", alt, reason: typeof image?.reason === "string" ? image.reason : "invalid_url" });
+          images.push({
+            status: "missing", alt, ...(caption ? { caption } : {}),
+            reason: typeof image?.reason === "string" ? image.reason : "invalid_url"
+          });
           continue;
         }
         let downloaded = unique.get(image.src);
         if (!downloaded) {
           if (totalImageBytes >= limits.maxTotalImageBytes) {
             downloaded = { status: "missing", reason: "too_large" };
+          } else if (timedOut || controller.signal.aborted) {
+            downloaded = { status: "missing", reason: closing ? "aborted" : "timeout" };
           } else {
             const maxBytes = Math.min(limits.maxImageBytes, limits.maxTotalImageBytes - totalImageBytes);
             try {
-              const result = await raceAbort(
+              const fetched = await raceAbort(
                 fetchImage(image.src, { limits, signal: controller.signal, timeoutMs: remaining(), maxBytes }),
                 controller.signal,
                 () => timedOut
               );
-              totalImageBytes += result.size;
+              totalImageBytes += fetched.size;
               downloaded = {
-                status: "saved", type: result.type, size: result.size, sha256: result.sha256, body: result.body
+                status: "saved", type: fetched.type, size: fetched.size, sha256: fetched.sha256, body: fetched.body
               };
             } catch (error) {
-              if (controller.signal.aborted || isAbortError(error)) throw error;
-              downloaded = { status: "missing", reason: errorCode(error) };
+              if (closing || isAbortError(error)) throw error;
+              if (timedOut) downloaded = { status: "missing", reason: "timeout" };
+              else downloaded = { status: "missing", reason: errorCode(error) };
             }
           }
           unique.set(image.src, downloaded);
@@ -383,11 +530,11 @@ export async function openArchive({
         if (downloaded.status === "saved") {
           const extension = EXTENSIONS[downloaded.type];
           images.push({
-            status: "saved", alt, type: downloaded.type, size: downloaded.size,
+            status: "saved", alt, ...(caption ? { caption } : {}), type: downloaded.type, size: downloaded.size,
             sha256: downloaded.sha256, file: downloaded.sha256 + "." + extension, body: downloaded.body
           });
         } else {
-          images.push({ status: "missing", alt, reason: downloaded.reason });
+          images.push({ status: "missing", alt, ...(caption ? { caption } : {}), reason: downloaded.reason });
         }
       }
 
@@ -397,15 +544,23 @@ export async function openArchive({
       const imageCount = images.filter(image => image.status === "saved").length;
       const snapshotId = randomUUID();
       const savedAt = nowIso();
+      const author = typeof article.author === "string" ? article.author.slice(0, 200) : "";
       const manifestImages = images.map(image => image.status === "saved"
-        ? { status: "saved", alt: image.alt, type: image.type, size: image.size, sha256: image.sha256, file: image.file }
-        : { status: "missing", alt: image.alt, reason: image.reason });
+        ? {
+            status: "saved", alt: image.alt, ...(image.caption ? { caption: image.caption } : {}),
+            type: image.type, size: image.size, sha256: image.sha256, file: image.file
+          }
+        : {
+            status: "missing", alt: image.alt, ...(image.caption ? { caption: image.caption } : {}),
+            reason: image.reason
+          });
       const manifest = {
         version: 1,
         id: snapshotId,
         savedAt,
         title: String(article.title ?? "未命名文章").slice(0, 500),
         siteName: String(article.siteName ?? "").slice(0, 200),
+        ...(author ? { author } : {}),
         ...(typeof article.publishedAt === "string" && article.publishedAt
           ? { publishedAt: article.publishedAt.slice(0, 100) } : {}),
         sourceUrl: displayUrl(article.sourceUrl ?? source.link.raw),
@@ -487,7 +642,39 @@ export async function openArchive({
     }
   }
 
-  function buildActivity({ scope, messageId, revision, links, intent }) {
+  function bookmarkEntry(base, bookmark) {
+    return {
+      ...base,
+      status: "bookmark",
+      kind: "bookmark",
+      bookmarkId: bookmark.bookmark_id,
+      savedAt: bookmark.published_at,
+      title: bookmark.title,
+      description: bookmark.description,
+      siteName: bookmark.site_name,
+      canRetry: false,
+      canArchive: false,
+      canRejudge: false
+    };
+  }
+
+  function publicationEntry(base, publication) {
+    const partial = publication.state === "partial";
+    return {
+      ...base,
+      status: partial ? "partial" : "saved",
+      snapshotId: publication.snapshot_id,
+      savedAt: publication.published_at,
+      title: publication.title,
+      imageCount: publication.image_count,
+      missingImages: publication.missing_images,
+      canRetry: partial,
+      canArchive: false,
+      canRejudge: false
+    };
+  }
+
+  function buildActivity({ scope, messageId, revision, links }) {
     const jobs = store.listJobsForRevision(scope, messageId, revision);
     const publications = store.listPublicationsForRevision(scope, messageId, revision);
     const jobByIndex = new Map();
@@ -501,74 +688,119 @@ export async function openArchive({
     const entries = [];
     for (const link of links) {
       const base = { linkIndex: link.linkIndex, url: link.raw };
-      const publication = publicationByIndex.get(link.linkIndex);
-      if (publication) {
+      const staticError = staticLinkError(link);
+      if (staticError) {
         entries.push({
-          ...base,
-          status: publication.state === "partial" ? "partial" : "saved",
-          snapshotId: publication.snapshot_id,
-          savedAt: publication.published_at,
-          title: publication.title,
-          imageCount: publication.image_count,
-          missingImages: publication.missing_images,
-          canRetry: false,
-          canArchive: false
+          ...base, status: "failed", errorCode: staticError,
+          reason: reasonFor(staticError), canRetry: false, canArchive: false, canRejudge: false
         });
         continue;
       }
+      const publication = publicationByIndex.get(link.linkIndex);
+      const bookmark = store.getBookmarkByKey({
+        scope, messageId, revision, linkIndex: link.linkIndex, jobKind: JOB_KIND
+      });
       const job = jobByIndex.get(link.linkIndex);
       if (job) {
         if (job.state === "pending" || job.state === "running") {
           entries.push({
             ...base, status: job.state, jobId: job.id, attempt: job.attempt,
-            canRetry: false, canArchive: false
+            canRetry: false, canArchive: false, canRejudge: false
           });
-        } else if (job.state === "failed") {
+          continue;
+        }
+        if (job.state === "failed") {
           entries.push({
             ...base, status: "failed", jobId: job.id, attempt: job.attempt,
             errorCode: job.error_code, reason: reasonFor(job.error_code),
-            canRetry: true, canArchive: false
+            ...(publication ? { previousSnapshotId: publication.snapshot_id } : {}),
+            canRetry: true, canArchive: false, canRejudge: false
           });
-        } else if (job.state === "stale") {
+          continue;
+        }
+        if (job.state === "uncertain") {
           entries.push({
-            ...base, status: "failed", jobId: job.id, attempt: job.attempt,
+            ...base, status: "uncertain", jobId: job.id, attempt: job.attempt,
+            errorCode: job.error_code || "classification_insufficient",
+            reason: reasonFor(job.error_code || "classification_insufficient"),
+            canRetry: false, canArchive: true, canRejudge: true
+          });
+          continue;
+        }
+        if (job.state === "stale") {
+          entries.push({
+            ...base, status: "uncertain", jobId: job.id, attempt: job.attempt,
             errorCode: job.error_code || "source_changed",
             reason: reasonFor(job.error_code || "source_changed"),
-            canRetry: false, canArchive: true
+            canRetry: false, canArchive: true, canRejudge: true
           });
-        } else {
-          entries.push({ ...base, status: "not_queued", canRetry: false, canArchive: true });
+          continue;
         }
+        if (job.state === "done") {
+          if (bookmark && bookmark.bookmark_id === job.snapshot_id) {
+            entries.push(bookmarkEntry(base, bookmark));
+            continue;
+          }
+          if (publication && publication.snapshot_id === job.snapshot_id) {
+            entries.push(publicationEntry(base, publication));
+            continue;
+          }
+          if (bookmark && (!publication || bookmark.attempt >= publication.attempt)) {
+            entries.push(bookmarkEntry(base, bookmark));
+            continue;
+          }
+          if (publication) {
+            entries.push(publicationEntry(base, publication));
+            continue;
+          }
+        }
+      }
+      if (bookmark && (!publication || bookmark.attempt >= publication.attempt)) {
+        entries.push(bookmarkEntry(base, bookmark));
         continue;
       }
-      const staticError = staticLinkError(link);
-      if (intent.action === "skip") {
-        entries.push({
-          ...base, status: "opted_out", reason: "仅保留网址，未联网转存。",
-          canRetry: false, canArchive: !staticError
-        });
-      } else if (intent.action === "unclear") {
-        entries.push({
-          ...base, status: "unclear", reason: "未自动转存，可手动转存。",
-          canRetry: false, canArchive: !staticError
-        });
-      } else if (staticError) {
-        entries.push({
-          ...base, status: "failed", errorCode: staticError,
-          reason: reasonFor(staticError), canRetry: false, canArchive: false
-        });
-      } else {
-        entries.push({
-          ...base, status: "not_queued", reason: "尚未转存，可手动转存。",
-          canRetry: false, canArchive: true
-        });
+      if (publication) {
+        entries.push(publicationEntry(base, publication));
+        continue;
       }
+      entries.push({
+        ...base, status: "uncertain", errorCode: "not_classified",
+        reason: reasonFor("not_classified"), canRetry: false, canArchive: true, canRejudge: true
+      });
     }
     return { messageId, revision, links: entries };
   }
 
-  async function activityResult({ scope, messageId, revision, links, intent }) {
-    return { status: 200, activity: buildActivity({ scope, messageId, revision, links, intent }) };
+  async function activityResult({ scope, messageId, revision, links }) {
+    return { status: 200, activity: buildActivity({ scope, messageId, revision, links }) };
+  }
+
+  async function resolveMessageAction({ scope, messageId, revision, linkIndex }) {
+    if (typeof scope !== "string" || !scope || typeof messageId !== "string" || !UUID.test(messageId)) {
+      return { error: { status: 404, error: "找不到这条消息。" } };
+    }
+    const activeStore = await ensureStore();
+    const owner = activeStore.getMessageOwner(messageId);
+    if (owner && owner.scope !== scope) return { error: { status: 404, error: "找不到这条消息。" } };
+    const current = await readCurrentRecord(messageId);
+    if (!current) return { error: { status: 404, error: "找不到这条消息。" } };
+    if (typeof revision !== "string" || revision !== current.revision) {
+      return { error: { status: 409, error: "原消息已更新，请刷新后再试。" } };
+    }
+    const links = extractMessageLinks(current.row.text);
+    if (!Number.isInteger(linkIndex) || linkIndex < 0 || linkIndex >= links.length) {
+      return { error: { status: 400, error: "链接位置无效。" } };
+    }
+    const link = links[linkIndex];
+    if (!link || link.linkIndex !== linkIndex) return { error: { status: 400, error: "链接格式无效。" } };
+    const staticError = staticLinkError(link);
+    if (staticError) return { error: { status: 400, error: reasonFor(staticError) } };
+    if (!activeStore.claimMessage({
+      scope, messageId, revision: current.revision, createdAt: current.row.created_at
+    })) {
+      return { error: { status: 404, error: "找不到这条消息。" } };
+    }
+    return { activeStore, current, links, link };
   }
 
   const capability = {
@@ -592,11 +824,10 @@ export async function openArchive({
           await consumeOutbox(messageId);
           return { ok: true, queued: 0, links: 0 };
         }
-        const intent = archiveIntent(current.row.text);
         const activeStore = await ensureStore();
         const result = activeStore.recordIntents({
           scope, messageId, revision: current.revision, createdAt: current.row.created_at,
-          now: nowIso(), intents: buildIntents(links, intent)
+          now: nowIso(), intents: buildIntents(links)
         });
         if (!result.ok) {
           await consumeOutbox(messageId);
@@ -604,7 +835,7 @@ export async function openArchive({
         }
         await consumeOutbox(messageId);
         if (result.created > 0) scheduleLoop();
-        return { ok: true, queued: result.created, links: links.length, intent: intent.reason };
+        return { ok: true, queued: result.created, links: links.length };
       } catch {
         if (typeof messageId === "string" && UUID.test(messageId)) await consumeOutbox(messageId);
         return { ok: false, notice: NOTICE_QUEUE_FAILED };
@@ -625,8 +856,7 @@ export async function openArchive({
         if (!current) return { status: 404, error: "找不到这条消息的归档状态。" };
         return await activityResult({
           scope, messageId, revision: current.revision,
-          links: extractMessageLinks(current.row.text),
-          intent: archiveIntent(current.row.text)
+          links: extractMessageLinks(current.row.text)
         });
       } catch {
         return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
@@ -635,46 +865,63 @@ export async function openArchive({
 
     async requestArchive({ scope, messageId, revision, linkIndex } = {}) {
       try {
-        if (typeof scope !== "string" || !scope || typeof messageId !== "string" || !UUID.test(messageId)) {
-          return { status: 404, error: "找不到这条消息。" };
+        const resolved = await resolveMessageAction({ scope, messageId, revision, linkIndex });
+        if (resolved.error) return resolved.error;
+        const { activeStore, current, links, link } = resolved;
+        const key = { scope, messageId, revision: current.revision, linkIndex, jobKind: JOB_KIND };
+        const job = activeStore.getJobByKey(key);
+        const publication = activeStore.getPublicationByKey(key);
+        const bookmark = activeStore.getBookmarkByKey(key);
+        if (job && (job.state === "pending" || job.state === "running")) {
+          return await activityResult({ scope, messageId, revision: current.revision, links });
         }
-        const activeStore = await ensureStore();
-        const owner = activeStore.getMessageOwner(messageId);
-        if (owner && owner.scope !== scope) return { status: 404, error: "找不到这条消息。" };
-        const current = await readCurrentRecord(messageId);
-        if (!current) return { status: 404, error: "找不到这条消息。" };
-        if (typeof revision !== "string" || revision !== current.revision) {
-          return { status: 409, error: "原消息已更新，请刷新后再试。" };
+        const currentBookmark = Boolean(bookmark) && (!job || bookmark.attempt > job.attempt ||
+          (job.state === "done" && bookmark.attempt === job.attempt));
+        const currentSaved = Boolean(publication) && publication.state === "saved" &&
+          (!job || (job.state === "done" && publication.attempt === job.attempt));
+        if (currentBookmark || currentSaved) {
+          return await activityResult({ scope, messageId, revision: current.revision, links });
         }
-        const links = extractMessageLinks(current.row.text);
-        if (!Number.isInteger(linkIndex) || linkIndex < 0 || linkIndex >= links.length) {
-          return { status: 400, error: "链接位置无效。" };
-        }
-        const link = links[linkIndex];
-        if (!link || link.linkIndex !== linkIndex) {
-          return { status: 400, error: "链接格式无效。" };
-        }
-        const staticError = staticLinkError(link);
-        if (staticError) return { status: 400, error: reasonFor(staticError) };
-        if (!activeStore.claimMessage({
-          scope, messageId, revision: current.revision, createdAt: current.row.created_at
-        })) {
-          return { status: 404, error: "找不到这条消息。" };
-        }
-        const existing = activeStore.getPublicationByKey({
-          scope, messageId, revision: current.revision, linkIndex, jobKind: JOB_KIND
+        const result = activeStore.enqueueManual({
+          scope, messageId, revision: current.revision, linkIndex, jobKind: JOB_KIND,
+          url: link.raw, displayUrl: displayUrl(link.url), now: nowIso()
         });
-        if (!existing) {
-          const result = activeStore.enqueueManual({
-            scope, messageId, revision: current.revision, linkIndex, jobKind: JOB_KIND,
-            url: link.raw, displayUrl: displayUrl(link.url), now: nowIso()
-          });
-          if (result.ownerConflict) return { status: 404, error: "找不到这条消息。" };
-          if (result.created || result.reset) scheduleLoop();
+        if (result.ownerConflict) return { status: 404, error: "找不到这条消息。" };
+        if (result.created || result.reset) scheduleLoop();
+        return await activityResult({ scope, messageId, revision: current.revision, links });
+      } catch {
+        return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
+      }
+    },
+
+    async rejudge({ scope, messageId, revision, linkIndex } = {}) {
+      try {
+        const resolved = await resolveMessageAction({ scope, messageId, revision, linkIndex });
+        if (resolved.error) return resolved.error;
+        const { activeStore, current, links, link } = resolved;
+        const key = { scope, messageId, revision: current.revision, linkIndex, jobKind: JOB_KIND };
+        const job = activeStore.getJobByKey(key);
+        const publication = activeStore.getPublicationByKey(key);
+        const bookmark = activeStore.getBookmarkByKey(key);
+        if (job && (job.state === "pending" || job.state === "running")) {
+          return await activityResult({ scope, messageId, revision: current.revision, links });
         }
-        return await activityResult({
-          scope, messageId, revision: current.revision, links, intent: archiveIntent(current.row.text)
+        if (job && job.state === "done" && (
+          (bookmark && bookmark.attempt === job.attempt) ||
+          (publication && publication.attempt === job.attempt)
+        )) {
+          return await activityResult({ scope, messageId, revision: current.revision, links });
+        }
+        if (!job && (bookmark || (publication && publication.state !== "partial"))) {
+          return await activityResult({ scope, messageId, revision: current.revision, links });
+        }
+        const result = activeStore.resetOrCreateJob({
+          scope, messageId, revision: current.revision, linkIndex, jobKind: JOB_KIND,
+          url: link.raw, displayUrl: displayUrl(link.url), now: nowIso(), manualArticle: false
         });
+        if (result.ownerConflict) return { status: 404, error: "找不到这条消息。" };
+        if (result.created || result.reset) scheduleLoop();
+        return await activityResult({ scope, messageId, revision: current.revision, links });
       } catch {
         return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
       }
@@ -695,23 +942,32 @@ export async function openArchive({
         }
         const links = extractMessageLinks(current.row.text);
         const jobs = activeStore.listJobsForRevision(scope, messageId, current.revision)
-          .filter(job => job.job_kind === JOB_KIND && job.state === "failed");
+          .filter(job => job.job_kind === JOB_KIND);
         let resetCount = 0;
         for (const job of jobs) {
           const link = links.find(item => item.linkIndex === job.link_index);
           if (!link || link.raw !== job.url || !link.url) {
-            activeStore.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+            if (job.state === "running" || job.state === "pending") {
+              activeStore.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+            }
             continue;
           }
-          const publication = activeStore.getPublicationByKey({
-            scope, messageId, revision: current.revision, linkIndex: job.link_index, jobKind: JOB_KIND
-          });
-          if (publication) continue;
-          if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) resetCount++;
+          if (job.state === "failed") {
+            if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) resetCount++;
+            continue;
+          }
+          if (job.state === "done") {
+            const publication = activeStore.getPublicationByKey({
+              scope, messageId, revision: current.revision, linkIndex: job.link_index, jobKind: JOB_KIND
+            });
+            if (publication && publication.state === "partial" && publication.attempt === job.attempt) {
+              if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) resetCount++;
+            }
+          }
         }
         if (resetCount > 0) scheduleLoop();
         return await activityResult({
-          scope, messageId, revision: current.revision, links, intent: archiveIntent(current.row.text)
+          scope, messageId, revision: current.revision, links
         });
       } catch {
         return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
@@ -779,6 +1035,8 @@ export async function openArchive({
     const title = typeof manifest.title === "string" ? manifest.title.slice(0, 500) : publication.title;
     const siteName = typeof manifest.siteName === "string" ? manifest.siteName.slice(0, 200) : "";
     const sourceUrl = typeof manifest.sourceUrl === "string" ? manifest.sourceUrl.slice(0, 500) : "";
+    const author = typeof manifest.author === "string" ? manifest.author.slice(0, 200) : "";
+    const publishedAt = typeof manifest.publishedAt === "string" ? manifest.publishedAt.slice(0, 100) : "";
     const omittedImages = Number.isInteger(manifest.omittedImages) && manifest.omittedImages > 0 ? manifest.omittedImages : 0;
     return {
       publication,
@@ -786,6 +1044,8 @@ export async function openArchive({
         ...manifest,
         title,
         siteName,
+        ...(author ? { author } : {}),
+        ...(publishedAt ? { publishedAt } : {}),
         sourceUrl,
         blocks,
         images,
@@ -801,16 +1061,21 @@ export async function openArchive({
       linkIndex: publication.link_index,
       title: manifest.title,
       siteName: manifest.siteName,
+      ...(manifest.author ? { author: manifest.author } : {}),
       savedAt: publication.published_at,
       ...(manifest.publishedAt ? { publishedAt: manifest.publishedAt } : {}),
       sourceUrl: manifest.sourceUrl,
       blocks: manifest.blocks,
       images: manifest.images.map((image, index) => image.status === "saved"
         ? {
-            alt: image.alt, status: "saved", type: image.type, size: image.size,
+            alt: image.alt, ...(image.caption ? { caption: image.caption } : {}),
+            status: "saved", type: image.type, size: image.size,
             url: "/api/archives/" + publication.snapshot_id + "/images/" + index
           }
-        : { alt: image.alt, status: "missing", reason: image.reason, message: reasonFor(image.reason) }),
+        : {
+            alt: image.alt, ...(image.caption ? { caption: image.caption } : {}),
+            status: "missing", reason: image.reason, message: reasonFor(image.reason)
+          }),
       omittedImages: manifest.omittedImages,
       missingImages: publication.missing_images,
       imageCount: publication.image_count,

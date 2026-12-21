@@ -163,6 +163,7 @@ function archiveSupported(env) {
     typeof env.ARCHIVE.submitMessage === 'function' &&
     typeof env.ARCHIVE.activity === 'function' &&
     typeof env.ARCHIVE.requestArchive === 'function' &&
+    typeof env.ARCHIVE.rejudge === 'function' &&
     typeof env.ARCHIVE.retryFailed === 'function' &&
     typeof env.ARCHIVE.getSnapshot === 'function' &&
     typeof env.ARCHIVE.getSnapshotImage === 'function';
@@ -297,6 +298,18 @@ export async function handleApi(request, env) {
       const revision = typeof data?.revision === 'string' ? data.revision : '';
       if (!revision) throw new InvalidRequest(400, '缺少原消息版本，请刷新后再试。');
       return await archiveAction(env, owner, 'retryFailed', { revision }, retryRoute[1]);
+    }
+    const rejudgeRoute = pathname.match(/^\/api\/messages\/([^/]+)\/archive\/rejudge$/);
+    if (rejudgeRoute && request.method === 'POST') {
+      requireArchive(env);
+      await requireAccountScope(request, owner, '当前账号已切换。请刷新后再操作。');
+      const data = await request.json().catch(() => null);
+      const revision = typeof data?.revision === 'string' ? data.revision : '';
+      if (!revision) throw new InvalidRequest(400, '缺少原消息版本，请刷新后再试。');
+      if (!Number.isInteger(data?.linkIndex) || data.linkIndex < 0) {
+        throw new InvalidRequest(400, '链接位置无效。');
+      }
+      return await archiveAction(env, owner, 'rejudge', { revision, linkIndex: data.linkIndex }, rejudgeRoute[1]);
     }
     const archiveRoute = pathname.match(/^\/api\/messages\/([^/]+)\/archive$/);
     if (archiveRoute && request.method === 'POST') {

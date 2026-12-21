@@ -13,7 +13,7 @@ import { gzipSync } from 'node:zlib';
 import { handleApi } from '../api.mjs';
 import { extractArticle } from '../archive-extract.mjs';
 import { ARCHIVE_LIMITS, fetchArticlePage, fetchImageResource, fetchPublicResource } from '../archive-fetch.mjs';
-import { archiveIntent, extractMessageLinks } from '../archive-links.mjs';
+import { extractMessageLinks } from '../archive-links.mjs';
 import { displayUrl, isPublicAddress, validateUrlSyntax } from '../archive-policy.mjs';
 import { openArchive } from '../archive.mjs';
 import { openArchiveStore } from '../archive-store.mjs';
@@ -90,6 +90,87 @@ async function waitForLink(env, messageId, predicate, timeout = 4000, owner = 'l
   throw new Error('archive activity did not settle: ' + JSON.stringify(last?.body ?? last));
 }
 
+const RICH_CODE = '    function Profile() {\n\treturn <img src="/avatar.png" />;\n    }';
+function richTutorialHtml({ title = 'React 教程：思考方式', heading = 'React 教程：思考方式' } = {}) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
+<meta property="og:type" content="website">
+<meta name="description" content="一篇中文 React 教程，介绍组件拆分与状态组织。">
+<meta name="author" content="教程作者"><meta property="article:published_time" content="2025-03-01T10:00:00Z"></head>
+<body><header><nav><a href="/">首页</a><a href="/learn/">教程</a></nav></header>
+<main><article>
+<h1>${heading}</h1>
+<p>这是一篇中文教程的引言段落，介绍如何从设计稿拆分组件并组织界面状态。可以阅读<a href="/learn/next">下一步教程</a>，也可以参考<a href="javascript:alert(1)">不安全的链接</a>，以及<a href="https://user:pass@blog.qatopic.dev/private">带凭据链接</a>。</p>
+<h2>从设计稿开始</h2>
+<p>组件是界面的一部分，每个组件有自己的结构和行为。拆分成更小的部分能帮助你逐步建立清晰的状态模型，并让每一部分都更容易测试和维护。</p>
+<blockquote><p>界面是状态的函数。</p></blockquote>
+<pre><code>${RICH_CODE.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</code></pre>
+<pre><code>${RICH_CODE.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</code></pre>
+<h2>数据流与表格</h2>
+<ol><li>先列出所有视觉状态</li><li>再确定状态由谁持有</li></ol>
+<table><caption>表：概念速查</caption><thead><tr><th>概念</th><th>说明</th></tr></thead><tbody><tr><td>组件</td><td>可复用的界面单元</td></tr><tr><td>状态</td><td>随交互变化的数据</td></tr></tbody></table>
+<figure><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/real.png" alt="组件示意图"><figcaption>图注：组件树结构</figcaption></figure>
+<p>结尾段落继续说明练习步骤和注意事项，内容足够长用于通过正文长度检查并保持段落顺序。</p>
+</article></main></body></html>`;
+}
+const GO_HOME_HTML = `<!doctype html><html><head><title>The Go Programming Language</title>
+<meta name="description" content="Go is an open source programming language that makes it easy to build simple, reliable, and efficient software."></head>
+<body><header><nav><a href="/">Home</a><a href="/doc/">Docs</a><a href="/pkg/">Packages</a></nav></header>
+<main><section><h1>The Go Programming Language</h1><p>Go is an open source programming language that makes it easy to build simple, reliable, and efficient software. It is expressive, concise, clean, and efficient. Its concurrency mechanisms make it easy to write programs that get the most out of multicore machines, while its novel type system enables flexible and modular program construction.</p><a href="/learn/">Get Started</a><a href="/doc/install/">Download</a></section>
+<ul class="Home-cards"><li><a href="/learn/"><h3>Learn</h3><p>Get started with Go.</p></a></li><li><a href="/doc/"><h3>Docs</h3><p>Documentation.</p></a></li><li><a href="/pkg/"><h3>Packages</h3><p>Libraries.</p></a></li><li><a href="/play/"><h3>Playground</h3><p>Run Go code.</p></a></li><li><a href="/blog/"><h3>Blog</h3><p>News.</p></a></li><li><a href="/talks/"><h3>Talks</h3><p>Videos.</p></a></li></ul>
+<section><h2>Why Go</h2><div class="feature"><h3>Fast</h3><p>Fast is a core reason teams choose Go for backend services and command line tools.</p></div><div class="feature"><h3>Simple</h3><p>Simple is a core reason teams choose Go for backend services and command line tools.</p></div><div class="feature"><h3>Concurrent</h3><p>Concurrent is a core reason teams choose Go for backend services and command line tools.</p></div><div class="feature"><h3>Safe</h3><p>Safe is a core reason teams choose Go for backend services and command line tools.</p></div></section></main></body></html>`;
+const DIRECTORY_HTML = `<!doctype html><html><head><title>文章目录 - 技术笔记</title><meta name="description" content="全部文章"></head>
+<body><header><nav><a href="/">首页</a><a href="/blog/">博客</a></nav></header><main><h1>文章目录</h1><section class="posts">${Array.from({ length: 12 }, (_, i) => `<article class="post-card"><h2><a href="/posts/${i}">用 Go 构建第 ${i} 个服务</a></h2><time datetime="2025-01-${String(i + 1).padStart(2, '0')}">2025-01-${String(i + 1).padStart(2, '0')}</time><p>这篇较长的摘要介绍工程实践的细节和步骤，帮助读者理解第 ${i} 篇文章的核心内容与背景。</p><a href="/posts/${i}">阅读全文</a></article>`).join('')}</section></main></body></html>`;
+const TOOL_HTML = `<!doctype html><html><head><title>JSON 格式化工具</title><meta name="description" content="在线 JSON 格式化与校验"></head>
+<body><main><h1>JSON 格式化工具</h1><p>这是一个在线 JSON 格式化与校验工具，支持格式化、压缩、转义和校验等常用操作，适合开发者在浏览器中快速处理接口返回的数据内容。</p><p>所有处理都在本地浏览器完成，不会上传你的数据。你可以粘贴任意 JSON 文本然后选择需要的操作。</p><p>如果遇到语法错误，工具会提示所在行号和原因，方便你定位问题并修正。</p><form><textarea name="input" placeholder="输入 JSON"></textarea><select name="mode"><option>格式化</option><option>压缩</option></select><button type="button">执行</button></form></main></body></html>`;
+const AMBIGUOUS_HTML = `<!doctype html><html><head><title>页面说明</title></head><body><main><h1>页面说明</h1><p>这是一段足够长的页面说明文字，用于验证信息不足时暂不确定页面性质，不会自动存成文章或书签。</p><p>第二段继续补充说明，但整体没有足够信号判断这是单篇文章还是其他页面。</p></main></body></html>`;
+
+function createTransport(routes, { delayMs = 0 } = {}) {
+  const requests = [];
+  const lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  const request = (options, callback) => {
+    requests.push(options);
+    const req = new EventEmitter();
+    let destroyed = false;
+    let timer = null;
+    req.destroy = () => {
+      destroyed = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+    };
+    req.end = () => {
+      setImmediate(() => {
+        if (destroyed) return;
+        const url = new URL(options.path, 'https://' + options.hostname);
+        const entry = routes[url.pathname];
+        const route = typeof entry === 'function' ? entry(url) : entry;
+        if (!route) {
+          const response = Readable.from([Buffer.from('missing')]);
+          response.statusCode = 404;
+          response.headers = { 'content-type': 'text/plain' };
+          response.complete = true;
+          response.destroy = () => {};
+          callback(response);
+          return;
+        }
+        if (route.hang) return;
+        const deliver = () => {
+          if (destroyed) return;
+          const response = Readable.from([route.body ?? Buffer.alloc(0)]);
+          response.statusCode = route.status ?? 200;
+          response.headers = route.headers ?? { 'content-type': 'text/html; charset=utf-8' };
+          response.complete = true;
+          response.destroy = () => { destroyed = true; };
+          callback(response);
+        };
+        const wait = route.delay ?? delayMs;
+        if (wait > 0) timer = setTimeout(deliver, wait);
+        else deliver();
+      });
+    };
+    return req;
+  };
+  return { requests, lookup, request };
+}
+
 async function startJournal(t, envOverrides) {
   const child = spawn(process.execPath, ['local.mjs'], {
     cwd: new URL('../', import.meta.url),
@@ -124,18 +205,16 @@ async function startJournal(t, envOverrides) {
   };
 }
 
-test('归档策略：链接提取、保存指令与公网地址限制', () => {
+test('归档策略：链接提取与公网地址限制', () => {
   const links = extractMessageLinks('以后复盘用 https://blog.qatopic.dev/a?x=1，和 https://blog.qatopic.dev/b. 以及 (https://blog.qatopic.dev/c)');
   assert.deepEqual(links.map(link => link.raw), [
     'https://blog.qatopic.dev/a?x=1', 'https://blog.qatopic.dev/b', 'https://blog.qatopic.dev/c'
   ]);
   assert.deepEqual(links.map(link => link.linkIndex), [0, 1, 2]);
-  assert.equal(archiveIntent('只留网址 https://blog.qatopic.dev/a').action, 'skip');
-  assert.equal(archiveIntent('别打开 https://blog.qatopic.dev/a').action, 'skip');
-  assert.equal(archiveIntent('只保存，不分析 https://blog.qatopic.dev/a').action, 'archive');
-  assert.equal(archiveIntent('只保存，不分析 https://blog.qatopic.dev/a').reason, 'save_only');
-  assert.equal(archiveIntent('要不要打开 https://blog.qatopic.dev/a').action, 'unclear');
-  assert.equal(archiveIntent('以后复盘用 https://blog.qatopic.dev/a').action, 'archive');
+  const annotated = extractMessageLinks('只留网址：「https://blog.qatopic.dev/a」；别打开（https://blog.qatopic.dev/b）…要不要看 https://blog.qatopic.dev/c？');
+  assert.deepEqual(annotated.map(link => link.raw), [
+    'https://blog.qatopic.dev/a', 'https://blog.qatopic.dev/b', 'https://blog.qatopic.dev/c'
+  ]);
 
   for (const blocked of [
     '127.0.0.1', '10.1.2.3', '100.64.0.1', '169.254.169.254', '172.16.0.1', '192.168.1.1',
@@ -292,13 +371,12 @@ test('受控下载：只校验公网地址、限制体积与跳转、不执行�
     }),
     error => error.code === 'login_required'
   );
-  await assert.rejects(
-    fetchArticlePage('https://blog.qatopic.dev/empty', {
-      lookup: publicLookup,
-      request: mockRequest(() => ({ status: 200, headers: { 'content-type': 'text/html' }, body: Buffer.from('<html><body><p>短</p></body></html>') }))
-    }),
-    error => error.code === 'no_content'
-  );
+  const emptyPage = await fetchArticlePage('https://blog.qatopic.dev/empty', {
+    lookup: publicLookup,
+    request: mockRequest(() => ({ status: 200, headers: { 'content-type': 'text/html' }, body: Buffer.from('<html><body><p>短</p></body></html>') }))
+  });
+  assert.equal(emptyPage.kind, 'uncertain');
+  assert.equal(emptyPage.reasonCode, 'extraction_unreliable');
   const loginParagraph = '登录页面持续正文足够长用于通过抽取阈值检查，并且包含一个真正的密码输入框。';
   for (const markup of [
     '<input type="password" name="pw">',
@@ -428,7 +506,8 @@ test('归档流程：慢站不阻塞回执、关闭重开恢复、快照与配�
   assert.equal(stale.status, 404);
   const editedActivity = await api(env2, `/api/messages/${messageId}/activity`);
   assert.equal(editedActivity.status, 200);
-  assert.equal(editedActivity.body.links[0].status, 'not_queued');
+  assert.equal(editedActivity.body.links[0].status, 'uncertain');
+  assert.equal(editedActivity.body.links[0].errorCode, 'not_classified');
   assert.equal(calls.length, 1);
   await second.close();
 });
@@ -530,40 +609,24 @@ test('归档指令、手动转存、历史记录、队列故障与账号隔离',
   });
   const env = { JOURNAL: vault, ARCHIVE: archive.capability };
 
-  const optId = crypto.randomUUID();
-  const optOut = await sendMessage(env, { id: optId, text: '只留网址 https://blog.qatopic.dev/optout?x=1' });
-  assert.equal(optOut.body.archive.intent, 'opted_out');
-  assert.equal(optOut.body.archive.queued, 0);
-  let activity = (await api(env, `/api/messages/${optId}/activity`)).body;
-  assert.equal(activity.links[0].status, 'opted_out');
-  assert.equal(activity.links[0].canArchive, true);
-  assert.equal(calls.length, 0);
-  const manual = await api(env, `/api/messages/${optId}/archive`, {
-    method: 'POST', json: { revision: activity.revision, linkIndex: 0 }
-  });
-  assert.equal(manual.status, 200, JSON.stringify(manual.body));
-  assert.equal(manual.body.links[0].status, 'pending');
-  await waitForLink(env, optId, link => link.status === 'saved');
-  assert.equal(calls.length, 1);
-  const optSnapshotId = (await api(env, `/api/messages/${optId}/activity`)).body.links[0].snapshotId;
-  assert.equal(optSnapshotId.length, 36);
+  // 附言不再影响归档：所有明确要求不转存、只留网址、问句、只保存的写法都正常排队。
+  for (const text of [
+    '只留网址 https://blog.qatopic.dev/plain?x=1',
+    '别打开 https://blog.qatopic.dev/plain?x=2',
+    '要不要打开 https://blog.qatopic.dev/plain?x=3',
+    '只保存，不分析 https://blog.qatopic.dev/plain?x=4',
+    '（https://blog.qatopic.dev/plain?x=5）'
+  ]) {
+    const id = crypto.randomUUID();
+    const posted = await sendMessage(env, { id, text });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    assert.equal('intent' in posted.body.archive, false);
+    assert.equal(posted.body.archive.queued, 1);
+    await waitForLink(env, id, link => link.status === 'saved');
+  }
+  assert.equal(calls.length, 5);
 
-  const noOpenId = crypto.randomUUID();
-  const noOpen = await sendMessage(env, { id: noOpenId, text: '别打开 https://blog.qatopic.dev/noopen' });
-  assert.equal(noOpen.body.archive.intent, 'opted_out');
-  const questionId = crypto.randomUUID();
-  const question = await sendMessage(env, { id: questionId, text: '要不要打开 https://blog.qatopic.dev/question' });
-  assert.equal(question.body.archive.intent, 'ambiguous_instruction');
-  assert.equal((await api(env, `/api/messages/${questionId}/activity`)).body.links[0].status, 'unclear');
-  assert.equal(calls.length, 1);
-
-  const saveOnlyId = crypto.randomUUID();
-  const saveOnly = await sendMessage(env, { id: saveOnlyId, text: '只保存，不分析 https://blog.qatopic.dev/saveonly' });
-  assert.equal(saveOnly.body.archive.intent, 'save_only');
-  assert.equal(saveOnly.body.archive.queued, 1);
-  await waitForLink(env, saveOnlyId, link => link.status === 'saved');
-
-  // 历史笔记（直接写入 Vault，不经过新消息提交）不触发抓取，只能手动转存。
+  // 历史笔记（直接写入 Vault，不经过新消息提交）不触发抓取，可手动转存或重新判断。
   const historicalId = crypto.randomUUID();
   const historicalText = '历史笔记 https://blog.qatopic.dev/historical';
   await vault.saveMessage({
@@ -574,14 +637,27 @@ test('归档指令、手动转存、历史记录、队列故障与账号隔离',
   const before = calls.length;
   const historyActivity = await api(env, `/api/messages/${historicalId}/activity`);
   assert.equal(historyActivity.status, 200);
-  assert.equal(historyActivity.body.links[0].status, 'not_queued');
+  assert.equal(historyActivity.body.links[0].status, 'uncertain');
+  assert.equal(historyActivity.body.links[0].errorCode, 'not_classified');
   assert.equal(historyActivity.body.links[0].canArchive, true);
+  assert.equal(historyActivity.body.links[0].canRejudge, true);
   assert.equal(calls.length, before);
   const manualHistory = await api(env, `/api/messages/${historicalId}/archive`, {
     method: 'POST', json: { revision: historyActivity.body.revision, linkIndex: 0 }
   });
   assert.equal(manualHistory.status, 200);
   await waitForLink(env, historicalId, link => link.status === 'saved');
+  assert.equal(calls.length, before + 1);
+  // 已保存链接再次手动转存或重新判断不重新抓取或覆盖。
+  const savedAgain = await api(env, `/api/messages/${historicalId}/archive`, {
+    method: 'POST', json: { revision: historyActivity.body.revision, linkIndex: 0 }
+  });
+  assert.equal(savedAgain.status, 200);
+  const rejudgeSaved = await api(env, `/api/messages/${historicalId}/archive/rejudge`, {
+    method: 'POST', json: { revision: historyActivity.body.revision, linkIndex: 0 }
+  });
+  assert.equal(rejudgeSaved.status, 200);
+  await sleep(30);
   assert.equal(calls.length, before + 1);
 
   // 静态非公网/带认证信息的链接不登记任务也不联网。
@@ -617,6 +693,9 @@ test('归档指令、手动转存、历史记录、队列故障与账号隔离',
   assert.equal((await api(env, `/api/messages/${isolatedId}/archive`, {
     owner: 'owner-b', method: 'POST', json: { revision: isolatedActivity.revision, linkIndex: 0 }
   })).status, 404);
+  assert.equal((await api(env, `/api/messages/${isolatedId}/archive/rejudge`, {
+    owner: 'owner-b', method: 'POST', json: { revision: isolatedActivity.revision, linkIndex: 0 }
+  })).status, 404);
   assert.equal((await api(env, `/api/archives/${isolatedSnapshot}`, { owner: 'owner-a' })).status, 200);
   await archive.close();
 
@@ -638,7 +717,8 @@ test('归档指令、手动转存、历史记录、队列故障与账号隔离',
   await rm(path.join(brokenDir, 'archives'), { force: true });
   const recoveredActivity = await api(brokenEnv, `/api/messages/${brokenId}/activity`);
   assert.equal(recoveredActivity.status, 200);
-  assert.equal(recoveredActivity.body.links[0].status, 'not_queued');
+  assert.equal(recoveredActivity.body.links[0].status, 'uncertain');
+  assert.equal(recoveredActivity.body.links[0].errorCode, 'not_classified');
   const manualRecovered = await api(brokenEnv, `/api/messages/${brokenId}/archive`, {
     method: 'POST', json: { revision: recoveredActivity.body.revision, linkIndex: 0 }
   });
@@ -651,7 +731,7 @@ test('归档恢复：保存与派发之间中断由提交标记补发，等权�
   const crashDir = await tempDir(t, 'shiji-archive-save-dispatch-');
   const crashVault = await openVault(crashDir);
   const crashId = crypto.randomUUID();
-  const crashText = '保存后中断 https://blog.qatopic.dev/crash?token=secret#frag';
+  const crashText = '别打开，只留网址 https://blog.qatopic.dev/crash?token=secret#frag';
   await crashVault.saveMessage({
     id: crashId, text: crashText, category: '随手聊', parentId: null, chapterId: null, attachments: [], images: []
   });
@@ -674,7 +754,7 @@ test('归档恢复：保存与派发之间中断由提交标记补发，等权�
   const retryDir = await tempDir(t, 'shiji-archive-save-retry-');
   const retryVault = await openVault(retryDir);
   const retryId = crypto.randomUUID();
-  const retryText = '响应丢失重试 https://blog.qatopic.dev/retry-crash?token=secret';
+  const retryText = '只保存，不分析 https://blog.qatopic.dev/retry-crash?token=secret';
   const first = await sendMessage({ JOURNAL: retryVault }, { id: retryId, text: retryText });
   assert.equal(first.status, 201, JSON.stringify(first.body));
   assert.equal('archive' in first.body, false);
@@ -718,7 +798,8 @@ test('归档恢复：保存与派发之间中断由提交标记补发，等权�
   await sleep(80);
   assert.equal(historyCalls, 0);
   const historyActivity = await api(historyEnv, `/api/messages/${historyId}/activity`);
-  assert.equal(historyActivity.body.links[0].status, 'not_queued');
+  assert.equal(historyActivity.body.links[0].status, 'uncertain');
+  assert.equal(historyActivity.body.links[0].errorCode, 'not_classified');
   await historyArchive.close();
 });
 
@@ -749,6 +830,7 @@ test('归档恢复：清理暂存与孤儿快照、恢复 running 任务，旧�
   const db = new DatabaseSync(dbFile);
   db.prepare("UPDATE archive_jobs SET state='running', started_at=?, snapshot_id=NULL WHERE message_id=?").run(new Date().toISOString(), messageId);
   db.prepare("DELETE FROM archive_publications WHERE message_id=?").run(messageId);
+  db.prepare("DELETE FROM archive_publication_history WHERE message_id=?").run(messageId);
   db.close();
   const orphanSnapshot = crypto.randomUUID();
   await mkdir(path.join(vaultDir, 'archives', 'snapshots', orphanSnapshot), { recursive: true });
@@ -813,6 +895,362 @@ test('归档恢复：清理暂存与孤儿快照、恢复 running 任务，旧�
   } finally {
     store.close();
   }
+});
+
+test('页面分类：首页、长目录和工具入口为书签，og:type=website 教程为文章，证据不足暂不确定', async () => {
+  const transport = createTransport({
+    '/': { body: Buffer.from(GO_HOME_HTML) },
+    '/blog/': { body: Buffer.from(DIRECTORY_HTML) },
+    '/tools/json': { body: Buffer.from(TOOL_HTML) },
+    '/learn/thinking-in-react': { body: Buffer.from(richTutorialHtml()) },
+    '/unknown': { body: Buffer.from(AMBIGUOUS_HTML) },
+    '/plain-post': { body: Buffer.from('<!doctype html><html><head><title>合成单篇</title></head><body><article><h1>合成单篇</h1><p>第一段合成正文，包含足够多的文字来通过正文抽取阈值，继续补充内容确保可以独立阅读。</p><p>第二段合成正文，用于核对本地副本正文在断开原站后仍然完整可读。</p></article></body></html>') }
+  });
+  const opts = { lookup: transport.lookup, request: transport.request };
+  const home = await fetchArticlePage('https://go.qatopic.dev/', opts);
+  assert.equal(home.kind, 'bookmark');
+  assert.equal(home.title, 'The Go Programming Language');
+  assert.match(home.description, /open source programming language/);
+  assert.equal(home.blocks, undefined);
+  assert.equal(home.images, undefined);
+  const directory = await fetchArticlePage('https://blog.qatopic.dev/blog/', opts);
+  assert.equal(directory.kind, 'bookmark');
+  assert.equal(directory.title, '文章目录 - 技术笔记');
+  assert.equal(directory.blocks, undefined);
+  const tool = await fetchArticlePage('https://tools.qatopic.dev/tools/json', opts);
+  assert.equal(tool.kind, 'bookmark');
+  assert.equal(tool.title, 'JSON 格式化工具');
+  assert.equal(tool.description, '在线 JSON 格式化与校验');
+
+  const article = await fetchArticlePage('https://tutorial.qatopic.dev/learn/thinking-in-react?token=secret#frag', opts);
+  assert.equal(article.kind, 'article');
+  assert.equal(article.title, 'React 教程：思考方式');
+  assert.equal(article.author, '教程作者');
+  assert.equal(article.publishedAt, '2025-03-01T10:00:00Z');
+  assert.equal(article.sourceUrl, 'https://tutorial.qatopic.dev/learn/thinking-in-react');
+  const codes = article.blocks.filter(block => block.type === 'code');
+  assert.deepEqual(codes.map(block => block.text), [RICH_CODE, RICH_CODE]);
+  const lead = article.blocks.find(block => block.type === 'paragraph' && block.text.includes('引言段落'));
+  assert.ok(lead);
+  assert.equal(lead.text.includes('下一步教程'), true);
+  assert.deepEqual(lead.links, [{
+    start: lead.text.indexOf('下一步教程'), end: lead.text.indexOf('下一步教程') + 5,
+    href: 'https://tutorial.qatopic.dev/learn/next'
+  }]);
+  assert.equal(lead.text.includes('javascript'), false);
+  assert.equal(lead.text.includes('user:pass'), false);
+  assert.ok(article.blocks.some(block => block.type === 'quote' && block.text === '界面是状态的函数。'));
+  assert.deepEqual(article.blocks.filter(block => block.type === 'list').map(block => ({ text: block.text, ordered: block.ordered })), [
+    { text: '先列出所有视觉状态', ordered: true },
+    { text: '再确定状态由谁持有', ordered: true }
+  ]);
+  const table = article.blocks.find(block => block.type === 'table');
+  assert.equal(table.caption, '表：概念速查');
+  assert.equal(table.headerRows, 1);
+  assert.deepEqual(table.rows, [['概念', '说明'], ['组件', '可复用的界面单元'], ['状态', '随交互变化的数据']]);
+  assert.deepEqual(article.images, [{
+    alt: '组件示意图', src: 'https://tutorial.qatopic.dev/real.png', caption: '图注：组件树结构'
+  }]);
+  const imageBlock = article.blocks.find(block => block.type === 'image');
+  assert.equal(imageBlock.imageIndex, 0);
+  assert.ok(article.blocks.findIndex(block => block.type === 'code') < article.blocks.findIndex(block => block.type === 'table'));
+  assert.ok(article.blocks.findIndex(block => block.type === 'table') < article.blocks.findIndex(block => block.type === 'image'));
+
+  const unknown = await fetchArticlePage('https://unknown.qatopic.dev/unknown', opts);
+  assert.equal(unknown.kind, 'uncertain');
+  assert.equal(unknown.reasonCode, 'classification_insufficient');
+  const plain = await fetchArticlePage('https://blog.qatopic.dev/plain-post', opts);
+  assert.equal(plain.kind, 'article');
+  assert.equal(transport.requests.length, 6);
+});
+
+test('归档书签、文章与暂不确定：各链接独立、附言不影响分类、正文结构化保留、可手动转存和重新判断', async t => {
+  const vaultDir = await tempDir(t, 'shiji-archive-classify-');
+  const vault = await openVault(vaultDir);
+  const homeRequests = [];
+  const imageRequests = [];
+  const forceFlags = [];
+  let rejudgePageCalls = 0;
+  const transport = createTransport({
+    '/mixed-home': url => {
+      homeRequests.push(url.pathname);
+      return { body: Buffer.from(GO_HOME_HTML) };
+    },
+    '/mixed-post': { body: Buffer.from(richTutorialHtml()) },
+    '/real.png': { headers: { 'content-type': 'image/png' }, body: png },
+    '/unknown-rejudge': () => {
+      rejudgePageCalls++;
+      return { body: Buffer.from(rejudgePageCalls === 1 ? AMBIGUOUS_HTML : richTutorialHtml({ title: '重新判断后的文章', heading: '重新判断后的文章' })) };
+    },
+    '/unknown-manual': { body: Buffer.from(AMBIGUOUS_HTML) },
+    '/login-page': { body: Buffer.from('<!doctype html><html><body><article><p>登录页面持续正文足够长用于验证手动转存也必须遵守登录限制与安全边界。</p><form><input type="PASSWORD" name="pw"></form></article></body></html>') }
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: async (url, options) => {
+      forceFlags.push({ path: new URL(url).pathname, forceArticle: options.forceArticle === true });
+      return await fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request });
+    },
+    fetchImage: async (url, options) => {
+      imageRequests.push(new URL(url).pathname);
+      return await fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request });
+    }
+  });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const settle = (id, predicate) => waitForLink(env, id, predicate, 5000);
+  const allSettled = link => ['bookmark', 'saved', 'partial'].includes(link.status);
+
+  // 同一消息混发首页与文章；换附言、中文标点、顺序，结果必须一致。
+  const variants = [
+    { text: 'https://go.qatopic.dev/mixed-home https://tutorial.qatopic.dev/mixed-post?token=secret#frag', order: ['home', 'post'] },
+    { text: '别打开 https://go.qatopic.dev/mixed-home，只留网址 https://tutorial.qatopic.dev/mixed-post', order: ['home', 'post'] },
+    { text: '只保存，不分析：https://go.qatopic.dev/mixed-home；要不要打开 https://tutorial.qatopic.dev/mixed-post？', order: ['home', 'post'] },
+    { text: '（只留网址 https://tutorial.qatopic.dev/mixed-post）…还有 https://go.qatopic.dev/mixed-home', order: ['post', 'home'] }
+  ];
+  const messageIds = [];
+  for (const variant of variants) {
+    const id = crypto.randomUUID();
+    const posted = await sendMessage(env, { id, text: variant.text });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    assert.equal(posted.body.archive.queued, 2);
+    assert.equal('intent' in posted.body.archive, false);
+    const activity = await settle(id, allSettled);
+    const expected = variant.order.map(kind => kind === 'home' ? 'bookmark' : 'saved');
+    assert.deepEqual(activity.links.map(link => link.status), expected, variant.text);
+    const homeLink = activity.links.find(link => link.url.includes('/mixed-home'));
+    assert.equal(homeLink.title, 'The Go Programming Language');
+    assert.match(homeLink.description, /open source programming language/);
+    assert.equal(homeLink.canRetry, false);
+    assert.equal(homeLink.canArchive, false);
+    assert.equal(homeLink.canRejudge, false);
+    assert.match(homeLink.bookmarkId, /^[0-9a-f-]{36}$/);
+    assert.equal((await api(env, '/api/archives/' + homeLink.bookmarkId)).status, 404);
+    const postLink = activity.links.find(link => link.url.includes('/mixed-post'));
+    assert.equal(postLink.title, 'React 教程：思考方式');
+    const snapshot = await api(env, '/api/archives/' + postLink.snapshotId);
+    assert.equal(snapshot.status, 200);
+    assert.equal(snapshot.body.author, '教程作者');
+    assert.equal(snapshot.body.publishedAt, '2025-03-01T10:00:00Z');
+    assert.equal(snapshot.body.sourceUrl, 'https://tutorial.qatopic.dev/mixed-post');
+    const snapCodes = snapshot.body.blocks.filter(block => block.type === 'code');
+    assert.deepEqual(snapCodes.map(block => block.text), [RICH_CODE, RICH_CODE]);
+    assert.equal(snapshot.body.blocks.find(block => block.type === 'table').caption, '表：概念速查');
+    assert.equal(snapshot.body.blocks.find(block => block.type === 'quote').text, '界面是状态的函数。');
+    assert.equal(snapshot.body.blocks.find(block => block.text && block.text.includes('下一步教程')).links[0].href, 'https://tutorial.qatopic.dev/learn/next');
+    assert.equal(snapshot.body.images[0].caption, '图注：组件树结构');
+    assert.match(snapshot.body.images[0].url, /\/images\/0$/);
+    const image = await api(env, snapshot.body.images[0].url);
+    assert.equal(image.status, 200);
+    assert.deepEqual(image.body, png);
+    const manifestText = await readFile(path.join(vaultDir, 'archives', 'snapshots', postLink.snapshotId, 'manifest.json'), 'utf8');
+    assert.equal(/token=secret|javascript:|user:pass/iu.test(manifestText), false);
+    messageIds.push({ id, activity });
+  }
+  assert.equal(transport.requests.filter(options => options.path.startsWith('/mixed-home')).length, 4);
+  assert.equal(transport.requests.filter(options => options.path.startsWith('/mixed-post')).length, 4);
+  assert.equal(imageRequests.length, 4, '每篇文章各取一次配图，书签不取配图');
+  assert.equal(homeRequests.length, 4);
+  const snapshotDirs = await readdir(path.join(vaultDir, 'archives', 'snapshots'));
+  assert.equal(snapshotDirs.length, 4);
+  for (const { activity } of messageIds) {
+    const bookmarkId = activity.links.find(link => link.status === 'bookmark').bookmarkId;
+    assert.equal(snapshotDirs.includes(bookmarkId), false, '书签不得创建快照目录');
+  }
+  const firstActivity = messageIds[0].activity;
+  const firstBookmarkIndex = firstActivity.links.findIndex(link => link.status === 'bookmark');
+  const callsBefore = transport.requests.length + imageRequests.length;
+  assert.equal((await api(env, `/api/messages/${messageIds[0].id}/archive`, {
+    method: 'POST', json: { revision: firstActivity.revision, linkIndex: firstBookmarkIndex }
+  })).status, 200);
+  assert.equal((await api(env, `/api/messages/${messageIds[0].id}/archive/rejudge`, {
+    method: 'POST', json: { revision: firstActivity.revision, linkIndex: firstBookmarkIndex }
+  })).status, 200);
+  assert.equal((await api(env, `/api/messages/${messageIds[0].id}/archive/retry`, {
+    method: 'POST', json: { revision: firstActivity.revision }
+  })).status, 200);
+  await sleep(40);
+  assert.equal(transport.requests.length + imageRequests.length, callsBefore, '书签重试或手动操作不得重新联网');
+  assert.equal(forceFlags.filter(flag => flag.path === '/mixed-home').length, 4);
+
+  // 暂不确定：保留链接和原因，可重新判断；重新判断沿用普通分类，不强制转存。
+  const rejudgeId = crypto.randomUUID();
+  const rejudgePosted = await sendMessage(env, { id: rejudgeId, text: '重新判断 https://unknown.qatopic.dev/unknown-rejudge' });
+  assert.equal(rejudgePosted.status, 201);
+  let rejudgeActivity = await settle(rejudgeId, link => link.status === 'uncertain');
+  assert.equal(rejudgeActivity.links[0].errorCode, 'classification_insufficient');
+  assert.match(rejudgeActivity.links[0].reason, /暂不确定是书签还是文章/);
+  assert.equal(rejudgeActivity.links[0].canArchive, true);
+  assert.equal(rejudgeActivity.links[0].canRejudge, true);
+  assert.equal(rejudgeActivity.links[0].canRetry, false);
+  assert.equal((await api(env, '/api/archives/' + crypto.randomUUID())).status, 404);
+  const rejudge = await api(env, `/api/messages/${rejudgeId}/archive/rejudge`, {
+    method: 'POST', json: { revision: rejudgeActivity.revision, linkIndex: 0 }
+  });
+  assert.equal(rejudge.status, 200, JSON.stringify(rejudge.body));
+  assert.equal(rejudge.body.links[0].status, 'pending');
+  rejudgeActivity = await settle(rejudgeId, link => link.status === 'saved');
+  assert.equal(rejudgeActivity.links[0].title, '重新判断后的文章');
+  assert.deepEqual(forceFlags.filter(flag => flag.path === '/unknown-rejudge').map(flag => flag.forceArticle), [false, false]);
+
+  // 暂不确定：手动转存强制按正文保存，仍沿用登录与访问限制。
+  const manualId = crypto.randomUUID();
+  await sendMessage(env, { id: manualId, text: '手动转存 https://unknown.qatopic.dev/unknown-manual' });
+  let manualActivity = await settle(manualId, link => link.status === 'uncertain');
+  const manual = await api(env, `/api/messages/${manualId}/archive`, {
+    method: 'POST', json: { revision: manualActivity.revision, linkIndex: 0 }
+  });
+  assert.equal(manual.status, 200, JSON.stringify(manual.body));
+  assert.equal(manual.body.links[0].status, 'pending');
+  manualActivity = await settle(manualId, link => link.status === 'saved');
+  assert.equal(manualActivity.links[0].title, '页面说明');
+  const manualSnapshot = await api(env, '/api/archives/' + manualActivity.links[0].snapshotId);
+  assert.equal(manualSnapshot.body.blocks.some(block => block.type === 'paragraph' && block.text.includes('信息不足')), true);
+  assert.deepEqual(forceFlags.filter(flag => flag.path === '/unknown-manual').map(flag => flag.forceArticle), [false, true]);
+
+  const loginId = crypto.randomUUID();
+  await sendMessage(env, { id: loginId, text: '登录页面 https://login.qatopic.dev/login-page' });
+  let loginActivity = await settle(loginId, link => link.status === 'failed');
+  assert.equal(loginActivity.links[0].errorCode, 'login_required');
+  assert.equal(loginActivity.links[0].reason, '页面要求登录，未保存。');
+  assert.equal(loginActivity.links[0].canRetry, true);
+  const manualLogin = await api(env, `/api/messages/${loginId}/archive`, {
+    method: 'POST', json: { revision: loginActivity.revision, linkIndex: 0 }
+  });
+  assert.equal(manualLogin.status, 200);
+  loginActivity = await settle(loginId, link => link.status === 'failed');
+  assert.equal(loginActivity.links[0].errorCode, 'login_required');
+  assert.deepEqual(forceFlags.filter(flag => flag.path === '/login-page').map(flag => flag.forceArticle), [false, true]);
+  await archive.close();
+});
+
+test('归档恢复：缺图快照未存全可重试，新快照不覆盖旧副本，重复失败仍保留旧副本', async t => {
+  const vaultDir = await tempDir(t, 'shiji-archive-history-');
+  const vault = await openVault(vaultDir);
+  const articleCalls = { '/partial-a': 0, '/partial-c': 0 };
+  const imageCalls = new Map();
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: async url => {
+      const pathname = new URL(url).pathname;
+      articleCalls[pathname]++;
+      if (pathname === '/partial-c' && articleCalls[pathname] === 2) {
+        throw Object.assign(new Error('http'), { code: 'http_503' });
+      }
+      const title = pathname === '/partial-a'
+        ? (articleCalls[pathname] === 1 ? '第一次标题' : '第二次标题')
+        : (articleCalls[pathname] === 1 ? '缺图初稿' : '补全标题');
+      return fakeArticle({
+        title,
+        sourceUrl: displayUrl(url),
+        images: [
+          { alt: '好图', src: 'https://blog.qatopic.dev/good.png', caption: '图注：好图' },
+          { alt: '坏图', src: `https://blog.qatopic.dev/bad-${pathname === '/partial-a' ? 'a' : 'c'}.png`, caption: '图注：坏图' }
+        ],
+        omittedImages: 0,
+        blocks: [
+          { type: 'paragraph', text: '这是一篇带有配图的合成正文，足够长来通过检查并测试缺图恢复与历史副本保留。' },
+          { type: 'image', imageIndex: 0 },
+          { type: 'image', imageIndex: 1 },
+          { type: 'heading', level: 2, text: '小标题' },
+          { type: 'quote', text: '引用内容保留。' },
+          { type: 'table', rows: [['列一', '列二'], ['值一', '值二']], headerRows: 1, caption: '表格说明' },
+          { type: 'code', text: '  const x = 1;\n\tconst y = 2;' },
+          { type: 'paragraph', text: '带链接的段落', links: [{ start: 1, end: 3, href: 'https://blog.qatopic.dev/ref' }] }
+        ]
+      });
+    },
+    fetchImage: async url => {
+      const pathname = new URL(url).pathname;
+      const count = (imageCalls.get(pathname) || 0) + 1;
+      imageCalls.set(pathname, count);
+      const badA = pathname === '/bad-a.png';
+      const badC = pathname === '/bad-c.png';
+      if ((badA && count === 1) || (badC && count === 1)) {
+        throw Object.assign(new Error('timeout'), { code: 'timeout' });
+      }
+      return { type: 'image/png', body: png, size: png.length, sha256: pngHash };
+    }
+  });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+
+  const firstId = crypto.randomUUID();
+  await sendMessage(env, { id: firstId, text: '先缺图 https://blog.qatopic.dev/partial-a' });
+  let activity = await waitForLink(env, firstId, link => link.status === 'partial');
+  assert.equal(activity.links[0].canRetry, true);
+  assert.equal(activity.links[0].missingImages, 1);
+  const oldSnapshotId = activity.links[0].snapshotId;
+  const oldSnapshot = await api(env, '/api/archives/' + oldSnapshotId);
+  assert.equal(oldSnapshot.status, 200);
+  assert.equal(oldSnapshot.body.title, '第一次标题');
+  assert.equal(oldSnapshot.body.partial, true);
+  assert.equal(oldSnapshot.body.images[0].caption, '图注：好图');
+  assert.equal(oldSnapshot.body.images[1].status, 'missing');
+  assert.equal(oldSnapshot.body.images[1].reason, 'timeout');
+  assert.equal(oldSnapshot.body.images[1].caption, '图注：坏图');
+  const retried = await api(env, `/api/messages/${firstId}/archive/retry`, {
+    method: 'POST', json: { revision: activity.revision }
+  });
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  assert.equal(retried.body.links[0].status, 'pending');
+  activity = await waitForLink(env, firstId, link => link.status === 'saved');
+  const newSnapshotId = activity.links[0].snapshotId;
+  assert.notEqual(newSnapshotId, oldSnapshotId);
+  assert.equal(activity.links[0].missingImages, 0);
+  const newSnapshot = await api(env, '/api/archives/' + newSnapshotId);
+  assert.equal(newSnapshot.status, 200);
+  assert.equal(newSnapshot.body.title, '第二次标题');
+  assert.equal(newSnapshot.body.partial, false);
+  assert.equal(newSnapshot.body.imageCount, 2);
+  assert.equal(newSnapshot.body.images[1].status, 'saved');
+  assert.equal(newSnapshot.body.images[1].caption, '图注：坏图');
+  assert.equal((await api(env, newSnapshot.body.images[1].url)).status, 200);
+  const preserved = await api(env, '/api/archives/' + oldSnapshotId);
+  assert.equal(preserved.status, 200, '重试生成新副本后旧副本仍可读');
+  assert.equal(preserved.body.title, '第一次标题');
+  assert.equal(preserved.body.partial, true);
+  assert.equal((await api(env, oldSnapshot.body.images[0].url)).status, 200);
+  const both = await readdir(path.join(vaultDir, 'archives', 'snapshots'));
+  assert.ok(both.includes(oldSnapshotId) && both.includes(newSnapshotId));
+  assert.equal(articleCalls['/partial-a'], 2);
+  // 保存完整后再次重试不会重新抓取。
+  await api(env, `/api/messages/${firstId}/archive/retry`, {
+    method: 'POST', json: { revision: activity.revision }
+  });
+  await sleep(30);
+  assert.equal(articleCalls['/partial-a'], 2);
+
+  // 缺图重试遇到新失败：保留上一次副本与重试入口，恢复后再次发布新快照。
+  const secondId = crypto.randomUUID();
+  await sendMessage(env, { id: secondId, text: '重试失败也保留 https://blog.qatopic.dev/partial-c' });
+  let secondActivity = await waitForLink(env, secondId, link => link.status === 'partial');
+  const previousSnapshotId = secondActivity.links[0].snapshotId;
+  assert.equal(secondActivity.links[0].canRetry, true);
+  await api(env, `/api/messages/${secondId}/archive/retry`, {
+    method: 'POST', json: { revision: secondActivity.revision }
+  });
+  secondActivity = await waitForLink(env, secondId, link => link.status === 'failed');
+  assert.equal(secondActivity.links[0].errorCode, 'http_503');
+  assert.equal(secondActivity.links[0].previousSnapshotId, previousSnapshotId);
+  assert.equal(secondActivity.links[0].canRetry, true);
+  const previous = await api(env, '/api/archives/' + previousSnapshotId);
+  assert.equal(previous.status, 200);
+  assert.equal(previous.body.title, '缺图初稿');
+  assert.equal(previous.body.partial, true);
+  const retriedAgain = await api(env, `/api/messages/${secondId}/archive/retry`, {
+    method: 'POST', json: { revision: secondActivity.revision }
+  });
+  assert.equal(retriedAgain.status, 200);
+  secondActivity = await waitForLink(env, secondId, link => link.status === 'saved');
+  assert.notEqual(secondActivity.links[0].snapshotId, previousSnapshotId);
+  const finalSnapshot = await api(env, '/api/archives/' + secondActivity.links[0].snapshotId);
+  assert.equal(finalSnapshot.body.title, '补全标题');
+  assert.equal(finalSnapshot.body.partial, false);
+  assert.equal(finalSnapshot.body.imageCount, 2);
+  assert.equal((await api(env, '/api/archives/' + previousSnapshotId)).status, 200);
+  assert.equal(articleCalls['/partial-c'], 3);
+  await archive.close();
 });
 
 test('本机服务：Vault 模式注入归档能力与私有目录，SQLite 模式不受影响，队列故障仍可记事', async t => {

@@ -27,6 +27,7 @@ const ROOT_FILES = [
   "vault.mjs",
   "vault-format.mjs",
   "archive.mjs",
+  "archive-classify.mjs",
   "archive-links.mjs",
   "archive-policy.mjs",
   "archive-extract.mjs",

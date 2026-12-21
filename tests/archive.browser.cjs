@@ -10,8 +10,8 @@ const { chromium } = require("playwright");
 const { runCleanups, stopService } = require("./helpers/browser-cleanup.cjs");
 const { createServiceEnv } = require("./helpers/service-env.cjs");
 
-// 002-A 第一包浏览器自检：Vault 模式下每条消息的服务器副本面板、本地正文、
-// 断站读取、原链接与附言搜索、失败重试入口、只留网址指令。
+// 002-A 第一包浏览器自检：Vault 模式下按页面性质显示书签、正文、未存全、
+// 待判断与失败；本地正文保留代码缩进、表格、引用、安全链接和图注；断站可读。
 const project = path.resolve(__dirname, "..");
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=",
@@ -19,6 +19,9 @@ const png = Buffer.from(
 );
 const pngHash = createHash("sha256").update(png).digest("hex");
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const richCode = "    function demo(a, b) {\n\treturn a + b;\n    }";
+const richParagraph = "参考 文档 和后续说明。";
+const richLinkStart = richParagraph.indexOf("文档");
 
 let browser;
 let server;
@@ -53,25 +56,75 @@ async function seedArchiveVault(directory) {
     vault: vaultApi,
     vaultRoot: vaultApi.rootPath(),
     fetchArticle: async requestUrl => {
-      if (requestUrl.includes("/flaky")) {
+      const pathname = new URL(requestUrl).pathname;
+      if (pathname === "/flaky") {
         flakyCalls++;
         throw Object.assign(new Error("http"), { code: "http_503" });
+      }
+      if (pathname === "/home") {
+        return {
+          kind: "bookmark",
+          title: "合成博客首页",
+          description: "一个用于验收书签的合成站点首页",
+          siteName: "合成站",
+          sourceUrl: "https://blog.qatopic.dev/home"
+        };
+      }
+      if (pathname === "/unknown") {
+        return {
+          kind: "uncertain",
+          reasonCode: "classification_conflict",
+          title: "未知页面",
+          sourceUrl: "https://blog.qatopic.dev/unknown"
+        };
+      }
+      if (pathname === "/partial") {
+        return {
+          title: "缺配图文章",
+          siteName: "合成站",
+          author: "合成作者",
+          sourceUrl: "https://blog.qatopic.dev/partial",
+          blocks: [
+            { type: "heading", level: 1, text: "缺配图文章" },
+            { type: "paragraph", text: "这篇文章包含一张保存成功的配图和一张暂时超时的配图，用来验证未存全提示与重试入口。" },
+            { type: "image", imageIndex: 0 },
+            { type: "image", imageIndex: 1 }
+          ],
+          images: [
+            { alt: "正常配图", src: "https://blog.qatopic.dev/ok.png", caption: "正常图注" },
+            { alt: "超时配图", src: "https://blog.qatopic.dev/bad.png", caption: "超时图注" }
+          ],
+          omittedImages: 0
+        };
       }
       return {
         title: "合成文章标题",
         siteName: "合成站",
+        author: "合成作者",
+        publishedAt: "2025-03-01T10:00:00Z",
         sourceUrl: "https://blog.qatopic.dev/saved",
         blocks: [
           { type: "heading", level: 1, text: "合成文章标题" },
           { type: "paragraph", text: "第一段合成正文，用来验证断开原站后仍可在电脑打开本地副本。" },
+          { type: "paragraph", text: richParagraph, links: [{ start: richLinkStart, end: richLinkStart + 2, href: "https://blog.qatopic.dev/docs" }] },
+          { type: "quote", text: "引用段落保留原意。" },
+          { type: "list", text: "第一步先确认问题。", ordered: true },
+          { type: "code", text: richCode },
+          { type: "code", text: richCode },
+          { type: "table", rows: [["概念", "说明"], ["组件", "界面单元"]], headerRows: 1, caption: "表：概念速查" },
           { type: "image", imageIndex: 0 },
           { type: "paragraph", text: "第二段正文结尾。" }
         ],
-        images: [{ alt: "合成配图", src: "https://blog.qatopic.dev/pic.png" }],
+        images: [{ alt: "合成配图", src: "https://blog.qatopic.dev/pic.png", caption: "合成图注：结构" }],
         omittedImages: 0
       };
     },
-    fetchImage: async () => ({ type: "image/png", body: png, size: png.length, sha256: pngHash })
+    fetchImage: async imageUrl => {
+      if (imageUrl.includes("/bad.png")) {
+        throw Object.assign(new Error("timeout"), { code: "timeout" });
+      }
+      return { type: "image/png", body: png, size: png.length, sha256: pngHash };
+    }
   });
   const env = { JOURNAL: vaultApi, ARCHIVE: archive.capability };
   async function postSeeded(text) {
@@ -85,23 +138,41 @@ async function seedArchiveVault(directory) {
   }
   const savedText = "以后复盘用 https://blog.qatopic.dev/saved?token=secret#frag";
   const failedText = "抓取失败 https://blog.qatopic.dev/flaky";
+  const bookmarkText = "只留网址 https://blog.qatopic.dev/home";
+  const uncertainText = "待判断 https://blog.qatopic.dev/unknown";
+  const partialText = "未存全 https://blog.qatopic.dev/partial";
   const saved = await postSeeded(savedText);
   const failed = await postSeeded(failedText);
-  let savedStatus = "";
-  let failedStatus = "";
+  const bookmark = await postSeeded(bookmarkText);
+  const uncertain = await postSeeded(uncertainText);
+  const partial = await postSeeded(partialText);
+  const expected = new Map([
+    [saved.message.id, "saved"],
+    [failed.message.id, "failed"],
+    [bookmark.message.id, "bookmark"],
+    [uncertain.message.id, "uncertain"],
+    [partial.message.id, "partial"]
+  ]);
   for (let attempt = 0; attempt < 200; attempt++) {
-    const savedActivity = await archive.capability.activity({ scope: "local-owner", messageId: saved.message.id });
-    const failedActivity = await archive.capability.activity({ scope: "local-owner", messageId: failed.message.id });
-    savedStatus = savedActivity.activity?.links?.[0]?.status || "";
-    failedStatus = failedActivity.activity?.links?.[0]?.status || "";
-    if (savedStatus === "saved" && failedStatus === "failed") break;
+    let settled = true;
+    for (const [id, status] of expected) {
+      const row = await archive.capability.activity({ scope: "local-owner", messageId: id });
+      if (row.activity?.links?.[0]?.status !== status) { settled = false; break; }
+    }
+    if (settled) break;
     await sleep(20);
   }
-  assert.equal(savedStatus, "saved");
-  assert.equal(failedStatus, "failed");
+  for (const [id, status] of expected) {
+    const row = await archive.capability.activity({ scope: "local-owner", messageId: id });
+    assert.equal(row.activity?.links?.[0]?.status, status, "seed status " + status);
+  }
   assert.equal(flakyCalls, 1);
   await archive.close();
-  return { savedText, failedText, savedId: saved.message.id, failedId: failed.message.id };
+  return {
+    savedText, failedText, bookmarkText, uncertainText, partialText,
+    savedId: saved.message.id, failedId: failed.message.id,
+    bookmarkId: bookmark.message.id, uncertainId: uncertain.message.id, partialId: partial.message.id
+  };
 }
 
 before(async () => {
@@ -149,7 +220,7 @@ async function noHorizontalScroll(page) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
 }
 
-test("002-A Vault 归档：原话与原链接、服务器副本本地打开、搜索找回、失败重试入口与只留网址", async t => {
+test("002-A Vault 归档：书签、正文结构化副本、搜索找回、失败、待判断与未存全入口", async t => {
   const { page, requests } = await mobilePage(t);
   const originalLink = "https://blog.qatopic.dev/saved?token=secret#frag";
   const savedArticle = articleWith(page, seeded.savedText);
@@ -164,13 +235,27 @@ test("002-A Vault 归档：原话与原链接、服务器副本本地打开、�
 
   await savedPanel.getByRole("link", { name: "打开本地正文" }).tap();
   await page.locator(".archive-snapshot-title").filter({ hasText: "合成文章标题" }).waitFor();
-  assert.match(await page.locator(".archive-snapshot-meta").textContent(), /服务器副本 · 保存于/);
-  assert.equal(await page.locator(".archive-snapshot-body .archive-block").filter({ hasText: "第一段合成正文" }).count(), 1);
+  const meta = await page.locator(".archive-snapshot-meta").textContent();
+  assert.match(meta, /服务器副本 · 保存于/);
+  assert.match(meta, /作者：合成作者/);
+  assert.match(meta, /发布：2025-03-01T10:00:00Z/);
+  assert.equal(await page.locator(".archive-snapshot-body .archive-block-heading").filter({ hasText: "合成文章标题" }).count(), 1);
+  const inlineLink = page.locator(".archive-inline-link", { hasText: "文档" });
+  assert.equal(await inlineLink.getAttribute("href"), "https://blog.qatopic.dev/docs");
+  assert.equal(await inlineLink.getAttribute("target"), "_blank");
+  assert.match(await inlineLink.getAttribute("rel"), /noopener/);
+  assert.equal(await page.locator(".archive-block-quote").textContent(), "引用段落保留原意。");
+  assert.equal(await page.locator("ol.archive-block-list li").textContent(), "第一步先确认问题。");
+  assert.deepEqual(await page.locator(".archive-block-code code").allTextContents(), [richCode, richCode]);
+  assert.equal(await page.locator(".archive-table caption").textContent(), "表：概念速查");
+  assert.deepEqual(await page.locator(".archive-table th").allTextContents(), ["概念", "说明"]);
+  assert.deepEqual(await page.locator(".archive-table td").allTextContents(), ["组件", "界面单元"]);
   const image = page.locator(".archive-figure img");
   await image.waitFor();
   const src = await image.getAttribute("src");
   assert.equal(new URL(src).origin, new URL(page.url()).origin);
   assert.match(new URL(src).pathname, /^\/api\/archives\/[0-9a-f-]+\/images\/0$/);
+  assert.equal(await page.locator(".archive-figcaption").textContent(), "合成图注：结构");
   const imageResponse = await page.request.get(new URL(src, page.url()).href);
   assert.ok(imageResponse.ok());
   assert.deepEqual(await imageResponse.body(), png);
@@ -198,15 +283,44 @@ test("002-A Vault 归档：原话与原链接、服务器副本本地打开、�
   assert.equal(await failedPanel.getByRole("button", { name: "重试", exact: true }).count(), 1);
   assert.equal(await failedPanel.getByRole("link", { name: "打开本地正文" }).count(), 0);
 
-  // 新发送「只留网址」：不联网，保留原话并提供主动转存入口。
-  await page.getByRole("textbox", { name: "消息内容" }).fill("只留网址 https://blog.qatopic.dev/optout?x=1");
-  await page.getByRole("button", { name: "发送", exact: true }).tap();
-  const optArticle = articleWith(page, "只留网址 https://blog.qatopic.dev/optout?x=1");
-  await optArticle.waitFor();
-  const optPanel = optArticle.locator(".message-archive");
-  await optPanel.locator(".archive-state-opted_out").waitFor();
-  assert.match(await optPanel.locator(".archive-state").textContent(), /仅保留网址/);
-  assert.equal(await optPanel.getByRole("button", { name: "转存正文", exact: true }).count(), 1);
+  // 带「只留网址」附言的首页仍按页面性质显示已收藏，不展示正文入口或转存按钮。
+  const bookmarkArticle = articleWith(page, seeded.bookmarkText);
+  await bookmarkArticle.waitFor();
+  const bookmarkPanel = bookmarkArticle.locator(".message-archive");
+  await bookmarkPanel.locator(".archive-state-bookmark").waitFor();
+  assert.equal(await bookmarkPanel.locator(".archive-state").textContent(), "已收藏");
+  assert.equal(await bookmarkPanel.locator(".archive-bookmark-title").textContent(), "合成博客首页");
+  assert.equal(await bookmarkPanel.locator(".archive-bookmark-desc").textContent(), "一个用于验收书签的合成站点首页");
+  assert.equal(await bookmarkPanel.getByRole("link", { name: "打开本地正文" }).count(), 0);
+  assert.equal(await bookmarkPanel.getByRole("button", { name: "转存正文", exact: true }).count(), 0);
+  assert.equal(await bookmarkPanel.getByRole("button", { name: "重新判断", exact: true }).count(), 0);
+
+  // 暂不确定：保留链接与原因，可手动转存或重新判断。
+  const uncertainArticle = articleWith(page, seeded.uncertainText);
+  await uncertainArticle.waitFor();
+  const uncertainPanel = uncertainArticle.locator(".message-archive");
+  await uncertainPanel.locator(".archive-state-uncertain").waitFor();
+  const uncertainText = await uncertainPanel.locator(".archive-state").textContent();
+  assert.match(uncertainText, /待判断：尚未存正文/);
+  assert.match(uncertainText, /页面特征不一致/);
+  assert.equal(await uncertainPanel.getByRole("button", { name: "转存正文", exact: true }).count(), 1);
+  assert.equal(await uncertainPanel.getByRole("button", { name: "重新判断", exact: true }).count(), 1);
+  assert.equal(await uncertainPanel.getByRole("link", { name: "打开本地正文" }).count(), 0);
+
+  // 未存全：可打开部分副本，缺图与图注标明，并提供重试入口。
+  const partialArticle = articleWith(page, seeded.partialText);
+  await partialArticle.waitFor();
+  const partialPanel = partialArticle.locator(".message-archive");
+  await partialPanel.locator(".archive-state-partial").waitFor();
+  const partialState = await partialPanel.locator(".archive-state").textContent();
+  assert.match(partialState, /未存全/);
+  assert.match(partialState, /缺少 1 张配图/);
+  assert.equal(await partialPanel.getByRole("button", { name: "重试", exact: true }).count(), 1);
+  await partialPanel.getByRole("link", { name: "打开本地正文" }).tap();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "缺配图文章" }).waitFor();
+  assert.match(await page.locator(".archive-snapshot-warning").textContent(), /未存全，缺少 1 张配图/);
+  assert.equal(await page.locator(".archive-figcaption").first().textContent(), "正常图注");
+  assert.match(await page.locator(".archive-missing-image").textContent(), /配图未存全：超时图注/);
 
   for (const requestUrl of requests) {
     assert.ok(requestUrl.startsWith(url), "不应请求外部资源：" + requestUrl);
