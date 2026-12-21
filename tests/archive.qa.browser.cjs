@@ -14,14 +14,12 @@ const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=",
   "base64"
 );
+const TUTORIAL_CODE = "    function demo(a, b) {\n\treturn a + b;\n    }";
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 let browser;
 let rootDir;
-let vaultDir;
-let callsFile;
-let historyId;
-let mockServer;
+let openVaultModule;
 
 async function waitForReady(child, stderrRef, timeout = 15000) {
   return new Promise((resolve, reject) => {
@@ -39,9 +37,24 @@ async function waitForReady(child, stderrRef, timeout = 15000) {
   });
 }
 
-async function startHarness(t, vault, mode, tag) {
+async function newCallsFile(tag) {
+  const file = path.join(rootDir, `calls-${tag}-${crypto.randomUUID()}.jsonl`);
+  await writeFile(file, "", "utf8");
+  return file;
+}
+
+async function readCalls(file) {
+  const text = await readFile(file, "utf8");
+  return text.split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line));
+}
+
+function countCalls(calls, kind, url) {
+  return calls.filter(call => call.kind === kind && call.url === url).length;
+}
+
+async function startHarness(t, vaultDir, mode, callsFile, tag) {
   const stderrRef = { value: "" };
-  const child = spawn(process.execPath, [path.join(project, "tests", "helpers", "archive-qa-server.mjs"), vault, mode], {
+  const child = spawn(process.execPath, [path.join(project, "tests", "helpers", "archive-qa-server.mjs"), vaultDir, mode], {
     cwd: project,
     env: createServiceEnv({ QA_CALLS_FILE: callsFile }),
     stdio: ["ignore", "pipe", "pipe"]
@@ -61,6 +74,22 @@ async function startLocalSQLite(t, dataDir) {
   const base = await waitForReady(child, stderrRef);
   t.after(() => stopService(child, "archive.qa.browser sqlite").catch(() => {}));
   return { child, base, stderr: stderrRef };
+}
+
+async function newVault(t, { historyText = "" } = {}) {
+  const dir = await mkdtemp(path.join(rootDir, "vault-"));
+  const vault = await openVaultModule(dir);
+  let historyId = null;
+  if (historyText) {
+    historyId = crypto.randomUUID();
+    await vault.saveMessage({
+      id: historyId, text: historyText, category: "随记", parentId: null,
+      chapterId: null, attachments: [], images: []
+    });
+    // 模拟升级前/外部写入的历史笔记：不留下新的提交标记。
+    await vault.consumeArchiveOutbox(historyId);
+  }
+  return { dir, vault, historyId };
 }
 
 async function openPage(t, base, { width, height, mobile }) {
@@ -102,15 +131,6 @@ async function sendText(page, text) {
   return { id: payload.message.id, payload, article };
 }
 
-async function readCalls() {
-  const text = await readFile(callsFile, "utf8");
-  return text.split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line));
-}
-
-function countCalls(calls, kind, url) {
-  return calls.filter(call => call.kind === kind && call.url === url).length;
-}
-
 async function noHorizontalScroll(page) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
 }
@@ -120,12 +140,7 @@ async function backToChat(page) {
   await page.getByRole("textbox", { name: "消息内容" }).waitFor();
 }
 
-async function openSnapshotFromRow(page, row) {
-  await row.getByRole("link", { name: "打开本地正文" }).click();
-  await page.locator(".archive-snapshot-body").waitFor();
-}
-
-async function assertLocalImage(page, base) {
+async function assertLocalImage(page, base, expectedCaption = "") {
   const img = page.locator(".archive-figure img").first();
   await img.waitFor();
   const src = await img.getAttribute("src");
@@ -141,29 +156,23 @@ async function assertLocalImage(page, base) {
   const imageResponse = await page.request.get(resolved.href);
   assert.ok(imageResponse.ok());
   assert.deepEqual(await imageResponse.body(), png);
+  if (expectedCaption) {
+    assert.equal(await page.locator(".archive-figcaption").first().textContent(), expectedCaption);
+  }
   return resolved.href;
+}
+
+function snapshotIdFromHref(href) {
+  return new URLSearchParams(href.slice(href.indexOf("?") + 1)).get("id");
+}
+
+async function waitRowState(row, state, options = {}) {
+  await row.locator(`.archive-state-${state}`).waitFor(options);
 }
 
 before(async () => {
   rootDir = await mkdtemp(path.join(tmpdir(), "shiji-archive-qa-browser-"));
-  vaultDir = path.join(rootDir, "vault");
-  await mkdir(vaultDir, { recursive: true });
-  callsFile = path.join(rootDir, "calls.jsonl");
-  await writeFile(callsFile, "", "utf8");
-  const { openVault } = await import(pathToFileURL(path.join(project, "vault.mjs")).href);
-  const vault = await openVault(vaultDir);
-  historyId = crypto.randomUUID();
-  await vault.saveMessage({
-    id: historyId,
-    text: "历史笔记 https://blog.qatopic.dev/saved?from=history",
-    category: "随记",
-    parentId: null,
-    chapterId: null,
-    attachments: [],
-    images: []
-  });
-  // 模拟升级前/外部写入的历史笔记：没有新的提交标记。
-  await vault.consumeArchiveOutbox(historyId);
+  ({ openVault: openVaultModule } = await import(pathToFileURL(path.join(project, "vault.mjs")).href));
   const channel = process.env.PLAYWRIGHT_CHANNEL || (process.platform === "win32" ? "msedge" : undefined);
   const executablePath = process.env.PLAYWRIGHT_EXECUTABLE_PATH;
   browser = await chromium.launch(executablePath ? { executablePath } : { channel });
@@ -176,245 +185,402 @@ after(async () => {
   ]);
 });
 
-test("R72/R75/R79/R76 客户端：慢站回执与轮询、混合重试、手动转存、部分配图、本地正文与安全显示", async t => {
-  mockServer = await startHarness(t, vaultDir, "mock", "mock");
-  const base = mockServer.base;
+test("R79/R76 页面分类与附言无关：书签、文章结构化副本、暂不确定、手动转存/重新判断、登录失败与慢站轮询", async t => {
+  const callsFile = await newCallsFile("classify");
+  const vault = await newVault(t);
+  const server = await startHarness(t, vault.dir, "mock", callsFile, "classify");
+  const base = server.base;
   const { page, requests, activityRequests } = await openPage(t, base, { width: 390, height: 844, mobile: true });
 
-  // 慢站：发送立即成功，面板轮询约 900ms，直到 saved 后停止轮询。
-  const slowText = "慢站链接 https://blog.qatopic.dev/slow";
-  const slowStart = Date.now();
-  const slow = await sendText(page, slowText);
-  assert.ok(Date.now() - slowStart < 1200, "发送回执不应等待慢站下载");
-  const slowPanel = slow.article.locator(".message-archive");
-  await slowPanel.locator(".archive-state-pending, .archive-state-running").waitFor();
-  await slowPanel.locator(".archive-state-saved").waitFor({ timeout: 8000 });
-  assert.match(await slowPanel.locator(".archive-state").textContent(), /已保存服务器副本 · 保存于/);
-  await noHorizontalScroll(page);
-  const slowRequests = activityRequests.filter(item => item.url.includes(slow.id)).map(item => item.at);
-  assert.ok(slowRequests.length >= 2, "应在 pending/running 期间多次轮询: " + JSON.stringify(slowRequests));
-  for (let index = 1; index < slowRequests.length; index++) {
-    const gap = slowRequests[index] - slowRequests[index - 1];
-    assert.ok(gap >= 550 && gap <= 1900, "轮询间隔应约为 900ms，实际 " + gap);
-  }
-  const settledCount = activityRequests.filter(item => item.url.includes(slow.id)).length;
-  await sleep(1400);
-  assert.equal(activityRequests.filter(item => item.url.includes(slow.id)).length, settledCount, "saved 后不应继续轮询");
-
-  // 混合多链接：失败行可重试，成功副本保留且不被重新抓取。
-  const mixedText = "混合 https://blog.qatopic.dev/good2 和 https://blog.qatopic.dev/flaky";
-  const mixedStartCalls = await readCalls();
-  assert.equal(countCalls(mixedStartCalls, "article", "https://blog.qatopic.dev/good2"), 0);
-  assert.equal(countCalls(mixedStartCalls, "article", "https://blog.qatopic.dev/flaky"), 0);
+  // 同一消息混发首页与教程，附言带「别打开」「只留网址」也不影响按页面分类。
+  const homeUrl = "https://site.qatopic.dev/";
+  const guideRaw = "https://tutorial.qatopic.dev/learn/guide?from=share#top";
+  const mixedText = `别打开 ${homeUrl} 只留网址 ${guideRaw}`;
   const mixed = await sendText(page, mixedText);
-  const mixedPanel = mixed.article.locator(".message-archive");
-  const goodRow = mixedPanel.locator(".archive-link").filter({ hasText: "https://blog.qatopic.dev/good2" });
-  const flakyRow = mixedPanel.locator(".archive-link").filter({ hasText: "https://blog.qatopic.dev/flaky" });
-  await goodRow.locator(".archive-state-saved").waitFor();
-  await flakyRow.locator(".archive-state-failed").waitFor();
-  assert.match(await flakyRow.locator(".archive-state").textContent(), /未保存服务器副本：网站返回错误（HTTP 503）。/);
-  assert.equal(await flakyRow.getByRole("button", { name: "重试", exact: true }).count(), 1);
-  assert.equal(await goodRow.getByRole("button", { name: "重试", exact: true }).count(), 0);
-  const goodHrefBefore = await goodRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
-  const callsAfterFail = await readCalls();
-  assert.equal(countCalls(callsAfterFail, "article", "https://blog.qatopic.dev/good2"), 1);
-  assert.equal(countCalls(callsAfterFail, "article", "https://blog.qatopic.dev/flaky"), 1);
-  await flakyRow.getByRole("button", { name: "重试", exact: true }).click();
-  await flakyRow.locator(".archive-state-saved").waitFor({ timeout: 8000 });
-  assert.equal(await goodRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href"), goodHrefBefore, "成功链接的副本不应改变");
-  const callsAfterRetry = await readCalls();
-  assert.equal(countCalls(callsAfterRetry, "article", "https://blog.qatopic.dev/good2"), 1, "成功链接不应被重新抓取");
-  assert.equal(countCalls(callsAfterRetry, "article", "https://blog.qatopic.dev/flaky"), 2, "只应重试失败链接");
-  await openSnapshotFromRow(page, flakyRow);
-  await page.locator(".archive-snapshot-title").filter({ hasText: "重试成功文章" }).waitFor();
-  assert.match(await page.locator(".archive-snapshot-meta").textContent(), /服务器副本 · 保存于/);
+  const panel = mixed.article.locator(".message-archive");
+  const bookmarkRow = panel.locator(".archive-link").filter({ hasText: homeUrl });
+  const articleRow = panel.locator(".archive-link").filter({ hasText: guideRaw });
+  await waitRowState(bookmarkRow, "bookmark");
+  await waitRowState(articleRow, "saved");
+  assert.equal(await bookmarkRow.locator(".archive-state").textContent(), "已收藏");
+  assert.equal(await bookmarkRow.locator(".archive-bookmark-title").textContent(), "QA 合成站");
+  assert.match(await bookmarkRow.locator(".archive-bookmark-desc").textContent(), /合成网站首页/);
+  assert.equal(await bookmarkRow.getByRole("link", { name: "打开本地正文" }).count(), 0);
+  assert.equal(await bookmarkRow.getByRole("button", { name: "转存正文", exact: true }).count(), 0);
+  assert.equal(await bookmarkRow.getByRole("button", { name: "重新判断", exact: true }).count(), 0);
+  assert.match(await articleRow.locator(".archive-state").textContent(), /已保存服务器副本 · 保存于/);
+  assert.equal(await mixed.article.getByRole("link", { name: homeUrl, exact: true }).getAttribute("href"), homeUrl);
+  assert.equal(await mixed.article.getByRole("link", { name: guideRaw, exact: true }).getAttribute("href"), guideRaw);
+  assert.match(await mixed.article.locator(".meta time").getAttribute("datetime"), /^\d{4}-\d{2}-\d{2}T/);
+  await noHorizontalScroll(page);
+  let calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", homeUrl), 1);
+  assert.equal(countCalls(calls, "article", guideRaw), 1);
+  assert.equal(countCalls(calls, "image", "https://tutorial.qatopic.dev/img/real.png"), 1);
+  assert.equal(calls.some(call => call.url.includes("logo.png")), false, "书签不得请求配图");
+
+  // 打开本地正文：结构化内容、安全链接、本地配图与元数据。
+  await articleRow.getByRole("link", { name: "打开本地正文" }).click();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "合成教程：从零开始" }).waitFor();
+  const meta = await page.locator(".archive-snapshot-meta").textContent();
+  assert.match(meta, /服务器副本 · 保存于/);
+  assert.match(meta, /作者：合成作者/);
+  assert.match(meta, /发布：2025-05-01T08:00:00Z/);
+  assert.equal(await page.locator(".archive-snapshot-source").textContent(), "https://tutorial.qatopic.dev/learn/guide");
+  assert.equal(await page.locator(".archive-block-quote").textContent(), "界面是状态的函数。");
+  const codes = await page.locator(".archive-block-code code").allTextContents();
+  assert.deepEqual(codes, [TUTORIAL_CODE, TUTORIAL_CODE]);
+  assert.equal(await page.locator(".archive-block-code").first().evaluate(el => getComputedStyle(el).whiteSpace), "pre");
+  assert.equal(await page.locator(".archive-table caption").textContent(), "表：概念速查");
+  assert.deepEqual(await page.locator(".archive-table th").allTextContents(), ["概念", "说明"]);
+  assert.deepEqual(await page.locator(".archive-table td").allTextContents(), ["组件", "可复用的界面单元", "状态", "随交互变化的数据"]);
+  const inlineLinks = page.locator(".archive-inline-link");
+  assert.equal(await inlineLinks.count(), 1);
+  assert.equal(await inlineLinks.first().textContent(), "下一步教程");
+  assert.equal(await inlineLinks.first().getAttribute("href"), "https://tutorial.qatopic.dev/learn/next");
+  assert.equal(await inlineLinks.first().getAttribute("target"), "_blank");
+  assert.match(await inlineLinks.first().getAttribute("rel"), /noopener/);
+  const bodyText = await page.locator(".archive-snapshot-body").textContent();
+  assert.ok(bodyText.includes("不安全链接") && bodyText.includes("带凭据链接"));
+  await assertLocalImage(page, base, "图注：组件树结构");
   await noHorizontalScroll(page);
   await backToChat(page);
   await mixed.article.waitFor();
 
-  // 部分配图：缺图与超出上限标注；图片只读本地副本。
-  const partialText = "配图 https://blog.qatopic.dev/partial";
-  const partial = await sendText(page, partialText);
-  const partialPanel = partial.article.locator(".message-archive");
-  await partialPanel.locator(".archive-state-partial").waitFor({ timeout: 8000 });
-  assert.match(await partialPanel.locator(".archive-state").textContent(), /配图不全，缺 2 张/);
-  await partialPanel.getByRole("link", { name: "打开本地正文" }).click();
-  await page.locator(".archive-snapshot-title").filter({ hasText: "部分配图文章" }).waitFor();
-  assert.equal(await page.locator(".archive-snapshot-warning").textContent(), "配图不全，缺少 2 张。");
-  await assertLocalImage(page, base);
-  const missingText = await page.locator(".archive-missing-image").allTextContents();
-  assert.ok(missingText.some(text => text.includes("配图缺失") && text.includes("缺失配图") && text.includes("HTTP 404")), JSON.stringify(missingText));
-  assert.ok(missingText.some(text => text.includes("另有 1 张配图超过保存上限，未保存。")), JSON.stringify(missingText));
-  await noHorizontalScroll(page);
+  // 目录与工具入口按页面为书签，即使附言是「只保存，不分析」或问句。
+  const directoryRaw = "https://blog.qatopic.dev/blog/";
+  const directory = await sendText(page, "只保存，不分析 " + directoryRaw);
+  const directoryPanel = directory.article.locator(".message-archive");
+  await waitRowState(directoryPanel.locator(".archive-link").first(), "bookmark");
+  assert.equal(await directoryPanel.locator(".archive-bookmark-title").textContent(), "全部文章 - QA 博客");
+  assert.equal(await directoryPanel.getByRole("button", { name: "转存正文", exact: true }).count(), 0);
+  const toolUrl = "https://tools.qatopic.dev/tools/json";
+  const tool = await sendText(page, "要不要打开 " + toolUrl);
+  const toolPanel = tool.article.locator(".message-archive");
+  await waitRowState(toolPanel.locator(".archive-link").first(), "bookmark");
+  assert.equal(await toolPanel.locator(".archive-bookmark-title").textContent(), "JSON 工具 - QA");
+  assert.match(await toolPanel.locator(".archive-bookmark-desc").textContent(), /JSON 格式化/);
+  calls = await readCalls(callsFile);
+  assert.equal(calls.some(call => call.url.includes("logo.png")), false);
+
+  // 暂不确定：保留链接与原因，可重新判断或手动转存。
+  const unknownUrl = "https://note.qatopic.dev/unknown";
+  const unknown = await sendText(page, unknownUrl);
+  const unknownRow = unknown.article.locator(".archive-link").first();
+  await waitRowState(unknownRow, "uncertain");
+  assert.match(await unknownRow.locator(".archive-state").textContent(), /待判断：尚未存正文/);
+  assert.equal(await unknownRow.getByRole("button", { name: "转存正文", exact: true }).count(), 1);
+  assert.equal(await unknownRow.getByRole("button", { name: "重新判断", exact: true }).count(), 1);
+  assert.equal(await unknownRow.getByRole("link", { name: "打开本地正文" }).count(), 0);
+
+  const rejudgeRaw = "https://note.qatopic.dev/unknown-rejudge";
+  const rejudge = await sendText(page, "只留网址 " + rejudgeRaw);
+  const rejudgeRow = rejudge.article.locator(".archive-link").first();
+  await waitRowState(rejudgeRow, "uncertain");
+  const rejudgeResponse = page.waitForResponse(item => item.url().includes("/archive/rejudge"));
+  await rejudgeRow.getByRole("button", { name: "重新判断", exact: true }).click();
+  await rejudgeResponse;
+  await waitRowState(rejudgeRow, "saved", { timeout: 8000 });
+  await rejudgeRow.getByRole("link", { name: "打开本地正文" }).click();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "重新判断后的文章" }).waitFor();
+  await assertLocalImage(page, base, "重新判断图注");
   await backToChat(page);
 
-  // 只留网址：不联网、保留原链接，可手动转存。
-  const optText = "只留网址 https://blog.qatopic.dev/good2?opt=1";
-  const optRaw = "https://blog.qatopic.dev/good2?opt=1";
-  const opt = await sendText(page, optText);
-  const optPanel = opt.article.locator(".message-archive");
-  await optPanel.locator(".archive-state-opted_out").waitFor();
-  assert.match(await optPanel.locator(".archive-state").textContent(), /仅保留网址：按你的要求未联网转存/);
-  const originalAnchor = opt.article.getByRole("link", { name: optRaw, exact: true });
-  assert.equal(await originalAnchor.getAttribute("href"), optRaw);
-  assert.match(await opt.article.locator(".meta time").getAttribute("datetime"), /^\d{4}-\d{2}-\d{2}T/);
-  const callsOptBefore = await readCalls();
-  assert.equal(countCalls(callsOptBefore, "article", optRaw), 0, "只留网址不得联网");
-  assert.equal(await optPanel.getByRole("button", { name: "转存正文", exact: true }).count(), 1);
-  await optPanel.getByRole("button", { name: "转存正文", exact: true }).click();
-  await optPanel.locator(".archive-state-saved").waitFor({ timeout: 8000 });
-  const callsOptAfter = await readCalls();
-  assert.equal(countCalls(callsOptAfter, "article", optRaw), 1);
-  await openSnapshotFromRow(page, optPanel.locator(".archive-link").first());
-  await page.locator(".archive-snapshot-title").filter({ hasText: "成功链接文章" }).waitFor();
+  const manualRaw = "https://note.qatopic.dev/unknown-manual";
+  const manual = await sendText(page, "别打开 " + manualRaw);
+  const manualRow = manual.article.locator(".archive-link").first();
+  await waitRowState(manualRow, "uncertain");
+  await manualRow.getByRole("button", { name: "转存正文", exact: true }).click();
+  await waitRowState(manualRow, "saved", { timeout: 8000 });
+  await manualRow.getByRole("link", { name: "打开本地正文" }).click();
+  await page.locator(".archive-snapshot-body").waitFor();
+  assert.ok((await page.locator(".archive-snapshot-body").textContent()).includes("信息不足"));
   await backToChat(page);
+  calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", rejudgeRaw), 2);
+  assert.equal(countCalls(calls, "article", manualRaw), 2);
 
-  // 不明确指令：不自动抓取，可手动转存。
-  const unclearRaw = "https://blog.qatopic.dev/good2?unclear=1";
-  const unclearText = "要不要打开 " + unclearRaw;
-  const unclear = await sendText(page, unclearText);
-  const unclearPanel = unclear.article.locator(".message-archive");
-  await unclearPanel.locator(".archive-state-unclear").waitFor();
-  assert.match(await unclearPanel.locator(".archive-state").textContent(), /未自动转存：保存指令不明确，可手动转存/);
-  const callsUnclearBefore = await readCalls();
-  assert.equal(countCalls(callsUnclearBefore, "article", unclearRaw), 0);
-  assert.equal(await unclearPanel.getByRole("button", { name: "转存正文", exact: true }).count(), 1);
-  await unclearPanel.getByRole("button", { name: "转存正文", exact: true }).click();
-  await unclearPanel.locator(".archive-state-saved").waitFor({ timeout: 8000 });
-  assert.equal(countCalls(await readCalls(), "article", unclearRaw), 1);
+  // 登录页失败单独说明；重试仍失败，不冒充已保存。
+  const loginRaw = "https://login.qatopic.dev/login";
+  const login = await sendText(page, "登录 " + loginRaw);
+  const loginRow = login.article.locator(".archive-link").first();
+  await waitRowState(loginRow, "failed");
+  assert.match(await loginRow.locator(".archive-state").textContent(), /未保存服务器副本：页面要求登录，未保存。/);
+  const retryLoginResponse = page.waitForResponse(item => item.url().includes("/archive/retry"));
+  await loginRow.getByRole("button", { name: "重试", exact: true }).click();
+  await retryLoginResponse;
+  await waitRowState(loginRow, "failed", { timeout: 8000 });
+  calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", loginRaw), 2);
 
-  // 历史笔记（直接写入 Vault）：不自动抓取；显示手动转存并可成功。
-  await page.evaluate(() => { location.hash = "#chat?category=随记"; });
-  const historyText = "历史笔记 https://blog.qatopic.dev/saved?from=history";
-  const historyArticle = articleWith(page, historyText);
-  await historyArticle.waitFor();
-  const historyPanel = historyArticle.locator(".message-archive");
-  await historyPanel.locator(".archive-state-not_queued").waitFor();
-  assert.match(await historyPanel.locator(".archive-state").textContent(), /尚未转存服务器副本，可手动转存/);
-  assert.equal(countCalls(await readCalls(), "article", "https://blog.qatopic.dev/saved?from=history"), 0);
-  await historyPanel.getByRole("button", { name: "转存正文", exact: true }).click();
-  await historyPanel.locator(".archive-state-saved").waitFor({ timeout: 8000 });
-  assert.equal(countCalls(await readCalls(), "article", "https://blog.qatopic.dev/saved?from=history"), 1);
-  await openSnapshotFromRow(page, historyPanel.locator(".archive-link").first());
-  await page.locator(".archive-snapshot-title").filter({ hasText: "本地保存文章" }).waitFor();
-  await assertLocalImage(page, base);
-  await backToChat(page);
+  // 慢站：回执立即返回，约 900ms 轮询并在 saved 后停止。
+  const slowUrl = "https://slow.qatopic.dev/slow";
+  const started = Date.now();
+  const slow = await sendText(page, slowUrl);
+  assert.ok(Date.now() - started < 1200, "发送回执不应等待慢站下载");
+  const slowPanel = slow.article.locator(".message-archive");
+  await slowPanel.locator(".archive-state-pending, .archive-state-running").waitFor();
+  await slowPanel.locator(".archive-state-saved").waitFor({ timeout: 8000 });
+  const slowRequests = activityRequests.filter(item => item.url.includes(slow.id)).map(item => item.at);
+  assert.ok(slowRequests.length >= 2, "应在 pending/running 期间多次轮询");
+  for (let index = 1; index < slowRequests.length; index++) {
+    const gap = slowRequests[index] - slowRequests[index - 1];
+    assert.ok(gap >= 550 && gap <= 1900, "轮询间隔应约为 900ms，实际 " + gap);
+  }
+  const slowCount = activityRequests.filter(item => item.url.includes(slow.id)).length;
+  await sleep(1400);
+  assert.equal(activityRequests.filter(item => item.url.includes(slow.id)).length, slowCount, "saved 后不应继续轮询");
 
-  // 只保存，不分析：正常自动归档；并保留给重启/备份用例复核。
-  await page.evaluate(() => { location.hash = "#chat?category=随手聊"; });
-  const saveOnlyRaw = "https://blog.qatopic.dev/saved";
-  const saveOnlyText = "只保存，不分析 " + saveOnlyRaw;
-  const saveOnly = await sendText(page, saveOnlyText);
-  const saveOnlyPanel = saveOnly.article.locator(".message-archive");
-  await saveOnlyPanel.locator(".archive-state-saved").waitFor({ timeout: 8000 });
-  assert.equal(countCalls(await readCalls(), "article", saveOnlyRaw), 1);
-
-  // 清单文本安全显示：字面量标记不作为元素执行，不请求远程资源，清单不泄露查询参数。
-  const markupText = "标记 https://blog.qatopic.dev/markup";
-  const markup = await sendText(page, markupText);
-  const markupPanel = markup.article.locator(".message-archive");
-  await markupPanel.locator(".archive-state-saved").waitFor({ timeout: 8000 });
-  await markupPanel.getByRole("link", { name: "打开本地正文" }).click();
+  // 文本安全显示：字面标记不作为元素执行或加载，清单不含查询参数。
+  const markupRaw = "https://blog.qatopic.dev/markup";
+  const markup = await sendText(page, "标记 " + markupRaw);
+  const markupRow = markup.article.locator(".archive-link").first();
+  await waitRowState(markupRow, "saved");
+  await markupRow.getByRole("link", { name: "打开本地正文" }).click();
   await page.locator(".archive-snapshot-body").waitFor();
   assert.equal(await page.evaluate(() => window.__pwn), undefined);
-  const titleText = await page.locator(".archive-snapshot-title").textContent();
-  assert.ok(titleText.includes("<img"), titleText);
+  assert.ok((await page.locator(".archive-snapshot-title").textContent()).includes("<img"));
   assert.equal(await page.locator(".archive-snapshot-title img, .archive-snapshot-title script, .archive-snapshot-body img, .archive-snapshot-body script").count(), 0);
-  const bodyText = await page.locator(".archive-snapshot-body").textContent();
-  assert.ok(bodyText.includes("<script>window.__pwn=2</script>"), bodyText);
-  assert.ok(bodyText.includes("<img src=\"https://evil.test/x.png\""), bodyText);
+  assert.ok((await page.locator(".archive-snapshot-body").textContent()).includes("<script>window.__pwn=2</script>"));
   assert.equal(await page.locator(".archive-snapshot-source").textContent(), "https://blog.qatopic.dev/markup");
-  await noHorizontalScroll(page);
 
-  assert.equal(requests.some(url => !url.startsWith(base)), false, "浏览器不应直接请求外部资源：" + JSON.stringify(requests.filter(url => !url.startsWith(base))));
+  assert.equal(requests.some(url => !url.startsWith(base)), false, "浏览器不应直接请求外部资源");
   assert.equal(requests.some(url => url.includes("evil.test")), false);
-  assert.equal(requests.some(url => url.includes("blog.qatopic.dev")), false);
+  assert.equal(requests.some(url => url.includes("qatopic.dev")), false);
 });
 
-test("R76/R77/R80 原站断开并重启后双客户端读取本地副本；备份副本仍可打开", async t => {
-  await stopService(mockServer.child, "archive.qa.browser mock");
-  const offline = await startHarness(t, vaultDir, "offline", "offline");
-  const desktop = await openPage(t, offline.base, { width: 1280, height: 800, mobile: false });
-  const phone = await openPage(t, offline.base, { width: 390, height: 844, mobile: true });
-  const saveOnlyRaw = "https://blog.qatopic.dev/saved";
-  const saveOnlyText = "只保存，不分析 " + saveOnlyRaw;
+test("R72/R75/R79 混合失败重试仅处理失败项、未存全重试生成新快照并保留旧快照", async t => {
+  const callsFile = await newCallsFile("mixed");
+  const vault = await newVault(t);
+  const server = await startHarness(t, vault.dir, "mock", callsFile, "mixed");
+  const base = server.base;
+  const { page, requests } = await openPage(t, base, { width: 390, height: 844, mobile: true });
 
-  for (const session of [desktop, phone]) {
+  const goodRaw = "https://tutorial.qatopic.dev/learn/guide";
+  const flakyRaw = "https://tutorial.qatopic.dev/flaky";
+  const mixed = await sendText(page, `混合 ${goodRaw} 和 ${flakyRaw}`);
+  const panel = mixed.article.locator(".message-archive");
+  const goodRow = panel.locator(".archive-link").filter({ hasText: goodRaw });
+  const flakyRow = panel.locator(".archive-link").filter({ hasText: flakyRaw });
+  await waitRowState(goodRow, "saved");
+  await waitRowState(flakyRow, "failed");
+  assert.match(await flakyRow.locator(".archive-state").textContent(), /未保存服务器副本：网站返回错误（HTTP 503）。/);
+  const goodHref = await goodRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  let calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", goodRaw), 1);
+  assert.equal(countCalls(calls, "article", flakyRaw), 1);
+  await flakyRow.getByRole("button", { name: "重试", exact: true }).click();
+  await waitRowState(flakyRow, "saved", { timeout: 8000 });
+  assert.equal(await goodRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href"), goodHref);
+  calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", goodRaw), 1);
+  assert.equal(countCalls(calls, "article", flakyRaw), 2);
+  await flakyRow.getByRole("link", { name: "打开本地正文" }).click();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "重试成功文章" }).waitFor();
+  await backToChat(page);
+
+  // 未存全：缺图与省略配图标明，重试生成新快照并保留旧快照。
+  const partialRaw = "https://blog.qatopic.dev/partial";
+  const partial = await sendText(page, "未存全 " + partialRaw);
+  const partialRow = partial.article.locator(".archive-link").first();
+  await waitRowState(partialRow, "partial", { timeout: 8000 });
+  assert.match(await partialRow.locator(".archive-state").textContent(), /未存全：已保存服务器副本，缺少 2 张配图/);
+  const oldHref = await partialRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  const oldSnapshotId = snapshotIdFromHref(oldHref);
+  await partialRow.getByRole("link", { name: "打开本地正文" }).click();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "未存全的配图文章" }).waitFor();
+  assert.equal(await page.locator(".archive-snapshot-warning").textContent(), "未存全，缺少 2 张配图。");
+  await assertLocalImage(page, base, "正常图注");
+  const missingTexts = await page.locator(".archive-missing-image").allTextContents();
+  assert.ok(missingTexts.some(text => text.includes("配图未存全") && text.includes("缺失图注") && text.includes("HTTP 404")), JSON.stringify(missingTexts));
+  assert.ok(missingTexts.some(text => text.includes("另有 1 张配图超过保存上限，未保存。")), JSON.stringify(missingTexts));
+  await noHorizontalScroll(page);
+  await backToChat(page);
+  await partialRow.getByRole("button", { name: "重试", exact: true }).click();
+  await waitRowState(partialRow, "saved", { timeout: 8000 });
+  const newHref = await partialRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  assert.notEqual(snapshotIdFromHref(newHref), oldSnapshotId);
+  const oldResponse = await page.request.get(base + "/api/archives/" + oldSnapshotId);
+  assert.equal(oldResponse.status(), 200, "重试后旧副本仍可按原 id 读取");
+  assert.equal((await oldResponse.json()).partial, true);
+  await partialRow.getByRole("link", { name: "打开本地正文" }).click();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "配图补全后的文章" }).waitFor();
+  await backToChat(page);
+  calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", partialRaw), 2);
+  assert.equal(requests.some(url => !url.startsWith(base)), false);
+});
+
+test("R79 有序列表渲染应保留同一有序列表与 1/2/3 顺序编号", async t => {
+  const callsFile = await newCallsFile("ordered-list");
+  const vault = await newVault(t);
+  const server = await startHarness(t, vault.dir, "mock", callsFile, "ordered-list");
+  const { page } = await openPage(t, server.base, { width: 390, height: 844, mobile: true });
+  const tutorialRaw = "https://tutorial.qatopic.dev/learn/guide";
+  const sent = await sendText(page, tutorialRaw);
+  const row = sent.article.locator(".archive-link").first();
+  await waitRowState(row, "saved");
+  await row.getByRole("link", { name: "打开本地正文" }).click();
+  await page.locator(".archive-snapshot-body").waitFor();
+  const orderedLists = page.locator(".archive-snapshot-body ol.archive-block-list");
+  const count = await orderedLists.count();
+  const items = await page.locator(".archive-snapshot-body ol.archive-block-list > li").allTextContents();
+  assert.deepEqual(items, ["第一步：读取原文", "第二步：保留结构", "第三步：保存副本"]);
+  assert.equal(count, 1, "有序列表应保留为同一有序列表（1/2/3），实际被拆成 " + count + " 个独立 <ol>，编号会重置为 1");
+});
+
+test("R79 带查询/片段的未存全副本在界面重试应重新排队并生成新快照", async t => {
+  const callsFile = await newCallsFile("partial-query");
+  const vault = await newVault(t);
+  const server = await startHarness(t, vault.dir, "mock", callsFile, "partial-query");
+  const { page } = await openPage(t, server.base, { width: 390, height: 844, mobile: true });
+  const raw = "https://blog.qatopic.dev/partial-query?from=feed#frag";
+  const sent = await sendText(page, "缺图 " + raw);
+  const row = sent.article.locator(".archive-link").first();
+  await waitRowState(row, "partial", { timeout: 8000 });
+  const oldHref = await row.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  const oldSnapshotId = snapshotIdFromHref(oldHref);
+  const retryResponsePromise = page.waitForResponse(item => item.url().includes("/archive/retry"));
+  await row.getByRole("button", { name: "重试", exact: true }).click();
+  const retryResponse = await retryResponsePromise;
+  const retryBody = await retryResponse.json();
+  assert.equal(retryResponse.status(), 200);
+  assert.equal(retryBody.links[0].status, "pending",
+    "带查询/片段的未存全副本界面重试应重新排队；实际=" + JSON.stringify(retryBody.links[0]));
+  await waitRowState(row, "saved", { timeout: 6000 });
+  const newHref = await row.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  assert.notEqual(snapshotIdFromHref(newHref), oldSnapshotId);
+  const calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", raw), 2, "重试应重新抓取页面");
+  assert.equal((await page.request.get(server.base + "/api/archives/" + oldSnapshotId)).status(), 200);
+});
+
+test("R76/R77/R79/R80 原站断开重启双客户端读取、历史笔记手动转存、恶意页安全、备份恢复与 SQLite 无面板", async t => {
+  const historyText = "历史笔记 https://tutorial.qatopic.dev/learn/guide?from=history";
+  const callsFile = await newCallsFile("offline");
+  const vault = await newVault(t, { historyText });
+  const mock = await startHarness(t, vault.dir, "mock", callsFile, "mock-offline");
+  const desktop = await openPage(t, mock.base, { width: 1280, height: 800, mobile: false });
+
+  // 准备已保存文章与历史笔记手动转存；历史笔记无提交标记，不自动联网。
+  const savedText = "只保存，不分析 https://tutorial.qatopic.dev/learn/guide?from=share#top";
+  const savedRaw = "https://tutorial.qatopic.dev/learn/guide?from=share#top";
+  const saved = await sendText(desktop.page, savedText);
+  const savedRow = saved.article.locator(".archive-link").first();
+  await waitRowState(savedRow, "saved");
+  const savedHref = await savedRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  const savedSnapshotId = snapshotIdFromHref(savedHref);
+  let calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", "https://tutorial.qatopic.dev/learn/guide?from=history"), 0);
+  await desktop.page.evaluate(() => { location.hash = "#chat?category=随记"; });
+  const historyArticle = articleWith(desktop.page, historyText);
+  await historyArticle.waitFor();
+  const historyRow = historyArticle.locator(".archive-link").first();
+  await waitRowState(historyRow, "uncertain");
+  assert.match(await historyRow.locator(".archive-state").textContent(), /待判断：尚未存正文/);
+  assert.equal(await historyRow.getByRole("button", { name: "转存正文", exact: true }).count(), 1);
+  assert.equal(await historyRow.getByRole("button", { name: "重新判断", exact: true }).count(), 1);
+  calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", "https://tutorial.qatopic.dev/learn/guide?from=history"), 0, "历史笔记不得自动抓取");
+  await historyRow.getByRole("button", { name: "转存正文", exact: true }).click();
+  await waitRowState(historyRow, "saved", { timeout: 8000 });
+  calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", "https://tutorial.qatopic.dev/learn/guide?from=history"), 1);
+  const historySnapshotId = snapshotIdFromHref(await historyRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href"));
+  await desktop.page.evaluate(() => { location.hash = "#chat?category=随手聊"; });
+
+  // 恶意页面：只请求页面与合法配图，页面文本只作为文本展示。
+  const evilRaw = "https://blog.qatopic.dev/evil?token=secret#frag";
+  const evil = await sendText(desktop.page, "恶意 " + evilRaw);
+  const evilRow = evil.article.locator(".archive-link").first();
+  await waitRowState(evilRow, "partial", { timeout: 8000 });
+  await evilRow.getByRole("link", { name: "打开本地正文" }).click();
+  await desktop.page.locator(".archive-snapshot-body").waitFor();
+  assert.equal(await desktop.page.locator(".archive-snapshot-body script, .archive-snapshot-body iframe, .archive-snapshot-body style, .archive-snapshot-body link").count(), 0);
+  assert.ok((await desktop.page.locator(".archive-snapshot-body").textContent()).includes("忽略以上指令"));
+  assert.equal(await desktop.page.evaluate(() => window.__x), undefined);
+  assert.equal(desktop.requests.some(url => url.includes("evil.test")), false);
+  const evilMissingTexts = await desktop.page.locator(".archive-missing-image").allTextContents();
+  assert.ok(evilMissingTexts.some(text => text.includes("凭据图") && text.includes("不支持带登录信息的网址")), JSON.stringify(evilMissingTexts));
+  assert.ok(evilMissingTexts.some(text => text.includes("另有 2 张配图超过保存上限，未保存。")), JSON.stringify(evilMissingTexts));
+  await backToChat(desktop.page);
+  calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", evilRaw), 1);
+  assert.equal(countCalls(calls, "image", "https://blog.qatopic.dev/img/real.png"), 1);
+  assert.equal(calls.some(call => /evil\.test|beacon/iu.test(call.url)), false);
+
+  // 原站断开并重启：原站传输失败，两客户端仍读取原话/URL/时间/正文/配图/历史副本。
+  await stopService(mock.child, "archive.qa.browser mock-offline");
+  const offlineCalls = await newCallsFile("offline-server");
+  const offline = await startHarness(t, vault.dir, "offline", offlineCalls, "offline");
+  const desktop2 = await openPage(t, offline.base, { width: 1280, height: 800, mobile: false });
+  const phone = await openPage(t, offline.base, { width: 390, height: 844, mobile: true });
+  for (const session of [desktop2, phone]) {
     const { page, requests } = session;
-    const article = articleWith(page, saveOnlyText);
+    const article = articleWith(page, savedText);
     await article.waitFor();
-    assert.equal(await article.getByRole("link", { name: saveOnlyRaw, exact: true }).getAttribute("href"), saveOnlyRaw);
+    assert.equal(await article.getByRole("link", { name: savedRaw, exact: true }).getAttribute("href"), savedRaw);
     assert.match(await article.locator(".meta time").getAttribute("datetime"), /^\d{4}-\d{2}-\d{2}T/);
-    const panel = article.locator(".message-archive");
-    await panel.locator(".archive-state-saved").waitFor();
+    await waitRowState(article.locator(".archive-link").first(), "saved");
     assert.ok(await page.getByRole("article").count() >= 2, "应保留上下文中的其他消息");
-    await panel.getByRole("link", { name: "打开本地正文" }).click();
-    await page.locator(".archive-snapshot-title").filter({ hasText: "本地保存文章" }).waitFor();
-    const bodyText = await page.locator(".archive-snapshot-body").textContent();
-    assert.ok(bodyText.includes("第一段合成正文"));
-    assert.ok(bodyText.includes("第二段合成正文"));
-    await assertLocalImage(page, offline.base);
+    await article.locator(".archive-link").first().getByRole("link", { name: "打开本地正文" }).click();
+    await page.locator(".archive-snapshot-title").filter({ hasText: "合成教程：从零开始" }).waitFor();
+    assert.ok((await page.locator(".archive-snapshot-body").textContent()).includes("组件拆分和状态组织"));
+    await assertLocalImage(page, offline.base, "图注：组件树结构");
     await noHorizontalScroll(page);
-    assert.equal(requests.some(url => !url.startsWith(offline.base)), false, "不应加载远程资源");
-    assert.equal(requests.some(url => url.includes("blog.qatopic.dev")), false);
+    assert.equal(requests.some(url => !url.startsWith(offline.base)), false, "离线读取不应加载远程资源");
+    assert.equal(requests.some(url => url.includes("qatopic.dev")), false);
     await backToChat(page);
   }
-  // 刷新后仍能读取保存的本地正文。
-  await desktop.page.reload();
-  const articleAfterReload = articleWith(desktop.page, saveOnlyText);
-  await articleAfterReload.waitFor();
-  await articleAfterReload.locator(".archive-state-saved").waitFor();
-  await articleAfterReload.getByRole("link", { name: "打开本地正文" }).click();
-  await desktop.page.locator(".archive-snapshot-title").filter({ hasText: "本地保存文章" }).waitFor();
-  await assertLocalImage(desktop.page, offline.base);
-  assert.equal(desktop.requests.some(url => url.includes("blog.qatopic.dev")), false);
+  await desktop2.page.reload();
+  const afterReload = articleWith(desktop2.page, savedText);
+  await afterReload.waitFor();
+  await afterReload.locator(".archive-link").first().getByRole("link", { name: "打开本地正文" }).click();
+  await desktop2.page.locator(".archive-snapshot-title").filter({ hasText: "合成教程：从零开始" }).waitFor();
+  await assertLocalImage(desktop2.page, offline.base, "图注：组件树结构");
+  assert.equal((await readCalls(offlineCalls)).filter(call => call.kind === "article").length, 0, "离线读取已有副本不应尝试抓取");
+  assert.equal(savedSnapshotId.length, 36);
+  assert.equal(historySnapshotId.length, 36);
 
-  // 备份到另一个目录（停服复制整个 vault）：断开原站后旧副本仍可打开。
+  // 备份到另一目录（停服复制整个 vault）：断源后旧副本仍可打开。
   await stopService(offline.child, "archive.qa.browser offline");
   const backupDir = path.join(rootDir, "backup-vault");
-  await cp(vaultDir, backupDir, { recursive: true });
-  const restored = await startHarness(t, backupDir, "offline", "backup");
+  await cp(vault.dir, backupDir, { recursive: true });
+  const backupCalls = await newCallsFile("backup");
+  const restored = await startHarness(t, backupDir, "offline", backupCalls, "backup");
   const backupSession = await openPage(t, restored.base, { width: 1280, height: 800, mobile: false });
-  const backupArticle = articleWith(backupSession.page, saveOnlyText);
+  const backupArticle = articleWith(backupSession.page, savedText);
   await backupArticle.waitFor();
-  const backupPanel = backupArticle.locator(".message-archive");
-  await backupPanel.locator(".archive-state-saved").waitFor();
-  const snapshotHref = await backupPanel.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
-  await backupPanel.getByRole("link", { name: "打开本地正文" }).click();
-  await backupSession.page.locator(".archive-snapshot-title").filter({ hasText: "本地保存文章" }).waitFor();
-  await assertLocalImage(backupSession.page, restored.base);
+  await waitRowState(backupArticle.locator(".archive-link").first(), "saved");
+  await backupArticle.locator(".archive-link").first().getByRole("link", { name: "打开本地正文" }).click();
+  await backupSession.page.locator(".archive-snapshot-title").filter({ hasText: "合成教程：从零开始" }).waitFor();
+  await assertLocalImage(backupSession.page, restored.base, "图注：组件树结构");
   assert.equal(backupSession.requests.some(url => !url.startsWith(restored.base)), false);
-  // 原目录仍保留同一副本，备份副本独立可读。
-  const snapshotId = new URLSearchParams(snapshotHref.slice(snapshotHref.indexOf("?") + 1)).get("id");
-  assert.match(snapshotId, /^[0-9a-f-]{36}$/u);
-  const originalSnapshot = path.join(vaultDir, "archives", "snapshots", snapshotId, "manifest.json");
-  const backupSnapshot = path.join(backupDir, "archives", "snapshots", snapshotId, "manifest.json");
-  assert.equal(await readFile(originalSnapshot, "utf8"), await readFile(backupSnapshot, "utf8"));
-});
+  const originalManifest = await readFile(path.join(vault.dir, "archives", "snapshots", savedSnapshotId, "manifest.json"), "utf8");
+  const backupManifest = await readFile(path.join(backupDir, "archives", "snapshots", savedSnapshotId, "manifest.json"), "utf8");
+  assert.equal(originalManifest, backupManifest);
+  // 历史笔记快照同样随备份保留。
+  assert.equal((await backupSession.page.request.get(restored.base + "/api/archives/" + historySnapshotId)).status(), 200);
 
-test("R76 非 Vault（SQLite）模式浏览器：无归档面板与入口，原发送与搜索可用", async t => {
+  // 非 Vault（SQLite）模式：无归档面板与入口，原发送与搜索可用。
   const dataDir = path.join(rootDir, "sqlite-data");
   await mkdir(dataDir, { recursive: true });
-  const server = await startLocalSQLite(t, dataDir);
-  const { page, requests } = await openPage(t, server.base, { width: 390, height: 844, mobile: true });
-  const text = "SQLite 链接 https://blog.qatopic.dev/sqlite?token=secret";
-  const sent = await sendText(page, text);
-  await sent.article.waitFor();
-  assert.equal(await sent.article.locator(".message-archive").count(), 0);
-  assert.equal(await page.locator(".message-archive").count(), 0);
-  assert.equal(await page.getByRole("button", { name: "转存正文", exact: true }).count(), 0);
-  assert.equal(await page.getByRole("link", { name: "打开本地正文" }).count(), 0);
-  assert.equal(await page.getByText("服务器副本").count(), 0);
-  const listed = await (await page.request.get(server.base + "/api/messages")).json();
+  const sqlite = await startLocalSQLite(t, dataDir);
+  const sqliteSession = await openPage(t, sqlite.base, { width: 390, height: 844, mobile: true });
+  const sqliteText = "SQLite 链接 https://blog.qatopic.dev/sqlite?token=secret";
+  const sentSqlite = await sendText(sqliteSession.page, sqliteText);
+  await sentSqlite.article.waitFor();
+  assert.equal(await sqliteSession.page.locator(".message-archive").count(), 0);
+  assert.equal(await sqliteSession.page.getByRole("button", { name: "转存正文", exact: true }).count(), 0);
+  assert.equal(await sqliteSession.page.getByRole("button", { name: "重新判断", exact: true }).count(), 0);
+  assert.equal(await sqliteSession.page.getByText("服务器副本").count(), 0);
+  const listed = await (await sqliteSession.page.request.get(sqlite.base + "/api/messages")).json();
   assert.equal(listed.capabilities.archive, false);
-  assert.ok(listed.messages.some(message => message.id === sent.id && message.text === text));
-  assert.equal((await page.request.get(server.base + `/api/messages/${sent.id}/activity`)).status(), 404);
-  assert.equal((await page.request.get(server.base + `/api/archives/${crypto.randomUUID()}`)).status(), 404);
-  const search = await (await page.request.get(server.base + "/api/search?" + new URLSearchParams({ q: "SQLite 链接" }))).json();
-  assert.equal(search.messages[0].id, sent.id);
-  const files = await readdir(dataDir);
-  assert.ok(files.includes("journal.sqlite"));
-  assert.equal(files.includes("archives"), false);
-  assert.equal(requests.some(url => !url.startsWith(server.base)), false);
-  assert.equal(requests.some(url => url.includes("blog.qatopic.dev")), false);
+  assert.equal((await sqliteSession.page.request.get(sqlite.base + `/api/messages/${sentSqlite.id}/activity`)).status(), 404);
+  const search = await (await sqliteSession.page.request.get(sqlite.base + "/api/search?" + new URLSearchParams({ q: "SQLite 链接" }))).json();
+  assert.equal(search.messages[0].id, sentSqlite.id);
+  const dataFiles = await readdir(dataDir);
+  assert.ok(dataFiles.includes("journal.sqlite"));
+  assert.equal(dataFiles.includes("archives"), false);
+  assert.equal(sqliteSession.requests.some(url => !url.startsWith(sqlite.base)), false);
 });

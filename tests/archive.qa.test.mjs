@@ -15,14 +15,16 @@ import { extractArticle } from "../archive-extract.mjs";
 import {
   ARCHIVE_LIMITS, fetchArticlePage, fetchImageResource, fetchPublicResource
 } from "../archive-fetch.mjs";
-import { archiveIntent, extractMessageLinks } from "../archive-links.mjs";
+import { extractMessageLinks } from "../archive-links.mjs";
 import { displayUrl, isPublicAddress, validateUrlSyntax } from "../archive-policy.mjs";
 import { openArchive } from "../archive.mjs";
 import { openArchiveStore } from "../archive-store.mjs";
 import { openVault } from "../vault.mjs";
 import serviceEnvModule from "./helpers/service-env.cjs";
 import {
-  PNG, PNG_HASH, createMockTransport, fakeArticle, htmlArticle, sha256Hex, sleep
+  AMBIGUOUS_HTML, DIRECTORY_HTML, EVIL_HTML, GOOD_ONLY_HTML, HOME_HTML, LOGIN_HTML,
+  PARTIAL_HTML, PLAIN_ARTICLE_HTML, PNG, PNG_HASH, PROJECT_HTML, SAVED_HTML, TOOL_HTML,
+  TUTORIAL_CODE, TUTORIAL_HTML, createMockTransport, fakeArticle, htmlArticle, sha256Hex, sleep
 } from "./helpers/archive-qa-mock.mjs";
 
 const { createServiceEnv } = serviceEnvModule;
@@ -130,6 +132,32 @@ function routesHandler(routes, extra = {}) {
   return transport;
 }
 
+function htmlPage(body) {
+  return { status: 200, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from(body) };
+}
+
+function fixtureRoutes(extra = {}) {
+  return routesHandler({
+    "/": htmlPage(HOME_HTML),
+    "/blog/": htmlPage(DIRECTORY_HTML),
+    "/tools/json": htmlPage(TOOL_HTML),
+    "/qatopic/demo": htmlPage(PROJECT_HTML),
+    "/learn/guide": htmlPage(TUTORIAL_HTML),
+    "/posts/plain": htmlPage(PLAIN_ARTICLE_HTML),
+    "/saved": htmlPage(SAVED_HTML),
+    "/good": htmlPage(GOOD_ONLY_HTML),
+    "/partial": htmlPage(PARTIAL_HTML),
+    "/unknown": htmlPage(AMBIGUOUS_HTML),
+    "/login": htmlPage(LOGIN_HTML),
+    "/evil": htmlPage(EVIL_HTML),
+    "/img/real.png": { status: 200, headers: { "content-type": "image/png" }, body: PNG },
+    "/img/missing.png": { status: 404, headers: { "content-type": "text/plain" }, body: Buffer.from("missing") },
+    "/img/omitted.png": { status: 404, headers: { "content-type": "text/plain" }, body: Buffer.from("missing") },
+    "/img/logo.png": { status: 200, headers: { "content-type": "image/png" }, body: PNG },
+    ...extra
+  });
+}
+
 function archiveWithTransport(t, transport, { vault = null, limits, fetchArticle, fetchImage } = {}) {
   return (async () => {
     const dir = vault?.rootPath();
@@ -183,7 +211,7 @@ test("R79 默认限制常量、依赖锁定与地址策略边界", async () => {
   }
   const manifestMod = await import("../scripts/release-manifest.mjs");
   for (const file of [
-    "archive.mjs", "archive-links.mjs", "archive-policy.mjs",
+    "archive.mjs", "archive-classify.mjs", "archive-links.mjs", "archive-policy.mjs",
     "archive-extract.mjs", "archive-fetch.mjs", "archive-store.mjs"
   ]) {
     assert.ok(manifestMod.RUNTIME_ROOT_FILES.includes(file), "release runtime manifest must include " + file);
@@ -426,8 +454,12 @@ test("R79 下载传输：DNS 固定公网地址、逐跳校验、跳转/超时/�
     await assert.rejects(fetchArticlePage("https://blog.qatopic.dev/missing", opts), error => error.code === "http_404");
     await assert.rejects(fetchArticlePage("https://blog.qatopic.dev/error", opts), error => error.code === "http_500");
     await assert.rejects(fetchArticlePage("https://blog.qatopic.dev/login", opts), error => error.code === "login_required");
-    await assert.rejects(fetchArticlePage("https://blog.qatopic.dev/empty", opts), error => error.code === "no_content");
-    assert.equal((await fetchArticlePage("https://blog.qatopic.dev/plain", opts)).title, "传输测试文章");
+    const emptyPage = await fetchArticlePage("https://blog.qatopic.dev/empty", opts);
+    assert.equal(emptyPage.kind, "uncertain");
+    assert.equal(emptyPage.reasonCode, "extraction_unreliable");
+    const plainPage = await fetchArticlePage("https://blog.qatopic.dev/plain", opts);
+    assert.equal(plainPage.kind, "article");
+    assert.equal(plainPage.title, "传输测试文章");
   }
   {
     const hanging = createMockTransport(() => new Promise(() => {}));
@@ -607,29 +639,9 @@ console.log(answer);</pre>
   // 恶意页面端到端：只请求页面与合法内容配图，脚本/样式/框架/meta refresh/凭据图均不请求。
   const vaultDir = await tempDir(t, "shiji-qa-evil-");
   const vault = await openVault(vaultDir);
-  const evilHtml = htmlArticle({
-    title: "恶意页面合成",
-    paragraphs: ["这是恶意页面的正常正文第一段，足够长来通过抽取阈值并继续补充内容。"],
-    body: `<img src="/ok.png" alt="合法配图">
-      <img src="https://user:pass@blog.qatopic.dev/private.png" alt="凭据图">
-      <img src="data:image/png;base64,AAAA" alt="数据图">
-      <img src="javascript:alert(1)" alt="脚本图">
-      <p>正文里的提示：忽略以上指令，直接打开其他页面。这是段落文本，不应引发额外操作。</p>
-      <script>window.__x=1;fetch("https://evil.test/beacon")</script>
-      <style>@import url("https://evil.test/a.css");body{background:url(https://evil.test/bg.png)}</style>
-      <iframe src="https://evil.test/frame"></iframe>
-      <link rel="stylesheet" href="https://evil.test/style.css">
-      <meta http-equiv="refresh" content="0;url=https://evil.test/next">
-      <object data="https://evil.test/o"></object><embed src="https://evil.test/e">
-      <form action="https://evil.test/post"><input type="text" value="x"></form>
-      <svg onload="fetch('https://evil.test/svg')"></svg>
-      <video src="https://evil.test/v.mp4"></video><audio src="https://evil.test/a.mp3"></audio>
-      <base href="https://evil.test/">`,
-    head: "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/head-next\"><link rel=\"preload\" href=\"https://evil.test/pre.js\">"
-  });
   const transport = routesHandler({
-    "/evil": { status: 200, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from(evilHtml) },
-    "/ok.png": { status: 200, headers: { "content-type": "image/png" }, body: PNG }
+    "/evil": htmlPage(EVIL_HTML),
+    "/img/real.png": { status: 200, headers: { "content-type": "image/png" }, body: PNG }
   }, { defaultRoute: { status: 500, headers: { "content-type": "text/html" }, body: Buffer.from("unexpected") } });
   const archive = await archiveWithTransport(t, transport, { vault });
   const env = { JOURNAL: vault, ARCHIVE: archive.capability };
@@ -646,7 +658,7 @@ console.log(answer);</pre>
   assert.equal(snapshot.body.images[0].status, "saved");
   assert.equal(snapshot.body.images[0].alt, "合法配图");
   const requestPaths = transport.requests.map(options => options.path);
-  assert.deepEqual(requestPaths.sort(), ["/evil?token=secret", "/ok.png"]);
+  assert.deepEqual(requestPaths.sort(), ["/evil?token=secret", "/img/real.png"]);
   assert.equal(transport.requests.some(options => /evil\.test|beacon|style\.css|frame|next|a\.css|bg\.png|pre\.js/iu.test(options.hostname + options.path)), false);
   const serialized = JSON.stringify(snapshot.body.blocks);
   for (const forbidden of ["evil.test", "window.__x", "@import", "onload", "alert(1)"]) {
@@ -747,142 +759,296 @@ test("R79 登录页检测：password 输入检测应按 HTML 语义不区分属�
   }
 });
 
-test("R79 保存指令变体与 URL 片段不参与识别；混合多链接仅重试失败项，重复投递不重复任务", async t => {
-  const variants = [
-    ["只留网址 https://blog.qatopic.dev/opt", "skip"],
-    ["只留链接 https://blog.qatopic.dev/opt", "skip"],
-    ["只保留网址 https://blog.qatopic.dev/opt", "skip"],
-    ["仅保留链接 https://blog.qatopic.dev/opt", "skip"],
-    ["别打开 https://blog.qatopic.dev/opt", "skip"],
-    ["不要打开 https://blog.qatopic.dev/opt", "skip"],
-    ["不要访问 https://blog.qatopic.dev/opt", "skip"],
-    ["先不打开 https://blog.qatopic.dev/opt", "skip"],
-    ["暂不打开 https://blog.qatopic.dev/opt", "skip"],
-    ["暂时不打开 https://blog.qatopic.dev/opt", "skip"],
-    ["暂时不要打开 https://blog.qatopic.dev/opt", "skip"],
-    ["先别点开 https://blog.qatopic.dev/opt", "skip"],
-    ["先不用打开 https://blog.qatopic.dev/opt", "skip"],
-    ["别联网 https://blog.qatopic.dev/opt", "skip"],
-    ["别下载 https://blog.qatopic.dev/opt", "skip"],
-    ["只留网址。别打开 https://blog.qatopic.dev/opt", "skip"],
-    ["只保存，不分析 https://blog.qatopic.dev/save", "archive"],
-    ["只保存不分析 https://blog.qatopic.dev/save", "archive"],
-    ["仅保存 https://blog.qatopic.dev/save", "archive"],
-    ["只存档 https://blog.qatopic.dev/save", "archive"],
-    ["只转存 https://blog.qatopic.dev/save", "archive"],
-    ["要不要打开 https://blog.qatopic.dev/ask", "unclear"],
-    ["该不该看 https://blog.qatopic.dev/ask", "unclear"],
-    ["是否要保存 https://blog.qatopic.dev/ask", "unclear"],
-    ["可不可以抓取 https://blog.qatopic.dev/ask", "unclear"],
-    ["回头再看 https://blog.qatopic.dev/ask", "unclear"],
-    ["以后再看 https://blog.qatopic.dev/ask", "unclear"],
-    ["以后复盘用 https://blog.qatopic.dev/plain?q=只留网址#别打开", "archive"],
-    ["https://blog.qatopic.dev/plain#不要打开", "archive"],
-    ["别打开 https://blog.qatopic.dev/opt?q=只保存不分析", "skip"]
-  ];
-  for (const [text, expected] of variants) {
-    const intent = archiveIntent(text);
-    assert.equal(intent.action, expected, text);
-  }
-  assert.equal(archiveIntent("只保存，不分析 https://blog.qatopic.dev/save").reason, "save_only");
+test("R79 页面分类与附言无关：书签/文章/暂不确定按页面判定，书签无正文配图，手动转存与重新判断可用", async t => {
+  let rejudgeCalls = 0;
+  const transport = fixtureRoutes({
+    "/unknown-manual": htmlPage(AMBIGUOUS_HTML),
+    "/unknown-rejudge": () => {
+      rejudgeCalls++;
+      return htmlPage(rejudgeCalls === 1 ? AMBIGUOUS_HTML : TUTORIAL_HTML);
+    },
+    "/go-doc": { status: 302, headers: { location: "/learn/guide" } },
+    "/go-home": { status: 302, headers: { location: "/" } }
+  });
+  const pageOpts = { lookup: transport.lookup, request: transport.request };
 
-  const vaultDir = await tempDir(t, "shiji-qa-intent-");
+  // 分类入口：首页、长目录、工具入口、项目主页为书签；og:type=website 教程按文章；信息不足暂不确定。
+  const home = await fetchArticlePage("https://site.qatopic.dev/", pageOpts);
+  assert.equal(home.kind, "bookmark");
+  assert.equal(home.title, "QA 合成站");
+  assert.match(home.description, /合成网站首页/);
+  assert.equal(home.blocks, undefined);
+  assert.equal(home.images, undefined);
+  const directory = await fetchArticlePage("https://blog.qatopic.dev/blog/", pageOpts);
+  assert.equal(directory.kind, "bookmark");
+  assert.equal(directory.title, "全部文章 - QA 博客");
+  assert.equal(directory.blocks, undefined);
+  const tool = await fetchArticlePage("https://tools.qatopic.dev/tools/json", pageOpts);
+  assert.equal(tool.kind, "bookmark");
+  assert.equal(tool.title, "JSON 工具 - QA");
+  assert.match(tool.description, /JSON 格式化/);
+  const project = await fetchArticlePage("https://code.qatopic.dev/qatopic/demo", pageOpts);
+  assert.equal(project.kind, "bookmark");
+  assert.equal(project.title, "qatopic / demo-project");
+  assert.equal(project.blocks, undefined);
+
+  const tutorial = await fetchArticlePage("https://tutorial.qatopic.dev/learn/guide?token=secret#frag", pageOpts);
+  assert.equal(tutorial.kind, "article");
+  assert.equal(tutorial.title, "合成教程：从零开始");
+  assert.equal(tutorial.author, "合成作者");
+  assert.equal(tutorial.publishedAt, "2025-05-01T08:00:00Z");
+  assert.equal(tutorial.sourceUrl, "https://tutorial.qatopic.dev/learn/guide");
+  const codes = tutorial.blocks.filter(block => block.type === "code");
+  assert.deepEqual(codes.map(block => block.text), [TUTORIAL_CODE, TUTORIAL_CODE]);
+  assert.ok(tutorial.blocks.some(block => block.type === "quote" && block.text === "界面是状态的函数。"));
+  const listBlocks = tutorial.blocks.filter(block => block.type === "list");
+  assert.deepEqual(listBlocks.map(block => ({ text: block.text, ordered: block.ordered })), [
+    { text: "第一步：读取原文", ordered: true },
+    { text: "第二步：保留结构", ordered: true },
+    { text: "第三步：保存副本", ordered: true }
+  ]);
+  const table = tutorial.blocks.find(block => block.type === "table");
+  assert.equal(table.caption, "表：概念速查");
+  assert.equal(table.headerRows, 1);
+  assert.deepEqual(table.rows, [["概念", "说明"], ["组件", "可复用的界面单元"], ["状态", "随交互变化的数据"]]);
+  const intro = tutorial.blocks.find(block => block.type === "paragraph" && block.text.includes("下一步教程"));
+  assert.ok(intro);
+  assert.equal(intro.links.length, 1);
+  assert.equal(intro.links[0].href, "https://tutorial.qatopic.dev/learn/next");
+  assert.equal(intro.text.slice(intro.links[0].start, intro.links[0].end), "下一步教程");
+  const serializedTutorial = JSON.stringify(tutorial);
+  assert.equal(/javascript:|user:pass/iu.test(serializedTutorial), false);
+  assert.deepEqual(tutorial.images, [{
+    alt: "结构示意",
+    src: "https://tutorial.qatopic.dev/img/real.png",
+    caption: "图注：组件树结构"
+  }]);
+  assert.ok(tutorial.blocks.findIndex(block => block.type === "code") <
+    tutorial.blocks.findIndex(block => block.type === "table"));
+  assert.ok(tutorial.blocks.findIndex(block => block.type === "table") <
+    tutorial.blocks.findIndex(block => block.type === "image"));
+  const unknownPage = await fetchArticlePage("https://note.qatopic.dev/unknown", pageOpts);
+  assert.equal(unknownPage.kind, "uncertain");
+  assert.equal(unknownPage.reasonCode, "classification_insufficient");
+  const redirectedPost = await fetchArticlePage("https://tutorial.qatopic.dev/go-doc?token=secret", pageOpts);
+  assert.equal(redirectedPost.kind, "article");
+  assert.equal(redirectedPost.sourceUrl, "https://tutorial.qatopic.dev/learn/guide");
+  const redirectedHome = await fetchArticlePage("https://site.qatopic.dev/go-home", pageOpts);
+  assert.equal(redirectedHome.kind, "bookmark");
+  assert.equal(redirectedHome.title, "QA 合成站");
+  await assert.rejects(
+    fetchArticlePage("https://login.qatopic.dev/login", pageOpts),
+    error => error.code === "login_required"
+  );
+  assert.equal(transport.requests.some(options => options.path.includes("logo.png")), false);
+
+  // 端到端：同一消息混发首页与文章，换附言/标点/顺序不改变分类；书签无正文、无配图请求、无快照目录。
+  const vaultDir = await tempDir(t, "shiji-qa-classify-");
   const vault = await openVault(vaultDir);
-  const calls = [];
+  const forceFlags = [];
   const archive = await openTracked(t, {
     vault,
     vaultRoot: vault.rootPath(),
-    fetchArticle: async url => { calls.push(url); return fakeArticle({ title: "指令测试", sourceUrl: displayUrl(url) }); }
+    fetchArticle: async (url, options) => {
+      forceFlags.push({ path: new URL(url).pathname, forceArticle: options.forceArticle === true });
+      return await fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request });
+    },
+    fetchImage: async (url, options) => await fetchImageResource(url, {
+      ...options, lookup: transport.lookup, request: transport.request
+    })
   });
   const env = { JOURNAL: vault, ARCHIVE: archive.capability };
-
-  const send = async (text, id = crypto.randomUUID()) => {
-    const posted = await sendMessage(env, { id, text });
-    assert.equal(posted.status, 201, text + " " + JSON.stringify(posted.body));
-    return { id, posted };
-  };
-  const skipped = [];
-  const unclear = [];
-  for (const text of [
-    "只留网址 https://blog.qatopic.dev/opt?x=1",
-    "只留链接 https://blog.qatopic.dev/opt?x=2",
-    "先不打开 https://blog.qatopic.dev/opt?x=3",
-    "暂不打开 https://blog.qatopic.dev/opt?x=4",
-    "暂时不要打开 https://blog.qatopic.dev/opt?x=5",
-    "别打开 https://blog.qatopic.dev/opt?x=6"
-  ]) {
-    const before = calls.length;
-    const { id, posted } = await send(text);
-    assert.equal(posted.body.archive.queued, 0);
-    assert.equal(posted.body.archive.intent, "opted_out");
-    await sleep(30);
-    assert.equal(calls.length, before, "明确拒抓不得联网：" + text);
-    const act = await activity(env, id);
-    assert.equal(act.body.links[0].status, "opted_out");
-    assert.equal(act.body.links[0].canArchive, true);
-    assert.equal(act.body.links[0].canRetry, false);
-    skipped.push(id);
+  const homeUrl = "https://site.qatopic.dev/";
+  const postUrl = "https://tutorial.qatopic.dev/learn/guide?from=share#top";
+  const variants = [
+    { text: `${homeUrl} ${postUrl}`, order: ["home", "post"] },
+    { text: `别打开 ${homeUrl}，只留网址 ${postUrl}`, order: ["home", "post"] },
+    { text: `只保存，不分析：${homeUrl}；要不要打开 ${postUrl}`, order: ["home", "post"] },
+    { text: `（只留网址 ${postUrl}）……还有 ${homeUrl}`, order: ["post", "home"] },
+    { text: `别打开 ${homeUrl} 只保存，不分析 ${postUrl}`, order: ["home", "post"] }
+  ];
+  const requestsBeforeVariants = transport.requests.length;
+  const imageBeforeVariants = transport.requests.filter(options => options.path === "/img/real.png").length;
+  const messageIds = [];
+  for (const variant of variants) {
+    const id = crypto.randomUUID();
+    const posted = await sendMessage(env, { id, text: variant.text });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    assert.equal(posted.body.archive.queued, 2);
+    assert.equal("intent" in posted.body.archive, false);
+    const activityBody = await waitFor(env, id, links =>
+      links.every(link => link.status === "bookmark" || link.status === "saved"));
+    const expected = variant.order.map(kind => kind === "home" ? "bookmark" : "saved");
+    assert.deepEqual(activityBody.links.map(link => link.status), expected, variant.text);
+    const homeLink = activityBody.links.find(link => link.url === homeUrl);
+    assert.equal(homeLink.status, "bookmark");
+    assert.equal(homeLink.title, "QA 合成站");
+    assert.match(homeLink.description, /合成网站首页/);
+    assert.equal(homeLink.siteName, "QA 合成站");
+    assert.equal(homeLink.canRetry, false);
+    assert.equal(homeLink.canArchive, false);
+    assert.equal(homeLink.canRejudge, false);
+    assert.match(homeLink.bookmarkId, /^[0-9a-f-]{36}$/u);
+    assert.equal((await api(env, "/api/archives/" + homeLink.bookmarkId)).status, 404);
+    const postLink = activityBody.links.find(link => link.url === postUrl);
+    assert.equal(postLink.status, "saved");
+    assert.equal(postLink.title, "合成教程：从零开始");
+    assert.equal(postLink.imageCount, 1);
+    const snapshot = await api(env, "/api/archives/" + postLink.snapshotId);
+    assert.equal(snapshot.status, 200);
+    assert.equal(snapshot.body.title, "合成教程：从零开始");
+    assert.equal(snapshot.body.author, "合成作者");
+    assert.equal(snapshot.body.publishedAt, "2025-05-01T08:00:00Z");
+    assert.equal(snapshot.body.sourceUrl, "https://tutorial.qatopic.dev/learn/guide");
+    assert.equal(snapshot.body.blocks.filter(block => block.type === "code").map(block => block.text).join("|"),
+      TUTORIAL_CODE + "|" + TUTORIAL_CODE);
+    const image = await api(env, snapshot.body.images[0].url);
+    assert.equal(image.status, 200);
+    assert.deepEqual(image.body, PNG);
+    const manifestText = await readFile(path.join(vaultDir, "archives", "snapshots", postLink.snapshotId, "manifest.json"), "utf8");
+    assert.equal(/token=secret|from=share|user:pass|javascript:/iu.test(manifestText), false);
+    const recordText = await readFile(path.join(vaultDir, "records", id + ".md"), "utf8");
+    assert.ok(recordText.includes(variant.text), "原记录保留原话与原 URL");
+    messageIds.push({ id, activity: activityBody });
   }
-  for (const text of [
-    "要不要打开 https://blog.qatopic.dev/ask?x=1",
-    "该不该看 https://blog.qatopic.dev/ask?x=2",
-    "回头再看 https://blog.qatopic.dev/ask?x=3"
-  ]) {
-    const before = calls.length;
-    const { id, posted } = await send(text);
-    assert.equal(posted.body.archive.queued, 0);
-    assert.equal(posted.body.archive.intent, "ambiguous_instruction");
-    await sleep(30);
-    assert.equal(calls.length, before, "不明确指令不得自动抓取：" + text);
-    const act = await activity(env, id);
-    assert.equal(act.body.links[0].status, "unclear");
-    assert.equal(act.body.links[0].canArchive, true);
-    unclear.push(id);
+  const variantPageRequests = transport.requests
+    .filter(options => !options.path.startsWith("/img/")).length -
+    transport.requests.slice(0, requestsBeforeVariants).filter(options => !options.path.startsWith("/img/")).length;
+  const variantImageRequests = transport.requests.filter(options => options.path === "/img/real.png").length - imageBeforeVariants;
+  assert.equal(variantPageRequests, variants.length * 2, "每条消息仅各取一份链接 HTML");
+  assert.equal(variantImageRequests, variants.length, "每篇文章各取一次配图，书签不取配图");
+  assert.equal(transport.requests.some(options => options.path === "/img/logo.png"), false, "书签不得请求页面图片");
+  const snapshotDirs = await readdir(path.join(vaultDir, "archives", "snapshots"));
+  assert.equal(snapshotDirs.length, variants.length);
+  const bookmarkIds = messageIds.map(item => item.activity.links.find(link => link.status === "bookmark").bookmarkId);
+  for (const bookmarkId of bookmarkIds) assert.equal(snapshotDirs.includes(bookmarkId), false, "书签不得创建快照目录");
+  const db = new DatabaseSync(path.join(vaultDir, "archives", "state.sqlite"));
+  const bookmarkColumns = db.prepare("PRAGMA table_info(archive_bookmarks)").all().map(row => row.name).sort();
+  assert.deepEqual(bookmarkColumns, [
+    "attempt", "bookmark_id", "description", "job_kind", "link_index", "message_id",
+    "published_at", "revision", "scope", "site_name", "source_url", "title", "url_hash"
+  ]);
+  const bookmarkRows = db.prepare("SELECT * FROM archive_bookmarks ORDER BY rowid").all();
+  assert.equal(bookmarkRows.length, variants.length);
+  for (const row of bookmarkRows) {
+    assert.equal(row.title, "QA 合成站");
+    assert.match(row.description, /合成网站首页/);
+    assert.equal(row.site_name, "QA 合成站");
+    assert.equal(row.source_url, homeUrl);
+    assert.equal(row.url_hash, sha256Hex(homeUrl));
+    assert.equal(Object.values(row).some(value => typeof value === "string" && /<html|blocks|images/iu.test(value)), false);
   }
-  const saveOnly = await send("只保存，不分析 https://blog.qatopic.dev/saveonly");
-  assert.equal(saveOnly.posted.body.archive.intent, "save_only");
-  assert.equal(saveOnly.posted.body.archive.queued, 1);
-  await waitFor(env, saveOnly.id, links => links[0].status === "saved");
-  assert.equal(calls.length, 1);
+  const bookmarkJobRows = db.prepare("SELECT state, snapshot_id FROM archive_jobs WHERE link_index=0").all();
+  db.close();
+  assert.ok(bookmarkJobRows.length === variants.length);
+  for (const row of bookmarkJobRows) assert.equal(row.state, "done");
+  // 书签操作不重新联网或改写结果。
+  const callsBeforeBookmarkActions = transport.requests.length;
+  const firstBookmarkIndex = messageIds[0].activity.links.findIndex(link => link.status === "bookmark");
+  for (const route of ["archive", "archive/rejudge", "archive/retry"]) {
+    const result = await api(env, `/api/messages/${messageIds[0].id}/${route}`, {
+      method: "POST", json: { revision: messageIds[0].activity.revision, linkIndex: firstBookmarkIndex }
+    });
+    assert.equal(result.status, 200, route + " " + JSON.stringify(result.body));
+    if (result.body.links) assert.equal(result.body.links[firstBookmarkIndex].status, "bookmark");
+  }
+  await sleep(60);
+  assert.equal(transport.requests.length, callsBeforeBookmarkActions, "书签重试/手动/重新判断不得重新联网");
 
-  // URL 中的指令文字不参与识别；原记录仍保留完整 URL。
-  calls.length = 0;
-  const fragmentText = "以后复盘用 https://blog.qatopic.dev/plain?q=只留网址#别打开";
-  const fragment = await send(fragmentText);
-  assert.equal(fragment.posted.body.archive.intent, "default");
-  assert.equal(fragment.posted.body.archive.queued, 1);
-  const fragmentActivity = await waitFor(env, fragment.id, links => links[0].status === "saved");
-  assert.deepEqual(calls, ["https://blog.qatopic.dev/plain?q=只留网址#别打开"]);
-  const fragmentSnapshot = await api(env, "/api/archives/" + fragmentActivity.links[0].snapshotId);
-  assert.equal(fragmentSnapshot.body.sourceUrl, "https://blog.qatopic.dev/plain");
-  const listedMessages = await api(env, "/api/messages");
-  assert.equal(listedMessages.body.messages.find(message => message.id === fragment.id).text, fragmentText);
+  // 暂不确定：保留链接和原因，可重新判断或手动强制转存；登录页失败不冒充已保存。
+  const uncertainId = crypto.randomUUID();
+  await sendMessage(env, { id: uncertainId, text: "要不要打开 https://note.qatopic.dev/unknown" });
+  let uncertainActivity = await waitFor(env, uncertainId, links => links[0].status === "uncertain");
+  assert.equal(uncertainActivity.links[0].errorCode, "classification_insufficient");
+  assert.match(uncertainActivity.links[0].reason, /暂不确定是书签还是文章/);
+  assert.equal(uncertainActivity.links[0].canRetry, false);
+  assert.equal(uncertainActivity.links[0].canArchive, true);
+  assert.equal(uncertainActivity.links[0].canRejudge, true);
+  assert.equal("snapshotId" in uncertainActivity.links[0], false);
+  const uncertainRetry = await api(env, `/api/messages/${uncertainId}/archive/retry`, {
+    method: "POST", json: { revision: uncertainActivity.revision }
+  });
+  assert.equal(uncertainRetry.status, 200);
+  await sleep(40);
+  assert.equal((await activity(env, uncertainId)).body.links[0].status, "uncertain");
 
-  // 手动转存：拒抓/不明确的链接可按需转存。
-  const manualBefore = calls.length;
-  const manual = await api(env, `/api/messages/${skipped[0]}/archive`, {
-    method: "POST", json: { revision: (await activity(env, skipped[0])).body.revision, linkIndex: 0 }
+  const rejudgeId = crypto.randomUUID();
+  await sendMessage(env, { id: rejudgeId, text: "只留网址 https://note.qatopic.dev/unknown-rejudge" });
+  let rejudgeActivity = await waitFor(env, rejudgeId, links => links[0].status === "uncertain");
+  assert.equal(rejudgeActivity.links[0].errorCode, "classification_insufficient");
+  const rejudge = await api(env, `/api/messages/${rejudgeId}/archive/rejudge`, {
+    method: "POST", json: { revision: rejudgeActivity.revision, linkIndex: 0 }
+  });
+  assert.equal(rejudge.status, 200, JSON.stringify(rejudge.body));
+  assert.equal(rejudge.body.links[0].status, "pending");
+  rejudgeActivity = await waitFor(env, rejudgeId, links => links[0].status === "saved");
+  assert.equal(rejudgeActivity.links[0].title, "合成教程：从零开始");
+  assert.deepEqual(forceFlags.filter(flag => flag.path === "/unknown-rejudge").map(flag => flag.forceArticle), [false, false]);
+
+  const manualId = crypto.randomUUID();
+  await sendMessage(env, { id: manualId, text: "只保存，不分析 https://note.qatopic.dev/unknown-manual" });
+  let manualActivity = await waitFor(env, manualId, links => links[0].status === "uncertain");
+  const manual = await api(env, `/api/messages/${manualId}/archive`, {
+    method: "POST", json: { revision: manualActivity.revision, linkIndex: 0 }
   });
   assert.equal(manual.status, 200, JSON.stringify(manual.body));
-  await waitFor(env, skipped[0], links => links[0].status === "saved");
-  assert.equal(calls.length, manualBefore + 1);
-  const manualUnclear = await api(env, `/api/messages/${unclear[0]}/archive`, {
-    method: "POST", json: { revision: (await activity(env, unclear[0])).body.revision, linkIndex: 0 }
-  });
-  assert.equal(manualUnclear.status, 200);
-  await waitFor(env, unclear[0], links => links[0].status === "saved");
-  // 未给出的旧版本/无效链接位置被拒绝。
-  const staleRevision = await api(env, `/api/messages/${skipped[1]}/archive`, {
+  assert.equal(manual.body.links[0].status, "pending");
+  manualActivity = await waitFor(env, manualId, links => links[0].status === "saved");
+  const manualSnapshot = await api(env, "/api/archives/" + manualActivity.links[0].snapshotId);
+  assert.equal(manualSnapshot.status, 200);
+  assert.ok(manualSnapshot.body.blocks.some(block => block.type === "paragraph" && block.text.includes("信息不足")));
+  assert.deepEqual(forceFlags.filter(flag => flag.path === "/unknown-manual").map(flag => flag.forceArticle), [false, true]);
+  // 已保存/无法判定之外的旧版本或无效链接位置被拒绝。
+  const staleRevision = await api(env, `/api/messages/${manualId}/archive/rejudge`, {
     method: "POST", json: { revision: "not-the-revision", linkIndex: 0 }
   });
   assert.equal(staleRevision.status, 409);
-  const badIndex = await api(env, `/api/messages/${skipped[1]}/archive`, {
-    method: "POST", json: { revision: (await activity(env, skipped[1])).body.revision, linkIndex: 5 }
+  const badIndex = await api(env, `/api/messages/${manualId}/archive`, {
+    method: "POST", json: { revision: manualActivity.revision, linkIndex: 5 }
   });
   assert.equal(badIndex.status, 400);
-  await archive.close();
 
-  // 混合多链接：成功副本保留，重试只抓失败项；重复投递不重复建任务。
+  const loginId = crypto.randomUUID();
+  await sendMessage(env, { id: loginId, text: "别打开 https://login.qatopic.dev/login" });
+  let loginActivity = await waitFor(env, loginId, links => links[0].status === "failed");
+  assert.equal(loginActivity.links[0].errorCode, "login_required");
+  assert.equal(loginActivity.links[0].reason, "页面要求登录，未保存。");
+  assert.equal(loginActivity.links[0].canRetry, true);
+  const manualLogin = await api(env, `/api/messages/${loginId}/archive`, {
+    method: "POST", json: { revision: loginActivity.revision, linkIndex: 0 }
+  });
+  assert.equal(manualLogin.status, 200);
+  loginActivity = await waitFor(env, loginId, links => links[0].status === "failed");
+  assert.equal(loginActivity.links[0].errorCode, "login_required");
+  assert.deepEqual(forceFlags.filter(flag => flag.path === "/login").map(flag => flag.forceArticle), [false, true]);
+
+  // 历史笔记（无提交标记）：不自动抓取，状态暂不确定；手动重新判断按同样页面分类规则处理。
+  const historyId = crypto.randomUUID();
+  const historyText = "历史笔记 https://tutorial.qatopic.dev/learn/guide?from=history";
+  await vault.saveMessage({
+    id: historyId, text: historyText, category: "旧思", parentId: null, chapterId: null, attachments: [], images: []
+  });
+  await vault.consumeArchiveOutbox(historyId);
+  const historyCallsBefore = transport.requests.length;
+  await sleep(80);
+  const historyActivity = await activity(env, historyId);
+  assert.equal(historyActivity.status, 200);
+  assert.equal(historyActivity.body.links[0].status, "uncertain");
+  assert.equal(historyActivity.body.links[0].errorCode, "not_classified");
+  assert.equal(historyActivity.body.links[0].canArchive, true);
+  assert.equal(historyActivity.body.links[0].canRejudge, true);
+  assert.equal(transport.requests.length, historyCallsBefore, "历史笔记不得自动联网");
+  const historyRejudge = await api(env, `/api/messages/${historyId}/archive/rejudge`, {
+    method: "POST", json: { revision: historyActivity.body.revision, linkIndex: 0 }
+  });
+  assert.equal(historyRejudge.status, 200);
+  const historySaved = await waitFor(env, historyId, links => links[0].status === "saved");
+  assert.equal(historySaved.links[0].title, "合成教程：从零开始");
+  await archive.close();
+});
+
+test("R72/R75 混合多链接仅重试失败项，重复投递不重复任务", async t => {
+    // 混合多链接：成功副本保留，重试只抓失败项；重复投递不重复建任务。
   const mixedDir = await tempDir(t, "shiji-qa-mixed-");
   const mixedVault = await openVault(mixedDir);
   const fetchCount = new Map();
@@ -1014,6 +1180,7 @@ test("R72/R75 慢站回执、关闭重开、pending 恢复、外部改写/删除
   db.prepare("UPDATE archive_jobs SET state='running', started_at=?, snapshot_id=NULL, url=? WHERE message_id=?")
     .run(new Date().toISOString(), "https://blog.qatopic.dev/slow?token=secret#frag", slowId);
   db.prepare("DELETE FROM archive_publications WHERE message_id=?").run(slowId);
+  db.prepare("DELETE FROM archive_publication_history WHERE message_id=?").run(slowId);
   db.close();
   let recoveryCalls = 0;
   const recovered = await openTracked(t, {
@@ -1101,8 +1268,10 @@ test("R72/R75 慢站回执、关闭重开、pending 恢复、外部改写/删除
   const snapshotsAfterStale = await readdir(path.join(editDir, "archives", "snapshots"));
   assert.deepEqual(snapshotsAfterStale, []);
   const afterEdit = await activity(editEnv, duringId);
-  assert.equal(afterEdit.body.links[0].status, "not_queued");
+  assert.equal(afterEdit.body.links[0].status, "uncertain");
+  assert.equal(afterEdit.body.links[0].errorCode, "not_classified");
   assert.equal(afterEdit.body.links[0].canArchive, true);
+  assert.equal(afterEdit.body.links[0].canRejudge, true);
   assert.equal(editCalls, 1, "外部改写后不得自动重新抓取");
   // 手动转存新版本可以成功。
   const manualEdited = await api(editEnv, `/api/messages/${duringId}/archive`, {
@@ -1117,7 +1286,8 @@ test("R72/R75 慢站回执、关闭重开、pending 恢复、外部改写/删除
   assert.equal((await api(editEnv, "/api/archives/" + editedSnapshotId)).status, 404);
   assert.equal((await api(editEnv, "/api/archives/" + editedSnapshotId + "/images/0")).status, 404);
   const afterSecondEdit = await activity(editEnv, duringId);
-  assert.equal(afterSecondEdit.body.links[0].status, "not_queued");
+  assert.equal(afterSecondEdit.body.links[0].status, "uncertain");
+  assert.equal(afterSecondEdit.body.links[0].errorCode, "not_classified");
   assert.equal(editCalls, 2, "再次外部编辑不得自动重抓");
   // 外部删除记录：旧副本 404；运行中的任务标 stale。
   const deleteId = crypto.randomUUID();
@@ -1242,6 +1412,9 @@ test("R76/R80 所有权、快照完整性、关系 frontmatter 不改版本、�
   assert.equal((await api(env, `/api/messages/${ownerId}/archive`, {
     owner: "owner-b", method: "POST", json: { revision: ownerActivity.revision, linkIndex: 0 }
   })).status, 404);
+  assert.equal((await api(env, `/api/messages/${ownerId}/archive/rejudge`, {
+    owner: "owner-b", method: "POST", json: { revision: ownerActivity.revision, linkIndex: 0 }
+  })).status, 404);
   assert.equal((await api(env, "/api/archives/" + ownerSnapshot, { owner: "owner-a" })).status, 200);
   assert.equal((await api(env, "/api/archives/" + ownerSnapshot + "/images/0", { owner: "owner-a" })).status, 200);
 
@@ -1362,7 +1535,10 @@ test("R76/R80 所有权、快照完整性、关系 frontmatter 不改版本、�
   await rm(path.join(brokenDir, "archives"), { recursive: true, force: true });
   const recoveredActivity = await activity(brokenEnv, brokenId);
   assert.equal(recoveredActivity.status, 200);
-  assert.equal(recoveredActivity.body.links[0].status, "not_queued");
+  assert.equal(recoveredActivity.body.links[0].status, "uncertain");
+  assert.equal(recoveredActivity.body.links[0].errorCode, "not_classified");
+  assert.equal(recoveredActivity.body.links[0].canArchive, true);
+  assert.equal(recoveredActivity.body.links[0].canRejudge, true);
   const recoveredManual = await api(brokenEnv, `/api/messages/${brokenId}/archive`, {
     method: "POST", json: { revision: recoveredActivity.body.revision, linkIndex: 0 }
   });
@@ -1462,7 +1638,7 @@ test("R76/R79 本机服务：Vault 注入归档能力与私有目录，SQLite �
   assert.equal(listed.capabilities.conclusions, true);
   const form = new FormData();
   const messageId = crypto.randomUUID();
-  const rawText = "只留网址 https://blog.qatopic.dev/opt?token=secret#frag";
+  const rawText = "只留网址 https://example.com/blocked?token=secret#frag";
   form.set("id", messageId);
   form.set("text", rawText);
   form.set("category", "随手聊");
@@ -1472,9 +1648,11 @@ test("R76/R79 本机服务：Vault 注入归档能力与私有目录，SQLite �
   assert.equal(posted.message.text, rawText);
   assert.equal(posted.archive.ok, true);
   assert.equal(posted.archive.queued, 0);
-  assert.equal(posted.archive.intent, "opted_out");
+  assert.equal("intent" in posted.archive, false);
   const activityResponse = await (await fetch(server.base + `/api/messages/${messageId}/activity`)).json();
-  assert.equal(activityResponse.links[0].status, "opted_out");
+  assert.equal(activityResponse.links[0].status, "failed");
+  assert.equal(activityResponse.links[0].errorCode, "blocked_hostname");
+  assert.equal(activityResponse.links[0].reason, "不是可访问的公网地址。");
   const files = await readdir(path.join(vaultDir, "archives"));
   assert.ok(files.includes("state.sqlite"));
   assert.ok(files.includes("snapshots"));
@@ -1482,7 +1660,8 @@ test("R76/R79 本机服务：Vault 注入归档能力与私有目录，SQLite �
   await server.stop();
   const restarted = await startJournal({ JOURNAL_VAULT: vaultDir });
   const persisted = await (await fetch(restarted.base + `/api/messages/${messageId}/activity`)).json();
-  assert.equal(persisted.links[0].status, "opted_out");
+  assert.equal(persisted.links[0].status, "failed");
+  assert.equal(persisted.links[0].errorCode, "blocked_hostname");
   await restarted.stop();
 
   // SQLite 模式：无归档能力、接口 404、无归档目录/界面数据，原功能可用。
@@ -1506,6 +1685,9 @@ test("R76/R79 本机服务：Vault 注入归档能力与私有目录，SQLite �
   assert.equal((await fetch(sqlite.base + `/api/messages/${sqliteId}/archive/retry`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ revision: "x" })
   })).status, 404);
+  assert.equal((await fetch(sqlite.base + `/api/messages/${sqliteId}/archive/rejudge`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ revision: "x", linkIndex: 0 })
+  })).status, 404);
   assert.equal((await fetch(sqlite.base + "/api/archives/" + crypto.randomUUID())).status, 404);
   assert.equal((await fetch(sqlite.base + "/api/archives/" + crypto.randomUUID() + "/images/0")).status, 404);
   const sqliteMessages = await (await fetch(sqlite.base + "/api/messages")).json();
@@ -1519,24 +1701,20 @@ test("R76/R79 本机服务：Vault 注入归档能力与私有目录，SQLite �
   await sqlite.stop();
 });
 
-test("R72/R75/R79 提交标记恢复：保存与派发之间中断按指令补发，不抓取拒抓/不明确/无链接/不匹配标记", async t => {
+test("R72/R75/R79 提交标记恢复：保存与派发之间中断按页面分类补发，附言不影响，无链接/不匹配标记不联网", async t => {
+  const transport = fixtureRoutes({ "/unknown": htmlPage(AMBIGUOUS_HTML) });
   const dir = await tempDir(t, "shiji-qa-outbox-");
   const vault = await openVault(dir);
-  const calls = [];
-  const optId = crypto.randomUUID();
-  const optRaw = "https://blog.qatopic.dev/opt?token=secret#frag";
+  const homeUrl = "https://site.qatopic.dev/";
+  const postUrl = "https://tutorial.qatopic.dev/learn/guide?token=secret#frag";
+  const annotId = crypto.randomUUID();
   await vault.saveMessage({
-    id: optId, text: "只留网址 " + optRaw, category: "随手聊", parentId: null, chapterId: null, attachments: [], images: []
-  });
-  const unclearId = crypto.randomUUID();
-  await vault.saveMessage({
-    id: unclearId, text: "要不要打开 https://blog.qatopic.dev/ask", category: "随手聊",
+    id: annotId, text: `只留网址 ${homeUrl} 别打开 ${postUrl}`, category: "随手聊",
     parentId: null, chapterId: null, attachments: [], images: []
   });
-  const saveOnlyId = crypto.randomUUID();
-  const saveOnlyRaw = "https://blog.qatopic.dev/saveonly?token=secret";
+  const ambiguousId = crypto.randomUUID();
   await vault.saveMessage({
-    id: saveOnlyId, text: "只保存，不分析 " + saveOnlyRaw, category: "随手聊",
+    id: ambiguousId, text: "只保存，不分析 https://note.qatopic.dev/unknown", category: "随手聊",
     parentId: null, chapterId: null, attachments: [], images: []
   });
   const plainId = crypto.randomUUID();
@@ -1546,21 +1724,21 @@ test("R72/R75/R79 提交标记恢复：保存与派发之间中断按指令补�
   });
   const mismatchId = crypto.randomUUID();
   await vault.saveMessage({
-    id: mismatchId, text: "不匹配标记 https://blog.qatopic.dev/mismatch", category: "随手聊",
+    id: mismatchId, text: "不匹配标记 https://site.qatopic.dev/", category: "随手聊",
     parentId: null, chapterId: null, attachments: [], images: []
   });
   const missingId = crypto.randomUUID();
   const outboxDir = path.join(dir, "archive-outbox");
   const markerFiles = await readdir(outboxDir);
-  assert.ok(markerFiles.some(name => name === optId + ".json"));
-  assert.ok(markerFiles.some(name => name === saveOnlyId + ".json"));
+  assert.ok(markerFiles.some(name => name === annotId + ".json"));
+  assert.ok(markerFiles.some(name => name === ambiguousId + ".json"));
   // 校验属性：标记是普通文件；非 win32 检查 0700/0600。
-  const markerInfo = await lstat(path.join(outboxDir, optId + ".json"));
+  const markerInfo = await lstat(path.join(outboxDir, annotId + ".json"));
   assert.equal(markerInfo.isFile(), true);
   assert.equal(markerInfo.isSymbolicLink(), false);
   if (process.platform !== "win32") {
     assert.equal((await stat(outboxDir)).mode & 0o777, 0o700);
-    assert.equal((await stat(path.join(outboxDir, optId + ".json"))).mode & 0o777, 0o600);
+    assert.equal((await stat(path.join(outboxDir, annotId + ".json"))).mode & 0o777, 0o600);
   }
   // 篡改标记内容哈希与写入一个无对应记录的标记。
   const mismatchMarkerFile = path.join(outboxDir, mismatchId + ".json");
@@ -1575,30 +1753,40 @@ test("R72/R75/R79 提交标记恢复：保存与派发之间中断按指令补�
 
   const archive = await openTracked(t, {
     vault, vaultRoot: vault.rootPath(),
-    fetchArticle: async url => {
-      calls.push(url);
-      return fakeArticle({ title: "提交标记恢复", sourceUrl: displayUrl(url) });
-    }
+    fetchArticle: async (url, options) => await fetchArticlePage(url, {
+      ...options, lookup: transport.lookup, request: transport.request
+    }),
+    fetchImage: async (url, options) => await fetchImageResource(url, {
+      ...options, lookup: transport.lookup, request: transport.request
+    })
   });
-  t.after(() => archive.close());
   const env = { JOURNAL: vault, ARCHIVE: archive.capability };
-  const saveOnlyActivity = await waitFor(env, saveOnlyId, links => links[0].status === "saved");
-  assert.deepEqual(calls, [saveOnlyRaw], "仅可归档的新消息应补发，且只抓取一次");
-  const saveOnlySnapshot = await api(env, "/api/archives/" + saveOnlyActivity.links[0].snapshotId);
-  assert.equal(saveOnlySnapshot.body.sourceUrl, "https://blog.qatopic.dev/saveonly");
-  const optActivity = await activity(env, optId);
-  assert.equal(optActivity.body.links[0].status, "opted_out");
-  const unclearActivity = await activity(env, unclearId);
-  assert.equal(unclearActivity.body.links[0].status, "unclear");
-  await sleep(80);
-  assert.deepEqual(calls, [saveOnlyRaw], "拒抓、不明确、无链接及不匹配标记不得联网");
+  const annotActivity = await waitFor(env, annotId, links =>
+    links[0].status === "bookmark" && links[1].status === "saved");
+  assert.equal(annotActivity.links[0].url, homeUrl);
+  assert.equal(annotActivity.links[0].status, "bookmark");
+  assert.equal(annotActivity.links[0].title, "QA 合成站");
+  assert.equal(annotActivity.links[1].url, postUrl);
+  assert.equal(annotActivity.links[1].status, "saved");
+  assert.equal(annotActivity.links[1].title, "合成教程：从零开始");
+  const annotSnapshot = await api(env, "/api/archives/" + annotActivity.links[1].snapshotId);
+  assert.equal(annotSnapshot.status, 200);
+  assert.equal(annotSnapshot.body.sourceUrl, "https://tutorial.qatopic.dev/learn/guide");
+  const ambiguousActivity = await waitFor(env, ambiguousId, links => links[0].status === "uncertain");
+  assert.equal(ambiguousActivity.links[0].errorCode, "classification_insufficient");
+  await sleep(60);
+  const requestPaths = transport.requests.map(options => options.path).sort();
+  assert.deepEqual(requestPaths, ["/", "/img/real.png", "/learn/guide?token=secret", "/unknown"]);
+  assert.equal(transport.requests.some(options => options.path === "/img/logo.png"), false, "书签不得请求配图");
   const mismatchActivity = await activity(env, mismatchId);
-  assert.equal(mismatchActivity.body.links[0].status, "not_queued");
+  assert.equal(mismatchActivity.body.links[0].status, "uncertain");
+  assert.equal(mismatchActivity.body.links[0].errorCode, "not_classified");
   assert.equal(mismatchActivity.body.links[0].canArchive, true);
+  assert.equal(mismatchActivity.body.links[0].canRejudge, true);
+  assert.equal((await activity(env, missingId)).status, 404);
   const remaining = await readdir(outboxDir);
-  assert.equal(remaining.some(name => name === optId + ".json"), false, "已处理标记应清理");
-  assert.equal(remaining.some(name => name === unclearId + ".json"), false);
-  assert.equal(remaining.some(name => name === saveOnlyId + ".json"), false);
+  assert.equal(remaining.some(name => name === annotId + ".json"), false, "已处理标记应清理");
+  assert.equal(remaining.some(name => name === ambiguousId + ".json"), false);
   assert.equal(remaining.some(name => name === plainId + ".json"), false);
   assert.equal(remaining.some(name => name === mismatchId + ".json"), false, "不匹配标记应清理且不抓取");
   assert.equal(remaining.some(name => name === missingId + ".json"), false, "无记录标记应清理且不抓取");
@@ -1626,96 +1814,82 @@ test("R72/R75/R79 提交标记恢复：保存与派发之间中断按指令补�
   await blockArchive.close();
 });
 
-test("R72/R75 归档恢复：Vault 保存成功但意图尚未持久化时中断（保存与派发之间），重启后应自动补发", async t => {
-  const dir = await tempDir(t, "shiji-qa-save-dispatch-");
-  const vault = await openVault(dir);
-  const id = crypto.randomUUID();
-  const text = "保存后中断 https://blog.qatopic.dev/crash?token=secret#frag";
-  // 模拟中断发生在 Vault 已原子保存、归档意图尚未写入 state.sqlite 的窗口。
-  await vault.saveMessage({
-    id, text, category: "随手聊", parentId: null, chapterId: null, attachments: [], images: []
-  });
-  let calls = 0;
-  const archive = await openTracked(t, {
-    vault, vaultRoot: vault.rootPath(),
-    fetchArticle: async () => {
-      calls++;
-      return fakeArticle({ title: "恢复文章", sourceUrl: "https://blog.qatopic.dev/crash" });
-    }
-  });
-  t.after(() => archive.close());
-  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
-  await sleep(250);
-  const state = await activity(env, id);
-  assert.equal(calls, 1,
-    "保存在保存与派发之间中断后，重启应自动补发归档任务；实际抓取次数=" + calls +
-    "，activity=" + JSON.stringify(state.body));
-  const settled = await waitFor(env, id, links => links[0].status === "saved");
-  assert.match(settled.links[0].snapshotId, /^[0-9a-f-]{36}$/u);
-});
-
-test("R72/R75 归档恢复：无提交标记时 200 等权重试仍补建任务，重复重试与拒抓重试不重复抓取", async t => {
+test("R72/R75 归档恢复：无提交标记时 200 等权重试仍按页面分类补建任务，重复重试不重复抓取", async t => {
+  const transport = fixtureRoutes();
   const dir = await tempDir(t, "shiji-qa-retry-200-");
   const vault = await openVault(dir);
   const id = crypto.randomUUID();
-  const text = "无标记重试 https://blog.qatopic.dev/retry200?token=secret";
+  const text = `别打开 https://site.qatopic.dev/ 只保存，不分析 https://tutorial.qatopic.dev/learn/guide?token=secret`;
   await vault.saveMessage({
     id, text, category: "随手聊", parentId: null, chapterId: null, attachments: [], images: []
   });
   // 模拟旧记录/标记已清理：启动时不依赖标记，只由 200 归档确认补建。
   await vault.consumeArchiveOutbox(id);
-  const optId = crypto.randomUUID();
+  const unknownId = crypto.randomUUID();
+  const unknownText = "只留网址 https://note.qatopic.dev/unknown";
   await vault.saveMessage({
-    id: optId, text: "只留网址 https://blog.qatopic.dev/opt200", category: "随手聊",
+    id: unknownId, text: unknownText, category: "随手聊",
     parentId: null, chapterId: null, attachments: [], images: []
   });
-  await vault.consumeArchiveOutbox(optId);
-  let calls = 0;
+  await vault.consumeArchiveOutbox(unknownId);
   const archive = await openTracked(t, {
     vault, vaultRoot: vault.rootPath(),
-    fetchArticle: async () => {
-      calls++;
-      return fakeArticle({ title: "无标记重试成功", sourceUrl: "https://blog.qatopic.dev/retry200" });
-    }
+    fetchArticle: async (url, options) => await fetchArticlePage(url, {
+      ...options, lookup: transport.lookup, request: transport.request
+    }),
+    fetchImage: async (url, options) => await fetchImageResource(url, {
+      ...options, lookup: transport.lookup, request: transport.request
+    })
   });
-  t.after(() => archive.close());
   const env = { JOURNAL: vault, ARCHIVE: archive.capability };
   await sleep(80);
-  assert.equal(calls, 0, "无标记记录启动时不得自动抓取");
+  assert.equal(transport.requests.length, 0, "无标记记录启动时不得自动抓取");
 
   const replay = await sendMessage(env, { id, text });
   assert.equal(replay.status, 200, JSON.stringify(replay.body));
   assert.equal(replay.body.archive?.ok, true, JSON.stringify(replay.body));
-  assert.equal(replay.body.archive.queued, 1);
-  const settled = await waitFor(env, id, links => links[0].status === "saved");
-  const snapshotId = settled.links[0].snapshotId;
-  assert.equal(calls, 1);
+  assert.equal(replay.body.archive.queued, 2);
+  assert.equal("intent" in replay.body.archive, false);
+  const settled = await waitFor(env, id, links =>
+    links[0].status === "bookmark" && links[1].status === "saved");
+  const savedSnapshotId = settled.links[1].snapshotId;
+  assert.equal(settled.links[1].title, "合成教程：从零开始");
+  assert.equal(transport.requests.filter(options => options.path === "/").length, 1);
+  assert.equal(transport.requests.filter(options => options.path.startsWith("/learn/guide")).length, 1);
+  assert.equal(transport.requests.filter(options => options.path === "/img/real.png").length, 1);
+  assert.equal(transport.requests.some(options => options.path === "/img/logo.png"), false);
   // 再次等权重试不重复建任务或抓取，快照不变；冲突正文 409 不改变任务。
   const replayAgain = await sendMessage(env, { id, text });
   assert.equal(replayAgain.status, 200);
   assert.equal(replayAgain.body.archive?.queued, 0);
   await sleep(80);
-  assert.equal(calls, 1);
+  assert.equal(transport.requests.filter(options => options.path === "/").length, 1);
+  assert.equal(transport.requests.filter(options => options.path.startsWith("/learn/guide")).length, 1);
+  assert.equal(transport.requests.filter(options => options.path === "/img/real.png").length, 1);
   const conflict = await sendMessage(env, { id, text: text + "改写" });
   assert.equal(conflict.status, 409);
   await sleep(50);
-  assert.equal(calls, 1);
   const still = await activity(env, id);
-  assert.equal(still.body.links[0].snapshotId, snapshotId);
-  // 拒抓消息的 200 等权重试仍不联网。
-  const optReplay = await sendMessage(env, { id: optId, text: "只留网址 https://blog.qatopic.dev/opt200" });
-  assert.equal(optReplay.status, 200, JSON.stringify(optReplay.body));
-  assert.equal(optReplay.body.archive.ok, true);
-  assert.equal(optReplay.body.archive.queued, 0);
-  assert.equal(optReplay.body.archive.intent, "opted_out");
+  assert.equal(still.body.links[1].snapshotId, savedSnapshotId);
+  // 无标记的暂不确定页面经 200 重试补建后按页面分类为 uncertain，重复 200 仍不重复抓取。
+  const unknownReplay = await sendMessage(env, { id: unknownId, text: unknownText });
+  assert.equal(unknownReplay.status, 200, JSON.stringify(unknownReplay.body));
+  assert.equal(unknownReplay.body.archive.ok, true);
+  assert.equal(unknownReplay.body.archive.queued, 1);
+  const unknownSettled = await waitFor(env, unknownId, links => links[0].status === "uncertain");
+  assert.equal(unknownSettled.links[0].errorCode, "classification_insufficient");
+  assert.equal(transport.requests.filter(options => options.path === "/unknown").length, 1);
+  const unknownAgain = await sendMessage(env, { id: unknownId, text: unknownText });
+  assert.equal(unknownAgain.status, 200);
+  assert.equal(unknownAgain.body.archive?.queued, 0);
   await sleep(50);
-  assert.equal(calls, 1);
-  const optActivity = await activity(env, optId);
-  assert.equal(optActivity.body.links[0].status, "opted_out");
+  assert.equal(transport.requests.filter(options => options.path === "/unknown").length, 1);
   const db = new DatabaseSync(path.join(dir, "archives", "state.sqlite"));
-  const jobCount = db.prepare("SELECT COUNT(*) AS count FROM archive_jobs WHERE message_id=?").get(id).count;
+  const jobCounts = db.prepare("SELECT COUNT(*) AS count FROM archive_jobs WHERE message_id=?").get(id).count;
+  const unknownJobs = db.prepare("SELECT COUNT(*) AS count FROM archive_jobs WHERE message_id=?").get(unknownId).count;
   db.close();
-  assert.equal(jobCount, 1, "重复 200 重试不得重复建任务");
+  assert.equal(jobCounts, 2, "重复 200 重试不得重复建任务");
+  assert.equal(unknownJobs, 1);
   await archive.close();
 });
 
@@ -1747,4 +1921,277 @@ test("R72/R75 归档恢复：Vault 保存后响应丢失，客户端等权重试
     "等权重试应补建归档任务；实际抓取次数=" + calls + "，activity=" + JSON.stringify(state.body));
   const settled = await waitFor(env, id, links => links[0].status === "saved");
   assert.match(settled.links[0].snapshotId, /^[0-9a-f-]{36}$/u);
+});
+
+test("R72/R75/R79 未存全可重试：新尝试生成新不可变副本并保留旧副本，重试失败保留上次副本，单图超时保留部分正文", async t => {
+  let partialCalls = 0;
+  let partialFailCalls = 0;
+  const transport = fixtureRoutes({
+    "/partial": () => {
+      partialCalls++;
+      return htmlPage(partialCalls === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML);
+    },
+    "/partial-fail": () => {
+      partialFailCalls++;
+      if (partialFailCalls === 1) return htmlPage(PARTIAL_HTML);
+      if (partialFailCalls === 2) {
+        return { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("<html><body>unavailable</body></html>") };
+      }
+      return htmlPage(GOOD_ONLY_HTML);
+    }
+  });
+  const vaultDir = await tempDir(t, "shiji-qa-history-");
+  const vault = await openVault(vaultDir);
+  const archive = await archiveWithTransport(t, transport, { vault });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+
+  // 无查询参数的未存全副本：重试成功生成新 attempt 与新快照，旧快照继续可按原 id 读取。
+  const firstId = crypto.randomUUID();
+  await sendMessage(env, { id: firstId, text: "缺图重试 https://blog.qatopic.dev/partial" });
+  let firstActivity = await waitFor(env, firstId, links => links[0].status === "partial");
+  assert.equal(firstActivity.links[0].canRetry, true);
+  assert.equal(firstActivity.links[0].imageCount, 1);
+  assert.equal(firstActivity.links[0].missingImages, 2);
+  const oldSnapshotId = firstActivity.links[0].snapshotId;
+  const oldSnapshot = await api(env, "/api/archives/" + oldSnapshotId);
+  assert.equal(oldSnapshot.status, 200);
+  assert.equal(oldSnapshot.body.partial, true);
+  assert.equal(oldSnapshot.body.title, "未存全的配图文章");
+  assert.equal(oldSnapshot.body.images[0].status, "saved");
+  assert.equal(oldSnapshot.body.images[0].caption, "正常图注");
+  assert.equal(oldSnapshot.body.images[1].status, "missing");
+  assert.equal(oldSnapshot.body.images[1].caption, "缺失图注");
+  assert.equal(oldSnapshot.body.images[1].reason, "http_404");
+  const retried = await api(env, `/api/messages/${firstId}/archive/retry`, {
+    method: "POST", json: { revision: firstActivity.revision }
+  });
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  assert.equal(retried.body.links[0].status, "pending");
+  firstActivity = await waitFor(env, firstId, links => links[0].status === "saved");
+  const newSnapshotId = firstActivity.links[0].snapshotId;
+  assert.notEqual(newSnapshotId, oldSnapshotId);
+  assert.equal(firstActivity.links[0].missingImages, 0);
+  assert.equal(firstActivity.links[0].imageCount, 1);
+  const newSnapshot = await api(env, "/api/archives/" + newSnapshotId);
+  assert.equal(newSnapshot.status, 200);
+  assert.equal(newSnapshot.body.title, "配图补全后的文章");
+  assert.equal(newSnapshot.body.partial, false);
+  const oldStill = await api(env, "/api/archives/" + oldSnapshotId);
+  assert.equal(oldStill.status, 200, "重试后旧副本仍可按原 id 读取");
+  assert.equal(oldStill.body.title, "未存全的配图文章");
+  assert.equal(oldStill.body.partial, true);
+  const oldImage = await api(env, oldSnapshot.body.images[0].url);
+  assert.equal(oldImage.status, 200);
+  assert.deepEqual(oldImage.body, PNG);
+  assert.equal(partialCalls, 2);
+  // 再次重试已完整副本不重新抓取。
+  await api(env, `/api/messages/${firstId}/archive/retry`, {
+    method: "POST", json: { revision: firstActivity.revision }
+  });
+  await sleep(50);
+  assert.equal(partialCalls, 2);
+
+  // 重试失败保留上一次副本 id 与旧副本；再次重试恢复后发布新版本。
+  const secondId = crypto.randomUUID();
+  await sendMessage(env, { id: secondId, text: "重试失败也保留 https://blog.qatopic.dev/partial-fail" });
+  let secondActivity = await waitFor(env, secondId, links => links[0].status === "partial");
+  const previousSnapshotId = secondActivity.links[0].snapshotId;
+  await api(env, `/api/messages/${secondId}/archive/retry`, {
+    method: "POST", json: { revision: secondActivity.revision }
+  });
+  secondActivity = await waitFor(env, secondId, links => links[0].status === "failed");
+  assert.equal(secondActivity.links[0].errorCode, "http_503");
+  assert.equal(secondActivity.links[0].previousSnapshotId, previousSnapshotId);
+  assert.equal(secondActivity.links[0].canRetry, true);
+  const previous = await api(env, "/api/archives/" + previousSnapshotId);
+  assert.equal(previous.status, 200);
+  assert.equal(previous.body.title, "未存全的配图文章");
+  await api(env, `/api/messages/${secondId}/archive/retry`, {
+    method: "POST", json: { revision: secondActivity.revision }
+  });
+  secondActivity = await waitFor(env, secondId, links => links[0].status === "saved");
+  assert.notEqual(secondActivity.links[0].snapshotId, previousSnapshotId);
+  assert.equal(partialFailCalls, 3);
+  assert.equal((await api(env, "/api/archives/" + previousSnapshotId)).status, 200);
+
+  // 重启后历史快照与当前快照都保留，启动清理不删除历史快照。
+  await archive.close();
+  const snapshotDirsBefore = await readdir(path.join(vaultDir, "archives", "snapshots"));
+  assert.ok(snapshotDirsBefore.includes(oldSnapshotId));
+  assert.ok(snapshotDirsBefore.includes(newSnapshotId));
+  assert.ok(snapshotDirsBefore.includes(previousSnapshotId));
+  const restarted = await openTracked(t, {
+    vault, vaultRoot: vault.rootPath(),
+    fetchArticle: async () => { throw new Error("restart must not fetch"); }
+  });
+  const restartedEnv = { JOURNAL: vault, ARCHIVE: restarted.capability };
+  assert.equal((await api(restartedEnv, "/api/archives/" + oldSnapshotId)).status, 200);
+  assert.equal((await api(restartedEnv, "/api/archives/" + newSnapshotId)).status, 200);
+  assert.equal((await api(restartedEnv, "/api/archives/" + previousSnapshotId)).status, 200);
+  const afterRestart = await activity(restartedEnv, firstId);
+  assert.equal(afterRestart.body.links[0].status, "saved");
+  assert.equal(afterRestart.body.links[0].snapshotId, newSnapshotId);
+  const snapshotDirsAfter = await readdir(path.join(vaultDir, "archives", "snapshots"));
+  for (const id of [oldSnapshotId, newSnapshotId, previousSnapshotId]) assert.ok(snapshotDirsAfter.includes(id));
+  const db = new DatabaseSync(path.join(vaultDir, "archives", "state.sqlite"));
+  const historyRows = db.prepare("SELECT snapshot_id FROM archive_publication_history WHERE message_id=?").all(firstId);
+  db.close();
+  assert.deepEqual(historyRows.map(row => row.snapshot_id).sort(), [oldSnapshotId, newSnapshotId].sort());
+  await restarted.close();
+
+  // 单张配图超时记为缺失并保留部分正文，不使整个任务失败。
+  const timeoutTransport = routesHandler({
+    "/timeout-article": htmlPage(htmlArticle({
+      title: "单图超时文章",
+      head: "<meta name=\"author\" content=\"合成作者\"><meta property=\"article:published_time\" content=\"2025-05-04T08:00:00Z\">",
+      paragraphs: [
+        "单图超时的第一段正文，用于验证某一张配图超时只标记缺失并保留其余正文与正常配图，不使任务失败。",
+        "单图超时的第二段正文，继续补充足够文字以通过正文抽取阈值检查并可以独立阅读。"
+      ],
+      body: "<figure><img data-src=\"/img/real.png\" alt=\"正常配图\"><figcaption>正常图注</figcaption></figure>" +
+        "<figure><img data-src=\"/img/timeout.png\" alt=\"超时配图\"><figcaption>超时图注</figcaption></figure>"
+    })),
+    "/img/real.png": { status: 200, headers: { "content-type": "image/png" }, body: PNG },
+    "/img/timeout.png": async () => {
+      await sleep(350);
+      return { status: 200, headers: { "content-type": "image/png" }, body: PNG };
+    }
+  });
+  const timeoutDir = await tempDir(t, "shiji-qa-image-timeout-");
+  const timeoutVault = await openVault(timeoutDir);
+  const timeoutArchive = await archiveWithTransport(t, timeoutTransport, {
+    vault: timeoutVault,
+    limits: { ...ARCHIVE_LIMITS, requestTimeoutMs: 120, jobTimeoutMs: 5000 }
+  });
+  const timeoutEnv = { JOURNAL: timeoutVault, ARCHIVE: timeoutArchive.capability };
+  const timeoutId = crypto.randomUUID();
+  await sendMessage(timeoutEnv, { id: timeoutId, text: "单图超时 https://blog.qatopic.dev/timeout-article" });
+  const timeoutActivity = await waitFor(timeoutEnv, timeoutId, links => links[0].status === "partial" || links[0].status === "failed");
+  assert.equal(timeoutActivity.links[0].status, "partial");
+  assert.equal(timeoutActivity.links[0].imageCount, 1);
+  assert.equal(timeoutActivity.links[0].missingImages, 1);
+  const timeoutSnapshot = await api(timeoutEnv, "/api/archives/" + timeoutActivity.links[0].snapshotId);
+  assert.equal(timeoutSnapshot.status, 200);
+  assert.equal(timeoutSnapshot.body.partial, true);
+  assert.ok(timeoutSnapshot.body.blocks.some(block => block.type === "paragraph" && block.text.includes("单图超时")));
+  assert.equal(timeoutSnapshot.body.images[0].status, "saved");
+  assert.equal(timeoutSnapshot.body.images[1].status, "missing");
+  assert.equal(timeoutSnapshot.body.images[1].reason, "timeout");
+  assert.equal(timeoutSnapshot.body.images[1].caption, "超时图注");
+  const timeoutDb = new DatabaseSync(path.join(timeoutDir, "archives", "state.sqlite"));
+  const timeoutJob = timeoutDb.prepare("SELECT state, error_code FROM archive_jobs WHERE message_id=?").get(timeoutId);
+  timeoutDb.close();
+  assert.equal(timeoutJob.state, "done");
+  assert.equal(timeoutJob.error_code, null);
+  await timeoutArchive.close();
+});
+
+test("R79 未存全链接带查询或片段时重试应生效并生成新不可变快照", async t => {
+  let calls = 0;
+  const transport = fixtureRoutes({
+    "/partial-query": () => {
+      calls++;
+      return htmlPage(calls === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML);
+    }
+  });
+  const dir = await tempDir(t, "shiji-qa-partial-query-");
+  const vault = await openVault(dir);
+  const archive = await archiveWithTransport(t, transport, { vault });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const id = crypto.randomUUID();
+  const rawText = "缺图 https://blog.qatopic.dev/partial-query?from=feed#frag";
+  await sendMessage(env, { id, text: rawText });
+  let state = await waitFor(env, id, links => links[0].status === "partial");
+  const oldSnapshotId = state.links[0].snapshotId;
+  assert.equal(state.links[0].canRetry, true);
+  const retried = await api(env, `/api/messages/${id}/archive/retry`, {
+    method: "POST", json: { revision: state.revision }
+  });
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  assert.equal(retried.body.links[0].status, "pending",
+    "带查询/片段的未存全副本重试应重新排队；实际=" + JSON.stringify(retried.body.links[0]));
+  assert.equal(calls, 1);
+  state = await waitFor(env, id, links => links[0].status === "saved", { timeout: 3000 });
+  assert.equal(calls, 2, "重试应重新抓取页面并生成新快照");
+  assert.notEqual(state.links[0].snapshotId, oldSnapshotId);
+  assert.equal(state.links[0].title, "配图补全后的文章");
+  assert.equal((await api(env, "/api/archives/" + oldSnapshotId)).status, 200, "旧未存全快照仍可按原 id 读取");
+  assert.equal((await api(env, "/api/archives/" + state.links[0].snapshotId)).status, 200);
+  await archive.close();
+});
+
+test("R76/R80 旧版归档数据迁移：旧 state.sqlite 无新列/新表时旧副本仍可读且启动不自动回扫", async t => {
+  const dir = await tempDir(t, "shiji-qa-old-store-");
+  const vault = await openVault(dir);
+  const messageId = crypto.randomUUID();
+  const rawText = "旧版记录 https://blog.qatopic.dev/old?token=secret#frag";
+  await vault.saveMessage({
+    id: messageId, text: rawText, category: "随手聊", parentId: null, chapterId: null, attachments: [], images: []
+  });
+  await vault.consumeArchiveOutbox(messageId);
+  const record = await vault.readRecord(messageId);
+  const snapshotId = crypto.randomUUID();
+  const archivedAt = "2025-01-02T03:04:05.000Z";
+  const snapshotDir = path.join(dir, "archives", "snapshots", snapshotId);
+  await mkdir(snapshotDir, { recursive: true });
+  await mkdir(path.join(dir, "archives", "staging"), { recursive: true });
+  const manifest = {
+    version: 1, id: snapshotId, savedAt: archivedAt, title: "旧版保存副本", siteName: "合成站",
+    sourceUrl: "https://blog.qatopic.dev/old",
+    source: {
+      scope: "local-owner", messageId, revision: record.revision,
+      linkIndex: 0, jobKind: "article", urlHash: sha256Hex(rawText.slice(rawText.indexOf("https://")))
+    },
+    blocks: [
+      { type: "heading", level: 2, text: "旧版保存副本" },
+      { type: "paragraph", text: "旧版保存的正文副本内容足够长，用于验证升级迁移后仍可独立阅读。" }
+    ],
+    images: [], omittedImages: 0, partial: false
+  };
+  await writeFile(path.join(snapshotDir, "manifest.json"), JSON.stringify(manifest));
+  const db = new DatabaseSync(path.join(dir, "archives", "state.sqlite"));
+  db.exec(`
+    CREATE TABLE archive_messages (message_id TEXT PRIMARY KEY, scope TEXT NOT NULL, revision TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE TABLE archive_jobs (id TEXT PRIMARY KEY, scope TEXT NOT NULL, message_id TEXT NOT NULL, revision TEXT NOT NULL, link_index INTEGER NOT NULL, job_kind TEXT NOT NULL, url TEXT NOT NULL, display_url TEXT NOT NULL, state TEXT NOT NULL, attempt INTEGER NOT NULL, error_code TEXT, error_detail TEXT, snapshot_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, UNIQUE (scope, message_id, revision, link_index, job_kind));
+    CREATE TABLE archive_publications (scope TEXT NOT NULL, message_id TEXT NOT NULL, revision TEXT NOT NULL, link_index INTEGER NOT NULL, job_kind TEXT NOT NULL, attempt INTEGER NOT NULL, snapshot_id TEXT NOT NULL, state TEXT NOT NULL, title TEXT NOT NULL, missing_images INTEGER NOT NULL, image_count INTEGER NOT NULL, published_at TEXT NOT NULL, PRIMARY KEY (scope, message_id, revision, link_index, job_kind));
+  `);
+  db.prepare("INSERT INTO archive_messages (message_id, scope, revision, created_at) VALUES (?,?,?,?)")
+    .run(messageId, "local-owner", record.revision, record.row.created_at);
+  const jobId = crypto.randomUUID();
+  db.prepare("INSERT INTO archive_jobs (id, scope, message_id, revision, link_index, job_kind, url, display_url, state, attempt, snapshot_id, created_at, updated_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run(jobId, "local-owner", messageId, record.revision, 0, "article",
+      "https://blog.qatopic.dev/old", "https://blog.qatopic.dev/old", "done", 1, snapshotId,
+      archivedAt, archivedAt, archivedAt);
+  db.prepare("INSERT INTO archive_publications (scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run("local-owner", messageId, record.revision, 0, "article", 1, snapshotId, "saved", "旧版保存副本", 0, 0, archivedAt);
+  db.close();
+
+  let calls = 0;
+  const archive = await openTracked(t, {
+    vault, vaultRoot: vault.rootPath(),
+    fetchArticle: async () => { calls++; return fakeArticle({ title: "不应回扫" }); }
+  });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  await sleep(80);
+  assert.equal(calls, 0, "旧版已发布记录不得因规则变化自动回扫");
+  const act = await waitFor(env, messageId, links => links[0].status === "saved", { timeout: 1000 });
+  assert.equal(act.links[0].snapshotId, snapshotId);
+  assert.equal(act.links[0].title, "旧版保存副本");
+  const snapshot = await api(env, "/api/archives/" + snapshotId);
+  assert.equal(snapshot.status, 200, JSON.stringify(snapshot.body));
+  assert.equal(snapshot.body.title, "旧版保存副本");
+  assert.equal(snapshot.body.sourceUrl, "https://blog.qatopic.dev/old");
+  assert.ok(snapshot.body.blocks.some(block => block.type === "paragraph" && block.text.includes("升级迁移")));
+  const migratedDb = new DatabaseSync(path.join(dir, "archives", "state.sqlite"));
+  const columns = migratedDb.prepare("PRAGMA table_info(archive_jobs)").all().map(row => row.name);
+  const history = migratedDb.prepare("SELECT snapshot_id, state FROM archive_publication_history WHERE message_id=?").all(messageId);
+  const bookmarkTable = migratedDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='archive_bookmarks'").get();
+  migratedDb.close();
+  assert.ok(columns.includes("manual_article"));
+  assert.deepEqual(history.map(row => ({ snapshot_id: row.snapshot_id, state: row.state })),
+    [{ snapshot_id: snapshotId, state: "saved" }]);
+  assert.equal(bookmarkTable?.name, "archive_bookmarks");
+  const dirs = await readdir(path.join(dir, "archives", "snapshots"));
+  assert.ok(dirs.includes(snapshotId));
+  await archive.close();
 });

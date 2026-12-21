@@ -9,7 +9,9 @@ import { openVault } from "../../vault.mjs";
 import { openArchive } from "../../archive.mjs";
 import { ARCHIVE_LIMITS, fetchArticlePage, fetchImageResource } from "../../archive-fetch.mjs";
 import {
-  PNG, createMockTransport, fakeArticle, htmlArticle
+  AMBIGUOUS_HTML, DIRECTORY_HTML, EVIL_HTML, GOOD_ONLY_HTML, HOME_HTML, LOGIN_HTML,
+  PARTIAL_HTML, PLAIN_ARTICLE_HTML, PNG, PROJECT_HTML, SAVED_HTML, TOOL_HTML, TUTORIAL_HTML,
+  createMockTransport, fakeArticle, htmlArticle
 } from "./archive-qa-mock.mjs";
 
 const vaultDir = process.argv[2];
@@ -24,69 +26,80 @@ function logCall(kind, url) {
   } catch {}
 }
 
-function html(body, title = "合成文章标题") {
-  return {
-    status: 200,
-    headers: { "content-type": "text/html; charset=utf-8" },
-    body: Buffer.from(htmlArticle({ title, paragraphs: body.paragraphs, body: body.extra || "" }))
-  };
+function page(body, extra = {}) {
+  return { status: 200, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from(body), ...extra };
 }
 
+function articleHtml(title, paragraphs, extra = {}) {
+  return htmlArticle({
+    title,
+    head: "<meta name=\"author\" content=\"合成作者\"><meta property=\"article:published_time\" content=\"2025-04-01T08:00:00Z\">",
+    paragraphs,
+    body: extra.body || ""
+  });
+}
+
+let partialCalls = 0;
+let partialQueryCalls = 0;
 let flakyAttempts = 0;
+let rejudgeCalls = 0;
 const routes = {
-  "/saved": html({
-    paragraphs: [
-      "第一段合成正文，用来验证原站断开并重启服务后仍能打开当时保存的本地副本。",
-      "第二段合成正文，继续补充内容以确保正文抽取阈值通过并且可以独立阅读。"
-    ],
-    extra: "<img src=\"/good.png\" alt=\"合成配图\">"
-  }, "本地保存文章"),
-  "/slow": {
-    delay: 1500,
-    ...html({
-      paragraphs: [
-        "慢站文章正文第一段，用于验证发送回执不等待网络且面板会持续轮询状态。",
-        "慢站文章正文第二段，继续补充足够文字以通过正文抽取的长度阈值。"
-      ]
-    }, "慢站文章")
-  },
+  "/": page(HOME_HTML),
+  "/blog/": page(DIRECTORY_HTML),
+  "/tools/json": page(TOOL_HTML),
+  "/qatopic/demo": page(PROJECT_HTML),
+  "/learn/guide": page(TUTORIAL_HTML),
+  "/posts/plain": page(PLAIN_ARTICLE_HTML),
+  "/saved": page(SAVED_HTML),
+  "/good": page(GOOD_ONLY_HTML),
+  "/slow": page(articleHtml("慢站文章", [
+    "慢站文章正文第一段，用于验证发送回执不等待网络且面板会持续轮询状态，内容足够长用于抽取。",
+    "慢站文章正文第二段，继续补充足够文字以通过正文抽取的长度阈值并可以独立阅读。"
+  ]), { delay: 1500 }),
   "/flaky": () => {
     flakyAttempts++;
     if (flakyAttempts === 1) {
-      return {
-        status: 503,
-        headers: { "content-type": "text/html; charset=utf-8" },
-        body: Buffer.from("<html><body>service unavailable</body></html>")
-      };
+      return { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("<html><body>unavailable</body></html>") };
     }
-    return html({
-      paragraphs: [
-        "重试成功后的文章正文第一段，用于验证只重试失败的链接并保留其他成功副本。",
-        "重试成功后的文章正文第二段，继续补充内容以通过正文抽取阈值检查。"
-      ]
-    }, "重试成功文章");
+    return page(articleHtml("重试成功文章", [
+      "重试成功后的文章正文第一段，用于验证只重试失败的链接并保留其他成功副本，内容足够长用于抽取。",
+      "重试成功后的文章正文第二段，继续补充内容以通过正文抽取阈值检查并可以独立阅读。"
+    ]));
   },
-  "/good2": html({
-    paragraphs: [
-      "成功链接文章的第一段正文，用于核对多链接场景中成功副本不被重抓或覆盖。",
-      "成功链接文章的第二段正文，继续补充足够文字以通过抽取长度检查。"
-    ]
-  }, "成功链接文章"),
-  "/partial": html({
-    paragraphs: [
-      "带配图文章第一段正文，用于核对合法配图保存、缺失配图提示与超出上限的省略计数。",
-      "带配图文章第二段正文，继续补充足够文字以通过正文抽取阈值检查。"
-    ],
-    extra: "<img src=\"/good.png\" alt=\"保留配图\"><img src=\"/missing.png\" alt=\"缺失配图\"><img src=\"/omitted.png\" alt=\"超出配图\">"
-  }, "部分配图文章"),
-  "/evil": html({
-    paragraphs: ["这是恶意页面合成正文，页面内嵌脚本和远程资源都不应被请求或执行。"],
-    extra: "<img src=\"/good.png\" alt=\"正文配图\"><script>window.__pwn=1;fetch('https://evil.test/beacon')</script>" +
-      "<iframe src=\"https://evil.test/frame\"></iframe><link rel=\"stylesheet\" href=\"https://evil.test/style.css\">" +
-      "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/next\">"
-  }, "恶意页面合成"),
-  "/good.png": { status: 200, headers: { "content-type": "image/png" }, body: PNG },
-  "/missing.png": { status: 404, headers: { "content-type": "text/plain" }, body: Buffer.from("missing") }
+  "/good2": page(articleHtml("成功链接文章", [
+    "成功链接文章的第一段正文，用于核对多链接场景中成功副本不被重抓或覆盖，内容足够长用于抽取。",
+    "成功链接文章的第二段正文，继续补充足够文字以通过抽取长度检查并可以独立阅读。"
+  ])),
+  "/partial": () => {
+    partialCalls++;
+    return page(partialCalls === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML);
+  },
+  "/partial-query": () => {
+    partialQueryCalls++;
+    return page(partialQueryCalls === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML);
+  },
+  "/unknown": page(AMBIGUOUS_HTML),
+  "/unknown-rejudge": () => {
+    rejudgeCalls++;
+    if (rejudgeCalls === 1) return page(AMBIGUOUS_HTML);
+    return page(htmlArticle({
+      title: "重新判断后的文章",
+      head: "<meta name=\"author\" content=\"合成作者\"><meta property=\"article:published_time\" content=\"2025-05-06T08:00:00Z\">",
+      paragraphs: [
+        "重新判断后的第一段正文，用于验证重新判断走普通页面分类并保存可读副本，内容足够长用于抽取。",
+        "重新判断后的第二段正文，继续补充内容以通过正文抽取阈值检查并可以独立阅读。"
+      ],
+      body: "<figure><img data-src=\"/img/real.png\" alt=\"重新判断配图\"><figcaption>重新判断图注</figcaption></figure>"
+    }));
+  },
+  "/unknown-manual": page(AMBIGUOUS_HTML),
+  "/login": page(LOGIN_HTML),
+  "/evil": page(EVIL_HTML),
+  "/go-doc": { status: 302, headers: { location: "/learn/guide" } },
+  "/img/real.png": { status: 200, headers: { "content-type": "image/png" }, body: PNG },
+  "/img/missing.png": { status: 404, headers: { "content-type": "text/plain" }, body: Buffer.from("missing") },
+  "/img/omitted.png": { status: 404, headers: { "content-type": "text/plain" }, body: Buffer.from("missing") },
+  "/img/logo.png": { status: 200, headers: { "content-type": "image/png" }, body: PNG }
 };
 
 const transport = createMockTransport(options => {
@@ -101,6 +114,7 @@ const transport = createMockTransport(options => {
 });
 
 const markupArticle = () => fakeArticle({
+  kind: "article",
   title: "<img src=\"https://evil.test/t.png\" onerror=\"window.__pwn=3\">标记标题",
   siteName: "<b onmouseover=\"window.__pwn=4\">合成站</b>",
   sourceUrl: "https://blog.qatopic.dev/markup?utm=secret#frag",
@@ -121,10 +135,10 @@ const archive = await openArchive({
   fetchArticle: async (url, options) => {
     logCall("article", url);
     const pathname = new URL(url).pathname;
-    if (pathname === "/markup") return markupArticle();
     if (mode === "offline") {
       throw Object.assign(new Error("offline"), { code: "network_error" });
     }
+    if (pathname === "/markup") return markupArticle();
     return await fetchArticlePage(url, {
       ...options, lookup: transport.lookup, request: transport.request
     });
