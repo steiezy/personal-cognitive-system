@@ -130,7 +130,7 @@ async function saveMessage(request, journal, owner, archive) {
   if (status === 404) throw new InvalidRequest(404, '找不到可以引用的原消息。');
   if (status === 409) throw new InvalidRequest(409, '这条消息的内容已变化，请作为新消息发送。');
   let archiveResult = null;
-  if (status === 201 && archive && typeof archive.submitMessage === 'function') {
+  if ((status === 201 || status === 200) && archive && typeof archive.submitMessage === 'function') {
     try {
       archiveResult = await archive.submitMessage({
         scope: owner,
