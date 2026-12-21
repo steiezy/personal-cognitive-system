@@ -43,6 +43,10 @@ function hashText(value) {
   return createHash("sha256").update(String(value)).digest("hex");
 }
 
+function messageContentHash(text, category) {
+  return createHash("sha256").update(String(text) + "\0" + String(category), "utf8").digest("hex");
+}
+
 function reasonFor(code) {
   if (typeof code === "string") {
     if (code.startsWith("http_") && /^\d{3}$/u.test(code.slice(5))) {
@@ -159,6 +163,74 @@ export async function openArchive({
 
   const nowIso = () => now().toISOString();
 
+  async function consumeOutbox(messageId) {
+    try {
+      await vault.consumeArchiveOutbox?.(messageId);
+    } catch {}
+  }
+
+  async function readCurrentRecord(messageId) {
+    try {
+      return await vault.readRecord(messageId);
+    } catch {
+      return null;
+    }
+  }
+
+  function buildIntents(links, intent) {
+    if (intent.action !== "archive") return [];
+    return links.filter(link => !staticLinkError(link)).map(link => ({
+      linkIndex: link.linkIndex,
+      jobKind: JOB_KIND,
+      url: link.raw,
+      displayUrl: displayUrl(link.url)
+    }));
+  }
+
+  async function recoverOutbox(activeStore) {
+    if (typeof vault.listArchiveOutbox !== "function") return 0;
+    let entries;
+    try {
+      entries = await vault.listArchiveOutbox();
+    } catch {
+      return 0;
+    }
+    let createdTotal = 0;
+    for (const entry of entries) {
+      try {
+        const current = await readCurrentRecord(entry.messageId);
+        const matches = Boolean(current) &&
+          current.row.created_at === entry.createdAt &&
+          messageContentHash(current.row.text, current.row.category) === entry.textHash;
+        if (!matches) {
+          await consumeOutbox(entry.messageId);
+          continue;
+        }
+        const owner = activeStore.getMessageOwner(entry.messageId);
+        const scope = owner?.scope || "local-owner";
+        const links = extractMessageLinks(current.row.text);
+        if (!links.length) {
+          await consumeOutbox(entry.messageId);
+          continue;
+        }
+        const intent = archiveIntent(current.row.text);
+        const result = activeStore.recordIntents({
+          scope,
+          messageId: entry.messageId,
+          revision: current.revision,
+          createdAt: current.row.created_at,
+          now: nowIso(),
+          intents: buildIntents(links, intent)
+        });
+        if (result.ok) {
+          createdTotal += result.created;
+          await consumeOutbox(entry.messageId);
+        }
+      } catch {}
+    }
+    return createdTotal;
+  }
+
   function ensureStore() {
     if (closing) return Promise.reject(Object.assign(new Error("closed"), { code: "ARCHIVE_STORE_CLOSED" }));
     if (store) return Promise.resolve(store);
@@ -166,16 +238,19 @@ export async function openArchive({
       initPromise = (async () => {
         try {
           const opened = await openArchiveStore(vaultRoot);
+          let recovered = 0;
           try {
             await opened.cleanStaging();
             await opened.pruneSnapshots(opened.listPublicationSnapshotIds());
             opened.recoverInterrupted(nowIso());
+            recovered = await recoverOutbox(opened);
           } catch (error) {
             opened.close();
             throw error;
           }
           store = opened;
           initError = null;
+          if (recovered > 0) scheduleLoop();
           return store;
         } catch (error) {
           initError = error;
@@ -213,14 +288,6 @@ export async function openArchive({
       const job = store.claimNextJob(nowIso());
       if (!job) break;
       await processJob(job);
-    }
-  }
-
-  async function readCurrentRecord(messageId) {
-    try {
-      return await vault.readRecord(messageId);
-    } catch {
-      return null;
     }
   }
 
@@ -511,31 +578,35 @@ export async function openArchive({
           return { ok: false, notice: NOTICE_QUEUE_FAILED };
         }
         const current = await readCurrentRecord(messageId);
-        if (!current) return { ok: false, notice: NOTICE_QUEUE_FAILED };
+        if (!current) {
+          await consumeOutbox(messageId);
+          return { ok: false, notice: NOTICE_QUEUE_FAILED };
+        }
         if (message && (current.row.text !== message.text || current.row.category !== message.category ||
             current.row.created_at !== message.createdAt)) {
+          await consumeOutbox(messageId);
           return { ok: false, notice: NOTICE_QUEUE_FAILED };
         }
         const links = extractMessageLinks(current.row.text);
-        if (!links.length) return { ok: true, queued: 0, links: 0 };
+        if (!links.length) {
+          await consumeOutbox(messageId);
+          return { ok: true, queued: 0, links: 0 };
+        }
         const intent = archiveIntent(current.row.text);
         const activeStore = await ensureStore();
-        const intents = intent.action === "archive"
-          ? links.filter(link => !staticLinkError(link)).map(link => ({
-              linkIndex: link.linkIndex,
-              jobKind: JOB_KIND,
-              url: link.raw,
-              displayUrl: displayUrl(link.url)
-            }))
-          : [];
         const result = activeStore.recordIntents({
           scope, messageId, revision: current.revision, createdAt: current.row.created_at,
-          now: nowIso(), intents
+          now: nowIso(), intents: buildIntents(links, intent)
         });
-        if (!result.ok) return { ok: false, notice: NOTICE_QUEUE_FAILED };
+        if (!result.ok) {
+          await consumeOutbox(messageId);
+          return { ok: false, notice: NOTICE_QUEUE_FAILED };
+        }
+        await consumeOutbox(messageId);
         if (result.created > 0) scheduleLoop();
         return { ok: true, queued: result.created, links: links.length, intent: intent.reason };
       } catch {
+        if (typeof messageId === "string" && UUID.test(messageId)) await consumeOutbox(messageId);
         return { ok: false, notice: NOTICE_QUEUE_FAILED };
       }
     },

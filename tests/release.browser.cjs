@@ -28,7 +28,13 @@ async function makeSyntheticRepo(root) {
     path.join(projectRoot, "scripts", "browser-assets.mjs"),
     path.join(repo, "scripts", "browser-assets.mjs")
   );
-  await cp(path.join(projectRoot, "node_modules", "yaml"), path.join(repo, "node_modules", "yaml"), { recursive: true });
+  const lock = JSON.parse(await readFile(path.join(projectRoot, "package-lock.json"), "utf8"));
+  for (const [packagePath, info] of Object.entries(lock.packages ?? {})) {
+    if (!packagePath.startsWith("node_modules/") || !info || info.dev || info.devOptional || info.link) continue;
+    const destination = path.join(repo, ...packagePath.split("/"));
+    await mkdir(path.dirname(destination), { recursive: true });
+    await cp(path.join(projectRoot, ...packagePath.split("/")), destination, { recursive: true });
+  }
   const hooks = path.join(root, "no-hooks");
   await mkdir(hooks, { recursive: true });
   git(repo, ["init", "-q"]);

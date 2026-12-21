@@ -32,21 +32,29 @@ function normalizeCode(text) {
   return String(text ?? "").replace(/\r\n?/gu, "\n").replace(/[ \t]+$/gmu, "").trim();
 }
 
+function attributeValue(element, name) {
+  const target = String(name).toLowerCase();
+  for (const attribute of Array.from(element?.attributes ?? [])) {
+    if (String(attribute.name ?? "").toLowerCase() === target) return attribute.value;
+  }
+  return null;
+}
+
 function hasPasswordInput(document) {
   for (const input of document.querySelectorAll("input")) {
-    if (String(input.getAttribute("type") ?? "").toLowerCase() === "password") return true;
+    if (String(attributeValue(input, "type") ?? "").trim().toLowerCase() === "password") return true;
   }
   return false;
 }
 
 function chooseImageSource(element) {
   const candidates = [
-    element.getAttribute("src"),
-    element.getAttribute("data-src"),
-    element.getAttribute("data-original"),
-    element.getAttribute("data-lazy-src")
+    attributeValue(element, "src"),
+    attributeValue(element, "data-src"),
+    attributeValue(element, "data-original"),
+    attributeValue(element, "data-lazy-src")
   ];
-  const srcset = element.getAttribute("srcset");
+  const srcset = attributeValue(element, "srcset");
   if (srcset) candidates.push(String(srcset).split(",")[0]?.trim().split(/\s+/u)[0]);
   const value = candidates.map(item => String(item ?? "").trim()).find(Boolean) ?? "";
   return value;
@@ -94,7 +102,7 @@ export function extractArticle(html, { url, limits }) {
 
   function addImage(element, state, style) {
     flush(state, style);
-    const alt = String(element.getAttribute("alt") ?? "").trim().slice(0, 500);
+    const alt = String(attributeValue(element, "alt") ?? "").trim().slice(0, 500);
     if (images.length >= limits.maxImages) {
       omittedImages++;
       return;

@@ -299,6 +299,21 @@ test('受控下载：只校验公网地址、限制体积与跳转、不执行�
     }),
     error => error.code === 'no_content'
   );
+  const loginParagraph = '登录页面持续正文足够长用于通过抽取阈值检查，并且包含一个真正的密码输入框。';
+  for (const markup of [
+    '<input type="password" name="pw">',
+    '<input type="PASSWORD" name="pw">',
+    '<input TYPE="Password" name="pw">',
+    '<INPUT TYPE=PASSWORD>',
+    '<INPUT TYPE="password">'
+  ]) {
+    const loginHtml = `<html><body><article><p>${loginParagraph}</p>${markup}</article></body></html>`;
+    assert.throws(
+      () => extractArticle(loginHtml, { url: 'https://blog.qatopic.dev/login', limits: ARCHIVE_LIMITS }),
+      error => error?.code === 'login_required',
+      markup
+    );
+  }
 
   // 配图重定向到内网同样拒绝；仅拉取页面与允许的配图。
   requests.length = 0;
@@ -555,6 +570,7 @@ test('归档指令、手动转存、历史记录、队列故障与账号隔离',
     id: historicalId, text: historicalText, category: '随记', parentId: null, chapterId: null,
     attachments: [], images: []
   });
+  await vault.consumeArchiveOutbox(historicalId);
   const before = calls.length;
   const historyActivity = await api(env, `/api/messages/${historicalId}/activity`);
   assert.equal(historyActivity.status, 200);
@@ -629,6 +645,81 @@ test('归档指令、手动转存、历史记录、队列故障与账号隔离',
   assert.equal(manualRecovered.status, 200);
   await waitForLink(brokenEnv, brokenId, link => link.status === 'saved');
   await broken.close();
+});
+
+test('归档恢复：保存与派发之间中断由提交标记补发，等权重试 200 同样补建且不重复抓取', async t => {
+  const crashDir = await tempDir(t, 'shiji-archive-save-dispatch-');
+  const crashVault = await openVault(crashDir);
+  const crashId = crypto.randomUUID();
+  const crashText = '保存后中断 https://blog.qatopic.dev/crash?token=secret#frag';
+  await crashVault.saveMessage({
+    id: crashId, text: crashText, category: '随手聊', parentId: null, chapterId: null, attachments: [], images: []
+  });
+  let crashCalls = 0;
+  const crashArchive = await openArchive({
+    vault: crashVault, vaultRoot: crashVault.rootPath(),
+    fetchArticle: async () => {
+      crashCalls++;
+      return fakeArticle({ title: '恢复文章', sourceUrl: 'https://blog.qatopic.dev/crash' });
+    }
+  });
+  t.after(() => crashArchive.close());
+  const crashEnv = { JOURNAL: crashVault, ARCHIVE: crashArchive.capability };
+  await sleep(80);
+  assert.equal(crashCalls, 1);
+  const crashActivity = await waitForLink(crashEnv, crashId, link => link.status === 'saved');
+  assert.match(crashActivity.links[0].snapshotId, /^[0-9a-f-]{36}$/);
+  await crashArchive.close();
+
+  const retryDir = await tempDir(t, 'shiji-archive-save-retry-');
+  const retryVault = await openVault(retryDir);
+  const retryId = crypto.randomUUID();
+  const retryText = '响应丢失重试 https://blog.qatopic.dev/retry-crash?token=secret';
+  const first = await sendMessage({ JOURNAL: retryVault }, { id: retryId, text: retryText });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  assert.equal('archive' in first.body, false);
+  let retryCalls = 0;
+  const retryArchive = await openArchive({
+    vault: retryVault, vaultRoot: retryVault.rootPath(),
+    fetchArticle: async () => {
+      retryCalls++;
+      return fakeArticle({ title: '重试恢复文章', sourceUrl: 'https://blog.qatopic.dev/retry-crash' });
+    }
+  });
+  t.after(() => retryArchive.close());
+  const retryEnv = { JOURNAL: retryVault, ARCHIVE: retryArchive.capability };
+  const replay = await sendMessage(retryEnv, { id: retryId, text: retryText });
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  await sleep(80);
+  assert.equal(retryCalls, 1);
+  const retryActivity = await waitForLink(retryEnv, retryId, link => link.status === 'saved');
+  assert.match(retryActivity.links[0].snapshotId, /^[0-9a-f-]{36}$/);
+  await retryArchive.close();
+
+  // 外部直接写入的历史 Markdown 没有提交标记，启动后不得自动抓取。
+  const historyDir = await tempDir(t, 'shiji-archive-history-');
+  const historyVault = await openVault(historyDir);
+  const historyId = crypto.randomUUID();
+  const historyText = '旧笔记 https://blog.qatopic.dev/history';
+  await historyVault.saveMessage({
+    id: historyId, text: historyText, category: '旧思', parentId: null, chapterId: null, attachments: [], images: []
+  });
+  await historyVault.consumeArchiveOutbox(historyId);
+  let historyCalls = 0;
+  const historyArchive = await openArchive({
+    vault: historyVault, vaultRoot: historyVault.rootPath(),
+    fetchArticle: async () => {
+      historyCalls++;
+      return fakeArticle({ title: '历史文章' });
+    }
+  });
+  t.after(() => historyArchive.close());
+  const historyEnv = { JOURNAL: historyVault, ARCHIVE: historyArchive.capability };
+  await sleep(80);
+  assert.equal(historyCalls, 0);
+  const historyActivity = await api(historyEnv, `/api/messages/${historyId}/activity`);
+  assert.equal(historyActivity.body.links[0].status, 'not_queued');
+  await historyArchive.close();
 });
 
 test('归档恢复：清理暂存与孤儿快照、恢复 running 任务，旧结果不覆盖新版本', async t => {

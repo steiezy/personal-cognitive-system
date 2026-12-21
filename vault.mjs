@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { MAX_IMAGE_SIZE, rasterImageType } from './images.mjs';
 import { findRelatedRecord, relatedTopics } from './search.mjs';
@@ -11,6 +11,7 @@ import {
 } from './vault-format.mjs';
 
 const folders = ['records', 'courses', 'chapters', 'conclusions', 'attachments'];
+const outboxFolder = 'archive-outbox';
 
 function compare(a, b) {
   return a === b ? 0 : a < b ? -1 : 1;
@@ -101,6 +102,60 @@ export async function openVault(directory) {
     return location;
   }
 
+  async function outboxDirectory(create) {
+    const location = path.join(root, outboxFolder);
+    let info = await lstat(location).catch(error => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!info) {
+      if (!create) return null;
+      try {
+        await mkdir(location, { mode: 0o700 });
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+      info = await lstat(location).catch(() => null);
+    }
+    if (!info?.isDirectory() || info.isSymbolicLink() || await realpath(location) !== location) {
+      throw new Error('Invalid vault outbox directory');
+    }
+    try { await chmod(location, 0o700); } catch (error) { if (process.platform !== 'win32') throw error; }
+    return location;
+  }
+
+  function outboxHash(text, category) {
+    return imageHash(Buffer.from(String(text) + '\0' + String(category), 'utf8'));
+  }
+
+  async function writeOutboxMarker(id, text, category, createdAt) {
+    try {
+      const location = await outboxDirectory(true);
+      const data = JSON.stringify({ version: 1, messageId: id, textHash: outboxHash(text, category), createdAt });
+      return await writeAtomic(location, id + '.json', data, publishNew);
+    } catch {
+      return false;
+    }
+  }
+
+  async function removeOutboxMarker(id) {
+    if (!isId(id)) return false;
+    let location;
+    try { location = await outboxDirectory(false); } catch { return false; }
+    if (!location) return false;
+    const filename = path.join(location, id + '.json');
+    let info;
+    try { info = await lstat(filename); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    if (!info.isFile() || info.isSymbolicLink()) return false;
+    try {
+      await unlink(filename);
+      return true;
+    } catch (error) {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+
   for (const folder of folders) {
     await mkdir(path.join(root, folder), { recursive: true, mode: 0o700 });
     await checkedDirectory(folder);
@@ -184,6 +239,34 @@ export async function openVault(directory) {
     async checkReady() {
       for (const folder of folders) await checkedDirectory(folder);
     },
+    async listArchiveOutbox() {
+      let location;
+      try { location = await outboxDirectory(false); } catch { return []; }
+      if (!location) return [];
+      const names = await readdir(location).catch(() => []);
+      const entries = [];
+      for (const name of names) {
+        if (!name.endsWith('.json')) continue;
+        const id = name.slice(0, -5);
+        if (!isId(id)) continue;
+        const filename = path.join(location, name);
+        const info = await lstat(filename).catch(() => null);
+        if (!info?.isFile() || info.isSymbolicLink()) continue;
+        const contents = await readRegularFile(filename, 4096).catch(() => null);
+        if (!contents) continue;
+        try {
+          const parsed = JSON.parse(contents.toString('utf8'));
+          if (parsed?.version !== 1 || parsed.messageId !== id ||
+              typeof parsed.textHash !== 'string' || !/^[0-9a-f]{64}$/.test(parsed.textHash) ||
+              typeof parsed.createdAt !== 'string') continue;
+          entries.push({ messageId: id, textHash: parsed.textHash, createdAt: parsed.createdAt });
+        } catch {}
+      }
+      return entries;
+    },
+    async consumeArchiveOutbox(id) {
+      try { return await removeOutboxMarker(id); } catch { return false; }
+    },
     async readRecord(id) {
       if (!isId(id)) return null;
       const location = await checkedDirectory('records');
@@ -228,10 +311,19 @@ export async function openVault(directory) {
         for (const [index, attachment] of imagePaths.entries()) {
           await saveAttachment(attachment, images[index]);
         }
-        if (!await createNote('records', id, properties, text)) {
-          const saved = await lookupRecord(id);
-          if (!saved) throw new Error('Vault record changed during save');
-          return resultForExisting(saved, row);
+        // Persist the archive submission marker before publishing the record.
+        // Historical notes and external edits never write this marker.
+        const outboxWritten = await writeOutboxMarker(id, text, category, row.created_at);
+        try {
+          if (!await createNote('records', id, properties, text)) {
+            if (outboxWritten) await removeOutboxMarker(id).catch(() => {});
+            const saved = await lookupRecord(id);
+            if (!saved) throw new Error('Vault record changed during save');
+            return resultForExisting(saved, row);
+          }
+        } catch (error) {
+          if (outboxWritten) await removeOutboxMarker(id).catch(() => {});
+          throw error;
         }
         return { row, status: 201 };
       });

@@ -25,7 +25,13 @@ const ROOT_FILES = [
   "search.mjs",
   "sql-journal.mjs",
   "vault.mjs",
-  "vault-format.mjs"
+  "vault-format.mjs",
+  "archive.mjs",
+  "archive-links.mjs",
+  "archive-policy.mjs",
+  "archive-extract.mjs",
+  "archive-fetch.mjs",
+  "archive-store.mjs"
 ];
 const SOURCE_DIRS = ["client", "scripts", "drizzle"];
 const REAL_SERVER_SCRIPTS = ["private-https.mjs", "serve-live-check.mjs", "vault-server-check.mjs"];
@@ -132,8 +138,13 @@ async function makeSyntheticCopy() {
     if (needed) await copyFile(path.join(project, "tests", name), path.join(targetTests, name));
   }
   await mkdir(path.join(root, "node_modules"), { recursive: true });
-  for (const dependency of ["globals", "yaml"]) {
-    await cp(path.join(project, "node_modules", dependency), path.join(root, "node_modules", dependency), { recursive: true });
+  await cp(path.join(project, "node_modules", "globals"), path.join(root, "node_modules", "globals"), { recursive: true });
+  const lock = JSON.parse(await readFile(path.join(project, "package-lock.json"), "utf8"));
+  for (const [packagePath, info] of Object.entries(lock.packages ?? {})) {
+    if (!packagePath.startsWith("node_modules/") || !info || info.dev || info.devOptional || info.link) continue;
+    const destination = path.join(root, ...packagePath.split("/"));
+    await mkdir(path.dirname(destination), { recursive: true });
+    await cp(path.join(project, ...packagePath.split("/")), destination, { recursive: true });
   }
   return root;
 }
