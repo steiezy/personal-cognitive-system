@@ -178,8 +178,26 @@ export async function openVault(directory) {
   }
 
   const vault = {
+    rootPath() {
+      return root;
+    },
     async checkReady() {
       for (const folder of folders) await checkedDirectory(folder);
+    },
+    async readRecord(id) {
+      if (!isId(id)) return null;
+      const location = await checkedDirectory('records');
+      const contents = await readRegularFile(path.join(location, id + '.md'));
+      if (!contents) return null;
+      const note = decodeNote(new TextDecoder('utf-8', { fatal: true }).decode(contents));
+      const row = readMessage(id, note);
+      // Revision follows the message content and relationships shown to users,
+      // not unrelated frontmatter rewrites such as accepting a related record.
+      const revision = imageHash(Buffer.from(JSON.stringify({
+        id: row.id, created_at: row.created_at, text: row.text, category: row.category,
+        parent_id: row.parent_id, chapter_id: row.chapter_id, attachments: JSON.parse(row.attachments)
+      }), 'utf8'));
+      return { row, revision };
     },
     async listMessages() {
       const rows = await allNotes('records', readMessage);

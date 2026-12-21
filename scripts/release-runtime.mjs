@@ -128,10 +128,14 @@ function runNode(args, { cwd, env, timeout = 15000 }) {
 export async function assertDependencyResolution(extractedDir, dependencies) {
   const root = path.resolve(extractedDir);
   for (const dep of dependencies) {
+    const expectedRoot = path.resolve(root, ...dep.path.split("/"));
+    // Nested dependencies are only visible from the package directory that owns them.
+    const segments = dep.path.split("/");
+    const probeDir = path.resolve(root, ...segments.slice(0, segments.lastIndexOf("node_modules")));
     const code = `console.log(import.meta.resolve(${JSON.stringify(dep.name)}))`;
     let result;
     try {
-      result = await runNode(["--input-type=module", "--eval", code], { cwd: root, env: createReleaseEnv() });
+      result = await runNode(["--input-type=module", "--eval", code], { cwd: probeDir, env: createReleaseEnv() });
     } catch (error) {
       if (error instanceof ReleaseError) throw error;
       throw new ReleaseError("R56", `cannot probe runtime dependency ${dep.name} inside extracted release: ${error?.message ?? error}`);
@@ -149,7 +153,6 @@ export async function assertDependencyResolution(extractedDir, dependencies) {
     } catch {
       throw new ReleaseError("R56", `runtime dependency ${dep.name} resolved to an invalid URL: ${resolvedUrl}`);
     }
-    const expectedRoot = path.resolve(root, ...dep.path.split("/"));
     if (!isInside(expectedRoot, resolvedPath)) {
       throw new ReleaseError(
         "R56",
@@ -595,9 +598,13 @@ async function verifyVault({ extractedDir, tempRoot, manifest, browser, suffix }
     const first = await postMessage(server.base, { text: `Q05 Vault 依据甲 ${suffix}`, category: "随手聊" });
     const second = await postMessage(server.base, { text: `Q05 Vault 依据乙 ${suffix}`, category: "随手聊" });
     const third = await postMessage(server.base, { text: `Q05 Vault 依据丙 ${suffix}`, category: "复盘" });
+    const listedForCapabilities = await getJson(server.base, "/api/messages");
     const records = await readdir(path.join(vaultDir, "records")).catch(() => []);
     if (!records.some(name => name.endsWith(".md"))) {
       throw new ReleaseError("R57", "Vault release did not write Markdown records into the explicit vault directory");
+    }
+    if (listedForCapabilities?.capabilities?.archive !== true) {
+      throw new ReleaseError("R57", "Vault release did not expose the archive capability");
     }
     const sourceIds = [first.id, second.id];
     const version = await postConclusion(server.base, {

@@ -164,7 +164,6 @@ function validateMigrations(entries, manifest) {
 
 function validateDependencies(entries, manifest, pkg, lock) {
   const deps = manifest.dependencies;
-  const names = new Set();
   const paths = new Set();
   for (const [index, dep] of deps.entries()) {
     const label = `manifest dependencies[${index}]`;
@@ -177,9 +176,7 @@ function validateDependencies(entries, manifest, pkg, lock) {
       fail(`${label} path must be a node_modules package path`);
     }
     validateEntryPath(dep.path, { directory: true });
-    if (names.has(dep.name)) fail(`duplicate manifest dependency ${dep.name}`);
     if (paths.has(dep.path)) fail(`duplicate manifest dependency path ${dep.path}`);
-    names.add(dep.name);
     paths.add(dep.path);
   }
 
@@ -187,7 +184,9 @@ function validateDependencies(entries, manifest, pkg, lock) {
   const declared = requireObject(pkg.dependencies ?? {}, "package.json dependencies");
   for (const [name, spec] of Object.entries(declared)) {
     if (typeof spec !== "string") fail(`package.json dependency ${name} must pin one exact version`);
-    const dep = deps.find(item => item.name === name);
+    const rootPath = `node_modules/${name}`;
+    const dep = deps.find(item => item.name === name && item.path === rootPath) ??
+      deps.find(item => item.name === name);
     if (!dep) fail(`release manifest is missing runtime dependency ${name}@${spec}`);
     if (dep.version !== spec) {
       fail(`runtime dependency version mismatch for ${name}: package.json requires ${spec}, manifest has ${dep.version}`);
@@ -204,10 +203,6 @@ function validateDependencies(entries, manifest, pkg, lock) {
     }
     if ((lockInfo.integrity ?? "") !== dep.integrity) {
       fail(`runtime dependency integrity mismatch for ${dep.name}@${dep.version}`);
-    }
-    if (!declared[dep.name]) {
-      const rootPath = `node_modules/${dep.name}`;
-      if (dep.path === rootPath) fail(`release manifest lists undeclared dependency ${dep.name}`);
     }
     const metadataPath = `${dep.path}/package.json`;
     if (!entries.has(metadataPath)) {

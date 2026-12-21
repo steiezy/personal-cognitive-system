@@ -1,0 +1,778 @@
+import { createHash, randomUUID } from "node:crypto";
+import { ExtractError } from "./archive-extract.mjs";
+import {
+  ARCHIVE_LIMITS, ArchiveFetchError, fetchArticlePage, fetchImageResource
+} from "./archive-fetch.mjs";
+import { archiveIntent, extractMessageLinks } from "./archive-links.mjs";
+import { displayUrl, validateUrlSyntax } from "./archive-policy.mjs";
+import { openArchiveStore } from "./archive-store.mjs";
+import { rasterImageType } from "./images.mjs";
+
+const JOB_KIND = "article";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const NOTICE_QUEUE_FAILED = "消息已保存，但后台转存暂时未能排队。";
+const NOTICE_ARCHIVE_UNAVAILABLE = "后台转存暂时不可用，请稍后重试。";
+const EXTENSIONS = Object.freeze({
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp"
+});
+const REASONS = Object.freeze({
+  invalid_url: "链接格式无效。",
+  unsupported_protocol: "不支持这种链接。",
+  credentials_url: "不支持带登录信息的网址。",
+  blocked_address: "不是可访问的公网地址。",
+  blocked_hostname: "不是可访问的公网地址。",
+  dns_failed: "无法解析这个网站。",
+  timeout: "网站响应超时。",
+  too_many_redirects: "跳转次数过多。",
+  too_large: "内容超过保存上限。",
+  unsupported_format: "不支持这种内容格式。",
+  unsupported_encoding: "不支持这种压缩格式。",
+  login_required: "页面要求登录，未保存。",
+  no_content: "没有读到正文。",
+  network_error: "暂时无法连接这个网站。",
+  tls_error: "网站证书校验失败。",
+  source_changed: "原消息已更新。",
+  superseded: "已有更新的服务器副本。",
+  internal_error: "保存时出错，请重试。"
+});
+
+function hashText(value) {
+  return createHash("sha256").update(String(value)).digest("hex");
+}
+
+function reasonFor(code) {
+  if (typeof code === "string") {
+    if (code.startsWith("http_") && /^\d{3}$/u.test(code.slice(5))) {
+      return `网站返回错误（HTTP ${code.slice(5)}）。`;
+    }
+    if (Object.hasOwn(REASONS, code)) return REASONS[code];
+  }
+  return "暂时无法保存。";
+}
+
+function staticLinkError(link) {
+  if (!link?.url) return link?.error || "invalid_url";
+  const checked = validateUrlSyntax(link.raw);
+  return checked.ok ? null : checked.code;
+}
+
+function errorCode(error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  if (code.startsWith("http_") && /^\d{3}$/u.test(code.slice(5))) return code;
+  if (code && Object.hasOwn(REASONS, code)) return code;
+  return "internal_error";
+}
+
+function isAbortError(error) {
+  return error?.code === "aborted";
+}
+
+function raceAbort(promise, signal, isTimedOut) {
+  if (signal.aborted) {
+    return Promise.reject(new ArchiveFetchError(isTimedOut() ? "timeout" : "aborted"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new ArchiveFetchError(isTimedOut() ? "timeout" : "aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
+function validBlocks(blocks, imageCount) {
+  if (!Array.isArray(blocks) || blocks.length > ARCHIVE_LIMITS.maxBlocks) return null;
+  const output = [];
+  let totalChars = 0;
+  for (const block of blocks) {
+    if (!block || typeof block !== "object") return null;
+    if (block.type === "image") {
+      if (!Number.isInteger(block.imageIndex) || block.imageIndex < 0 || block.imageIndex >= imageCount) return null;
+      output.push({ type: "image", imageIndex: block.imageIndex });
+      continue;
+    }
+    if (!["paragraph", "heading", "quote", "list", "code"].includes(block.type)) return null;
+    if (typeof block.text !== "string" || !block.text || block.text.length > ARCHIVE_LIMITS.maxTextChars) return null;
+    totalChars += block.text.length;
+    if (totalChars > ARCHIVE_LIMITS.maxTextChars) return null;
+    if (block.type === "heading") {
+      if (!Number.isInteger(block.level) || block.level < 1 || block.level > 6) return null;
+      output.push({ type: "heading", level: block.level, text: block.text });
+    } else {
+      output.push({ type: block.type, text: block.text });
+    }
+  }
+  return output;
+}
+
+function validImages(images) {
+  if (!Array.isArray(images) || images.length > ARCHIVE_LIMITS.maxImages) return null;
+  const output = [];
+  for (const image of images) {
+    if (!image || typeof image !== "object") return null;
+    const alt = typeof image.alt === "string" ? image.alt.slice(0, 500) : "";
+    if (image.status === "saved") {
+      if (typeof image.sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(image.sha256) ||
+          typeof image.file !== "string" || !Object.hasOwn(EXTENSIONS, image.type) ||
+          image.file !== image.sha256 + "." + EXTENSIONS[image.type] ||
+          !Number.isInteger(image.size) || image.size < 1 || image.size > ARCHIVE_LIMITS.maxImageBytes) {
+        return null;
+      }
+      output.push({
+        status: "saved", alt, type: image.type, size: image.size, sha256: image.sha256, file: image.file
+      });
+    } else if (image.status === "missing") {
+      output.push({ status: "missing", alt, reason: typeof image.reason === "string" ? image.reason : "internal_error" });
+    } else {
+      return null;
+    }
+  }
+  return output;
+}
+
+export async function openArchive({
+  vault,
+  vaultRoot,
+  limits = ARCHIVE_LIMITS,
+  fetchArticle = fetchArticlePage,
+  fetchImage = fetchImageResource,
+  now = () => new Date()
+} = {}) {
+  let store = null;
+  let initPromise = null;
+  let initError = null;
+  let closing = false;
+  let loopPromise = null;
+  let loopScheduled = false;
+  let loopWanted = false;
+  let currentController = null;
+
+  const nowIso = () => now().toISOString();
+
+  function ensureStore() {
+    if (closing) return Promise.reject(Object.assign(new Error("closed"), { code: "ARCHIVE_STORE_CLOSED" }));
+    if (store) return Promise.resolve(store);
+    if (!initPromise) {
+      initPromise = (async () => {
+        try {
+          const opened = await openArchiveStore(vaultRoot);
+          try {
+            await opened.cleanStaging();
+            await opened.pruneSnapshots(opened.listPublicationSnapshotIds());
+            opened.recoverInterrupted(nowIso());
+          } catch (error) {
+            opened.close();
+            throw error;
+          }
+          store = opened;
+          initError = null;
+          return store;
+        } catch (error) {
+          initError = error;
+          throw error;
+        } finally {
+          initPromise = null;
+        }
+      })();
+    }
+    return initPromise;
+  }
+
+  function scheduleLoop() {
+    if (closing) return;
+    loopWanted = true;
+    if (loopPromise || loopScheduled) return;
+    loopScheduled = true;
+    setImmediate(() => {
+      loopScheduled = false;
+      if (closing || loopPromise) return;
+      loopWanted = false;
+      loopPromise = runLoop()
+        .catch(error => {
+          console.error("journal_archive_loop_error", error?.code ?? error?.name ?? "unknown");
+        })
+        .finally(() => {
+          loopPromise = null;
+          if (!closing && loopWanted) scheduleLoop();
+        });
+    });
+  }
+
+  async function runLoop() {
+    while (!closing && store) {
+      const job = store.claimNextJob(nowIso());
+      if (!job) break;
+      await processJob(job);
+    }
+  }
+
+  async function readCurrentRecord(messageId) {
+    try {
+      return await vault.readRecord(messageId);
+    } catch {
+      return null;
+    }
+  }
+
+  async function sourceForJob(job) {
+    const owner = store.getMessageOwner(job.message_id);
+    if (owner && owner.scope !== job.scope) return null;
+    const current = await readCurrentRecord(job.message_id);
+    if (!current || current.revision !== job.revision) return null;
+    const links = extractMessageLinks(current.row.text);
+    const link = links.find(item => item.linkIndex === job.link_index);
+    if (!link || link.raw !== job.url || !link.url) return null;
+    return { current, links, link };
+  }
+
+  async function processJob(job) {
+    const controller = new AbortController();
+    let timedOut = false;
+    let jobTimer = null;
+    currentController = controller;
+    let stagingPath = null;
+    const cleanup = async () => {
+      if (stagingPath) {
+        const target = stagingPath;
+        stagingPath = null;
+        await store?.removeStagingDir(target).catch(() => {});
+      }
+    };
+    try {
+      const publication = store.getPublicationByKey({
+        scope: job.scope, messageId: job.message_id, revision: job.revision,
+        linkIndex: job.link_index, jobKind: job.job_kind
+      });
+      if (publication) {
+        store.markJobDone({
+          id: job.id, attempt: job.attempt, snapshotId: publication.snapshot_id, now: nowIso()
+        });
+        return;
+      }
+      const source = await sourceForJob(job);
+      if (!source) {
+        store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+        return;
+      }
+      if (closing) throw new ArchiveFetchError("aborted");
+      const deadline = Date.now() + limits.jobTimeoutMs;
+      jobTimer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, limits.jobTimeoutMs);
+
+      const remaining = () => Math.max(1, Math.min(limits.requestTimeoutMs, deadline - Date.now()));
+      const article = await raceAbort(
+        fetchArticle(source.link.raw, { limits, signal: controller.signal, timeoutMs: remaining() }),
+        controller.signal,
+        () => timedOut
+      );
+      if (!article || typeof article !== "object" || !Array.isArray(article.images) || !Array.isArray(article.blocks)) {
+        throw new ArchiveFetchError("internal_error");
+      }
+
+      const images = [];
+      const unique = new Map();
+      let totalImageBytes = 0;
+      for (const image of article.images) {
+        const alt = typeof image?.alt === "string" ? image.alt.slice(0, 500) : "";
+        if (!image?.src) {
+          images.push({ status: "missing", alt, reason: typeof image?.reason === "string" ? image.reason : "invalid_url" });
+          continue;
+        }
+        let downloaded = unique.get(image.src);
+        if (!downloaded) {
+          if (totalImageBytes >= limits.maxTotalImageBytes) {
+            downloaded = { status: "missing", reason: "too_large" };
+          } else {
+            const maxBytes = Math.min(limits.maxImageBytes, limits.maxTotalImageBytes - totalImageBytes);
+            try {
+              const result = await raceAbort(
+                fetchImage(image.src, { limits, signal: controller.signal, timeoutMs: remaining(), maxBytes }),
+                controller.signal,
+                () => timedOut
+              );
+              totalImageBytes += result.size;
+              downloaded = {
+                status: "saved", type: result.type, size: result.size, sha256: result.sha256, body: result.body
+              };
+            } catch (error) {
+              if (controller.signal.aborted || isAbortError(error)) throw error;
+              downloaded = { status: "missing", reason: errorCode(error) };
+            }
+          }
+          unique.set(image.src, downloaded);
+        }
+        if (downloaded.status === "saved") {
+          const extension = EXTENSIONS[downloaded.type];
+          images.push({
+            status: "saved", alt, type: downloaded.type, size: downloaded.size,
+            sha256: downloaded.sha256, file: downloaded.sha256 + "." + extension, body: downloaded.body
+          });
+        } else {
+          images.push({ status: "missing", alt, reason: downloaded.reason });
+        }
+      }
+
+      const missingCount = images.filter(image => image.status === "missing").length;
+      const omittedImages = Number.isInteger(article.omittedImages) && article.omittedImages > 0 ? article.omittedImages : 0;
+      const missingImages = missingCount + omittedImages;
+      const imageCount = images.filter(image => image.status === "saved").length;
+      const snapshotId = randomUUID();
+      const savedAt = nowIso();
+      const manifestImages = images.map(image => image.status === "saved"
+        ? { status: "saved", alt: image.alt, type: image.type, size: image.size, sha256: image.sha256, file: image.file }
+        : { status: "missing", alt: image.alt, reason: image.reason });
+      const manifest = {
+        version: 1,
+        id: snapshotId,
+        savedAt,
+        title: String(article.title ?? "未命名文章").slice(0, 500),
+        siteName: String(article.siteName ?? "").slice(0, 200),
+        ...(typeof article.publishedAt === "string" && article.publishedAt
+          ? { publishedAt: article.publishedAt.slice(0, 100) } : {}),
+        sourceUrl: displayUrl(article.sourceUrl ?? source.link.raw),
+        source: {
+          scope: job.scope,
+          messageId: job.message_id,
+          revision: job.revision,
+          linkIndex: job.link_index,
+          jobKind: job.job_kind,
+          urlHash: hashText(job.url)
+        },
+        blocks: article.blocks,
+        images: manifestImages,
+        omittedImages,
+        partial: missingImages > 0
+      };
+      const checkedBlocks = validBlocks(manifest.blocks, manifestImages.length);
+      const checkedImages = validImages(manifestImages);
+      if (!checkedBlocks || !checkedImages) throw new ArchiveFetchError("internal_error");
+      manifest.blocks = checkedBlocks;
+      manifest.images = checkedImages;
+
+      stagingPath = await store.createStagingDir(job.id, job.attempt);
+      const written = new Set();
+      for (const image of images) {
+        if (image.status !== "saved" || written.has(image.file)) continue;
+        await store.writeStagingFile(stagingPath, image.file, image.body);
+        written.add(image.file);
+      }
+      await store.writeStagingFile(stagingPath, "manifest.json", Buffer.from(JSON.stringify(manifest), "utf8"));
+
+      if (closing) throw new ArchiveFetchError("aborted");
+      const latest = await sourceForJob(job);
+      if (!latest) {
+        await cleanup();
+        store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+        return;
+      }
+      const publishState = missingImages > 0 ? "partial" : "saved";
+      const published = await store.publishStagedSnapshot({
+        stagingPath,
+        snapshotId,
+        jobId: job.id,
+        attempt: job.attempt,
+        state: publishState,
+        title: manifest.title,
+        missingImages,
+        imageCount,
+        publishedAt: savedAt,
+        now: nowIso()
+      });
+      stagingPath = null;
+      if (!published.ok) {
+        console.error("journal_archive_publish_skipped", job.id, published.reason);
+        try {
+          store.markJobStale({
+            id: job.id, attempt: job.attempt,
+            code: published.reason === "superseded" ? "superseded" : "source_changed",
+            now: nowIso()
+          });
+        } catch {}
+      }
+    } catch (error) {
+      await cleanup();
+      if (closing && !timedOut) {
+        try {
+          store?.resetJobPending({ id: job.id, attempt: job.attempt, now: nowIso() });
+        } catch {}
+        return;
+      }
+      const code = timedOut ? "timeout" : errorCode(error);
+      console.error("journal_archive_job_error", job.id, code);
+      try {
+        store?.markJobFailed({ id: job.id, attempt: job.attempt, code, now: nowIso() });
+      } catch {}
+    } finally {
+      if (jobTimer) clearTimeout(jobTimer);
+      if (currentController === controller) currentController = null;
+    }
+  }
+
+  function buildActivity({ scope, messageId, revision, links, intent }) {
+    const jobs = store.listJobsForRevision(scope, messageId, revision);
+    const publications = store.listPublicationsForRevision(scope, messageId, revision);
+    const jobByIndex = new Map();
+    for (const job of jobs) {
+      if (job.job_kind === JOB_KIND) jobByIndex.set(job.link_index, job);
+    }
+    const publicationByIndex = new Map();
+    for (const publication of publications) {
+      if (publication.job_kind === JOB_KIND) publicationByIndex.set(publication.link_index, publication);
+    }
+    const entries = [];
+    for (const link of links) {
+      const base = { linkIndex: link.linkIndex, url: link.raw };
+      const publication = publicationByIndex.get(link.linkIndex);
+      if (publication) {
+        entries.push({
+          ...base,
+          status: publication.state === "partial" ? "partial" : "saved",
+          snapshotId: publication.snapshot_id,
+          savedAt: publication.published_at,
+          title: publication.title,
+          imageCount: publication.image_count,
+          missingImages: publication.missing_images,
+          canRetry: false,
+          canArchive: false
+        });
+        continue;
+      }
+      const job = jobByIndex.get(link.linkIndex);
+      if (job) {
+        if (job.state === "pending" || job.state === "running") {
+          entries.push({
+            ...base, status: job.state, jobId: job.id, attempt: job.attempt,
+            canRetry: false, canArchive: false
+          });
+        } else if (job.state === "failed") {
+          entries.push({
+            ...base, status: "failed", jobId: job.id, attempt: job.attempt,
+            errorCode: job.error_code, reason: reasonFor(job.error_code),
+            canRetry: true, canArchive: false
+          });
+        } else if (job.state === "stale") {
+          entries.push({
+            ...base, status: "failed", jobId: job.id, attempt: job.attempt,
+            errorCode: job.error_code || "source_changed",
+            reason: reasonFor(job.error_code || "source_changed"),
+            canRetry: false, canArchive: true
+          });
+        } else {
+          entries.push({ ...base, status: "not_queued", canRetry: false, canArchive: true });
+        }
+        continue;
+      }
+      const staticError = staticLinkError(link);
+      if (intent.action === "skip") {
+        entries.push({
+          ...base, status: "opted_out", reason: "仅保留网址，未联网转存。",
+          canRetry: false, canArchive: !staticError
+        });
+      } else if (intent.action === "unclear") {
+        entries.push({
+          ...base, status: "unclear", reason: "未自动转存，可手动转存。",
+          canRetry: false, canArchive: !staticError
+        });
+      } else if (staticError) {
+        entries.push({
+          ...base, status: "failed", errorCode: staticError,
+          reason: reasonFor(staticError), canRetry: false, canArchive: false
+        });
+      } else {
+        entries.push({
+          ...base, status: "not_queued", reason: "尚未转存，可手动转存。",
+          canRetry: false, canArchive: true
+        });
+      }
+    }
+    return { messageId, revision, links: entries };
+  }
+
+  async function activityResult({ scope, messageId, revision, links, intent }) {
+    return { status: 200, activity: buildActivity({ scope, messageId, revision, links, intent }) };
+  }
+
+  const capability = {
+    async submitMessage({ scope, messageId, message } = {}) {
+      try {
+        if (typeof scope !== "string" || !scope || typeof messageId !== "string" || !UUID.test(messageId)) {
+          return { ok: false, notice: NOTICE_QUEUE_FAILED };
+        }
+        const current = await readCurrentRecord(messageId);
+        if (!current) return { ok: false, notice: NOTICE_QUEUE_FAILED };
+        if (message && (current.row.text !== message.text || current.row.category !== message.category ||
+            current.row.created_at !== message.createdAt)) {
+          return { ok: false, notice: NOTICE_QUEUE_FAILED };
+        }
+        const links = extractMessageLinks(current.row.text);
+        if (!links.length) return { ok: true, queued: 0, links: 0 };
+        const intent = archiveIntent(current.row.text);
+        const activeStore = await ensureStore();
+        const intents = intent.action === "archive"
+          ? links.filter(link => !staticLinkError(link)).map(link => ({
+              linkIndex: link.linkIndex,
+              jobKind: JOB_KIND,
+              url: link.raw,
+              displayUrl: displayUrl(link.url)
+            }))
+          : [];
+        const result = activeStore.recordIntents({
+          scope, messageId, revision: current.revision, createdAt: current.row.created_at,
+          now: nowIso(), intents
+        });
+        if (!result.ok) return { ok: false, notice: NOTICE_QUEUE_FAILED };
+        if (result.created > 0) scheduleLoop();
+        return { ok: true, queued: result.created, links: links.length, intent: intent.reason };
+      } catch {
+        return { ok: false, notice: NOTICE_QUEUE_FAILED };
+      }
+    },
+
+    async activity({ scope, messageId } = {}) {
+      try {
+        if (typeof scope !== "string" || !scope || typeof messageId !== "string" || !UUID.test(messageId)) {
+          return { status: 404, error: "找不到这条消息的归档状态。" };
+        }
+        const activeStore = await ensureStore();
+        const owner = activeStore.getMessageOwner(messageId);
+        if (owner && owner.scope !== scope) {
+          return { status: 404, error: "找不到这条消息的归档状态。" };
+        }
+        const current = await readCurrentRecord(messageId);
+        if (!current) return { status: 404, error: "找不到这条消息的归档状态。" };
+        return await activityResult({
+          scope, messageId, revision: current.revision,
+          links: extractMessageLinks(current.row.text),
+          intent: archiveIntent(current.row.text)
+        });
+      } catch {
+        return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
+      }
+    },
+
+    async requestArchive({ scope, messageId, revision, linkIndex } = {}) {
+      try {
+        if (typeof scope !== "string" || !scope || typeof messageId !== "string" || !UUID.test(messageId)) {
+          return { status: 404, error: "找不到这条消息。" };
+        }
+        const activeStore = await ensureStore();
+        const owner = activeStore.getMessageOwner(messageId);
+        if (owner && owner.scope !== scope) return { status: 404, error: "找不到这条消息。" };
+        const current = await readCurrentRecord(messageId);
+        if (!current) return { status: 404, error: "找不到这条消息。" };
+        if (typeof revision !== "string" || revision !== current.revision) {
+          return { status: 409, error: "原消息已更新，请刷新后再试。" };
+        }
+        const links = extractMessageLinks(current.row.text);
+        if (!Number.isInteger(linkIndex) || linkIndex < 0 || linkIndex >= links.length) {
+          return { status: 400, error: "链接位置无效。" };
+        }
+        const link = links[linkIndex];
+        if (!link || link.linkIndex !== linkIndex) {
+          return { status: 400, error: "链接格式无效。" };
+        }
+        const staticError = staticLinkError(link);
+        if (staticError) return { status: 400, error: reasonFor(staticError) };
+        if (!activeStore.claimMessage({
+          scope, messageId, revision: current.revision, createdAt: current.row.created_at
+        })) {
+          return { status: 404, error: "找不到这条消息。" };
+        }
+        const existing = activeStore.getPublicationByKey({
+          scope, messageId, revision: current.revision, linkIndex, jobKind: JOB_KIND
+        });
+        if (!existing) {
+          const result = activeStore.enqueueManual({
+            scope, messageId, revision: current.revision, linkIndex, jobKind: JOB_KIND,
+            url: link.raw, displayUrl: displayUrl(link.url), now: nowIso()
+          });
+          if (result.ownerConflict) return { status: 404, error: "找不到这条消息。" };
+          if (result.created || result.reset) scheduleLoop();
+        }
+        return await activityResult({
+          scope, messageId, revision: current.revision, links, intent: archiveIntent(current.row.text)
+        });
+      } catch {
+        return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
+      }
+    },
+
+    async retryFailed({ scope, messageId, revision } = {}) {
+      try {
+        if (typeof scope !== "string" || !scope || typeof messageId !== "string" || !UUID.test(messageId)) {
+          return { status: 404, error: "找不到这条消息。" };
+        }
+        const activeStore = await ensureStore();
+        const owner = activeStore.getMessageOwner(messageId);
+        if (owner && owner.scope !== scope) return { status: 404, error: "找不到这条消息。" };
+        const current = await readCurrentRecord(messageId);
+        if (!current) return { status: 404, error: "找不到这条消息。" };
+        if (typeof revision !== "string" || revision !== current.revision) {
+          return { status: 409, error: "原消息已更新，请刷新后再试。" };
+        }
+        const links = extractMessageLinks(current.row.text);
+        const jobs = activeStore.listJobsForRevision(scope, messageId, current.revision)
+          .filter(job => job.job_kind === JOB_KIND && job.state === "failed");
+        let resetCount = 0;
+        for (const job of jobs) {
+          const link = links.find(item => item.linkIndex === job.link_index);
+          if (!link || link.raw !== job.url || !link.url) {
+            activeStore.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+            continue;
+          }
+          const publication = activeStore.getPublicationByKey({
+            scope, messageId, revision: current.revision, linkIndex: job.link_index, jobKind: JOB_KIND
+          });
+          if (publication) continue;
+          if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) resetCount++;
+        }
+        if (resetCount > 0) scheduleLoop();
+        return await activityResult({
+          scope, messageId, revision: current.revision, links, intent: archiveIntent(current.row.text)
+        });
+      } catch {
+        return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
+      }
+    },
+
+    async getSnapshot({ scope, snapshotId } = {}) {
+      try {
+        const verified = await verifyPublication(scope, snapshotId);
+        if (!verified) return { status: 404, error: "找不到这份服务器副本。" };
+        return { status: 200, snapshot: publicSnapshot(verified.manifest, verified.publication) };
+      } catch {
+        return { status: 404, error: "找不到这份服务器副本。" };
+      }
+    },
+
+    async getSnapshotImage({ scope, snapshotId, index } = {}) {
+      try {
+        if (!Number.isInteger(index) || index < 0) return { status: 404, error: "找不到这张配图。" };
+        const verified = await verifyPublication(scope, snapshotId);
+        if (!verified) return { status: 404, error: "找不到这份服务器副本。" };
+        const image = verified.manifest.images[index];
+        if (!image || image.status !== "saved") return { status: 404, error: "找不到这张配图。" };
+        const body = await store.readSnapshotImage(snapshotId, image.file);
+        if (!body || body.length !== image.size || hashBuffer(body) !== image.sha256 ||
+            rasterImageType(body.subarray(0, 32)) !== image.type) {
+          return { status: 404, error: "找不到这张配图。" };
+        }
+        return { status: 200, image: { type: image.type, size: image.size, body } };
+      } catch {
+        return { status: 404, error: "找不到这张配图。" };
+      }
+    }
+  };
+
+  function hashBuffer(buffer) {
+    return createHash("sha256").update(buffer).digest("hex");
+  }
+
+  async function verifyPublication(scope, snapshotId) {
+    if (typeof scope !== "string" || !scope || typeof snapshotId !== "string" || !UUID.test(snapshotId)) return null;
+    const activeStore = await ensureStore();
+    const publication = activeStore.getPublicationBySnapshot(scope, snapshotId);
+    if (!publication) return null;
+    const owner = activeStore.getMessageOwner(publication.message_id);
+    if (owner && owner.scope !== scope) return null;
+    const current = await readCurrentRecord(publication.message_id);
+    if (!current || current.revision !== publication.revision) return null;
+    const links = extractMessageLinks(current.row.text);
+    const link = links.find(item => item.linkIndex === publication.link_index);
+    if (!link || !link.url) return null;
+    const manifest = await activeStore.readSnapshotManifest(snapshotId);
+    if (!manifest || typeof manifest !== "object" || manifest.version !== 1 || manifest.id !== snapshotId) return null;
+    const source = manifest.source;
+    if (!source || typeof source !== "object" || source.scope !== scope ||
+        source.messageId !== publication.message_id || source.revision !== publication.revision ||
+        source.linkIndex !== publication.link_index || source.jobKind !== publication.job_kind ||
+        source.urlHash !== hashText(link.raw)) {
+      return null;
+    }
+    const images = validImages(manifest.images);
+    if (!images) return null;
+    const blocks = validBlocks(manifest.blocks, images.length);
+    if (!blocks) return null;
+    const title = typeof manifest.title === "string" ? manifest.title.slice(0, 500) : publication.title;
+    const siteName = typeof manifest.siteName === "string" ? manifest.siteName.slice(0, 200) : "";
+    const sourceUrl = typeof manifest.sourceUrl === "string" ? manifest.sourceUrl.slice(0, 500) : "";
+    const omittedImages = Number.isInteger(manifest.omittedImages) && manifest.omittedImages > 0 ? manifest.omittedImages : 0;
+    return {
+      publication,
+      manifest: {
+        ...manifest,
+        title,
+        siteName,
+        sourceUrl,
+        blocks,
+        images,
+        omittedImages
+      }
+    };
+  }
+
+  function publicSnapshot(manifest, publication) {
+    return {
+      id: publication.snapshot_id,
+      messageId: publication.message_id,
+      linkIndex: publication.link_index,
+      title: manifest.title,
+      siteName: manifest.siteName,
+      savedAt: publication.published_at,
+      ...(manifest.publishedAt ? { publishedAt: manifest.publishedAt } : {}),
+      sourceUrl: manifest.sourceUrl,
+      blocks: manifest.blocks,
+      images: manifest.images.map((image, index) => image.status === "saved"
+        ? {
+            alt: image.alt, status: "saved", type: image.type, size: image.size,
+            url: "/api/archives/" + publication.snapshot_id + "/images/" + index
+          }
+        : { alt: image.alt, status: "missing", reason: image.reason, message: reasonFor(image.reason) }),
+      omittedImages: manifest.omittedImages,
+      missingImages: publication.missing_images,
+      imageCount: publication.image_count,
+      partial: publication.state === "partial"
+    };
+  }
+
+  async function close() {
+    if (closing) {
+      try { await loopPromise; } catch {}
+      return;
+    }
+    closing = true;
+    try { currentController?.abort(); } catch {}
+    try { await loopPromise; } catch {}
+    try { store?.close(); } catch {}
+    store = null;
+  }
+
+  try {
+    await ensureStore();
+    scheduleLoop();
+  } catch (error) {
+    initError = error;
+  }
+
+  return {
+    capability,
+    close,
+    get initError() {
+      return initError;
+    }
+  };
+}
+
+export { ExtractError };

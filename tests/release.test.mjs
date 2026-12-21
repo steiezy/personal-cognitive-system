@@ -52,7 +52,13 @@ async function prepareFixture() {
     path.join(projectRoot, "scripts", "browser-assets.mjs"),
     path.join(repoDir, "scripts", "browser-assets.mjs")
   );
-  await cp(path.join(projectRoot, "node_modules", "yaml"), path.join(repoDir, "node_modules", "yaml"), { recursive: true });
+  const lock = JSON.parse(await readFile(path.join(projectRoot, "package-lock.json"), "utf8"));
+  for (const [packagePath, info] of Object.entries(lock.packages ?? {})) {
+    if (!packagePath.startsWith("node_modules/") || !info || info.dev || info.devOptional || info.link) continue;
+    const destination = path.join(repoDir, ...packagePath.split("/"));
+    await mkdir(path.dirname(destination), { recursive: true });
+    await cp(path.join(projectRoot, ...packagePath.split("/")), destination, { recursive: true });
+  }
 
   const hooksDir = path.join(fixtureRoot, "no-hooks");
   await mkdir(hooksDir, { recursive: true });
@@ -175,10 +181,14 @@ test("R56 打包生成平铺 tar.gz，REVISION 与 git HEAD 一致且只含运�
   assert.match(baseResult.packageSha256, /^[0-9a-f]{64}$/);
   assert.equal(baseResult.version, "0.1.0");
 
+  const manifest = JSON.parse(baseEntries.get(MANIFEST_FILE).toString("utf8"));
   const required = [
-    REVISION_FILE, MANIFEST_FILE, "local.mjs", "migrations.mjs", "vault.mjs", "vault-format.mjs",
-    "images.mjs", "search.mjs", "dist/server/index.js", "package.json", "package-lock.json",
-    "drizzle/meta/_journal.json", "node_modules/yaml/package.json", "node_modules/yaml/dist/index.js"
+    REVISION_FILE, MANIFEST_FILE, "local.mjs", "archive.mjs", "archive-links.mjs", "archive-policy.mjs",
+    "archive-extract.mjs", "archive-fetch.mjs", "archive-store.mjs", "migrations.mjs", "vault.mjs",
+    "vault-format.mjs", "images.mjs", "search.mjs", "dist/server/index.js", "package.json",
+    "package-lock.json", "drizzle/meta/_journal.json", "node_modules/yaml/package.json",
+    "node_modules/yaml/dist/index.js", "node_modules/@mozilla/readability/package.json",
+    "node_modules/linkedom/package.json"
   ];
   for (const relative of required) assert.ok(baseEntries.has(relative), `包内应包含 ${relative}`);
   for (const relative of baseEntries.keys()) {
@@ -187,20 +197,28 @@ test("R56 打包生成平铺 tar.gz，REVISION 与 git HEAD 一致且只含运�
     assert.ok(!/^(?:tests|scripts|client|docs|deploy)\//.test(relative), `不应打包开发/源码目录：${relative}`);
     assert.notEqual(relative, "README.md");
     if (relative.startsWith("node_modules/")) {
-      assert.ok(relative.startsWith("node_modules/yaml/"), `不应打包非运行依赖：${relative}`);
+      assert.ok(manifest.dependencies.some(dep => relative.startsWith(dep.path + "/")),
+        `不应打包非运行依赖：${relative}`);
     }
   }
   assert.equal(baseEntries.get(REVISION_FILE).toString("utf8").trim(), revision);
 
-  const manifest = JSON.parse(baseEntries.get(MANIFEST_FILE).toString("utf8"));
   assert.equal(manifest.manifestVersion, 1);
   assert.equal(manifest.name, "shiji-personal-journal");
   assert.equal(manifest.version, "0.1.0");
   assert.equal(manifest.revision, revision);
   assert.equal(manifest.node, ">=22.13");
-  assert.deepEqual(manifest.dependencies.map(dep => [dep.name, dep.version, dep.path]), [
-    ["yaml", "2.9.1", "node_modules/yaml"]
-  ]);
+  const lock = JSON.parse(await readFile(path.join(projectRoot, "package-lock.json"), "utf8"));
+  const expectedDependencies = [];
+  for (const [packagePath, info] of Object.entries(lock.packages ?? {})) {
+    if (!packagePath.startsWith("node_modules/") || !info || info.dev || info.devOptional || info.link) continue;
+    const metadata = JSON.parse(await readFile(
+      path.join(projectRoot, ...packagePath.split("/"), "package.json"), "utf8"
+    ));
+    expectedDependencies.push([metadata.name, info.version, packagePath]);
+  }
+  expectedDependencies.sort((left, right) => left[2] < right[2] ? -1 : left[2] > right[2] ? 1 : 0);
+  assert.deepEqual(manifest.dependencies.map(dep => [dep.name, dep.version, dep.path]), expectedDependencies);
   const expectedMigrations = parseMigrationsModule(await readFile(path.join(repoDir, "migrations.mjs"), "utf8"));
   assert.deepEqual(manifest.migrations, expectedMigrations);
   for (const name of manifest.migrations) assert.ok(baseEntries.has(`drizzle/${name}`), `包内应有迁移 ${name}`);
