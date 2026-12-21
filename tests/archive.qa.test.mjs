@@ -555,6 +555,13 @@ console.log(answer);</pre>
   assert.equal(extracted.images[3].reason, "unsupported_format");
   assert.equal(extracted.images[4].src, null);
   assert.equal(extracted.images[4].reason, "unsupported_format");
+  const upperAttributes = extractArticle(
+    "<html><body><article><h1>属性大小写</h1><p>正文内容足够长，用于验证图片属性名大写时仍能读取源地址与替代文本。</p>" +
+    "<IMG SRC=\"/upper.png\" ALT=\"大写图\"></article></body></html>",
+    { url: "https://blog.qatopic.dev/upper", limits: ARCHIVE_LIMITS }
+  );
+  assert.equal(upperAttributes.images[0].src, "https://blog.qatopic.dev/upper.png");
+  assert.equal(upperAttributes.images[0].alt, "大写图");
   for (const bad of ["javascript:", "data:"]) {
     assert.equal(extracted.blocks.some(block => block.text && block.text.includes(bad)), false);
   }
@@ -728,7 +735,8 @@ test("R79 登录页检测：password 输入检测应按 HTML 语义不区分属�
     "<input type=\"PASSWORD\" name=\"pw\">",
     "<input TYPE=\"Password\" name=\"pw\">",
     "<INPUT TYPE=PASSWORD>",
-    "<INPUT TYPE=\"password\">"
+    "<INPUT TYPE=\"password\">",
+    "<INPUT TYPE = \"Password\" name=\"pw\">"
   ]) {
     const html = `<html><body><article><p>${paragraph}</p>${markup}</article></body></html>`;
     assert.throws(
@@ -1511,6 +1519,113 @@ test("R76/R79 本机服务：Vault 注入归档能力与私有目录，SQLite �
   await sqlite.stop();
 });
 
+test("R72/R75/R79 提交标记恢复：保存与派发之间中断按指令补发，不抓取拒抓/不明确/无链接/不匹配标记", async t => {
+  const dir = await tempDir(t, "shiji-qa-outbox-");
+  const vault = await openVault(dir);
+  const calls = [];
+  const optId = crypto.randomUUID();
+  const optRaw = "https://blog.qatopic.dev/opt?token=secret#frag";
+  await vault.saveMessage({
+    id: optId, text: "只留网址 " + optRaw, category: "随手聊", parentId: null, chapterId: null, attachments: [], images: []
+  });
+  const unclearId = crypto.randomUUID();
+  await vault.saveMessage({
+    id: unclearId, text: "要不要打开 https://blog.qatopic.dev/ask", category: "随手聊",
+    parentId: null, chapterId: null, attachments: [], images: []
+  });
+  const saveOnlyId = crypto.randomUUID();
+  const saveOnlyRaw = "https://blog.qatopic.dev/saveonly?token=secret";
+  await vault.saveMessage({
+    id: saveOnlyId, text: "只保存，不分析 " + saveOnlyRaw, category: "随手聊",
+    parentId: null, chapterId: null, attachments: [], images: []
+  });
+  const plainId = crypto.randomUUID();
+  await vault.saveMessage({
+    id: plainId, text: "没有链接的普通消息", category: "随手聊",
+    parentId: null, chapterId: null, attachments: [], images: []
+  });
+  const mismatchId = crypto.randomUUID();
+  await vault.saveMessage({
+    id: mismatchId, text: "不匹配标记 https://blog.qatopic.dev/mismatch", category: "随手聊",
+    parentId: null, chapterId: null, attachments: [], images: []
+  });
+  const missingId = crypto.randomUUID();
+  const outboxDir = path.join(dir, "archive-outbox");
+  const markerFiles = await readdir(outboxDir);
+  assert.ok(markerFiles.some(name => name === optId + ".json"));
+  assert.ok(markerFiles.some(name => name === saveOnlyId + ".json"));
+  // 校验属性：标记是普通文件；非 win32 检查 0700/0600。
+  const markerInfo = await lstat(path.join(outboxDir, optId + ".json"));
+  assert.equal(markerInfo.isFile(), true);
+  assert.equal(markerInfo.isSymbolicLink(), false);
+  if (process.platform !== "win32") {
+    assert.equal((await stat(outboxDir)).mode & 0o777, 0o700);
+    assert.equal((await stat(path.join(outboxDir, optId + ".json"))).mode & 0o777, 0o600);
+  }
+  // 篡改标记内容哈希与写入一个无对应记录的标记。
+  const mismatchMarkerFile = path.join(outboxDir, mismatchId + ".json");
+  const mismatchMarker = JSON.parse(await readFile(mismatchMarkerFile, "utf8"));
+  await writeFile(mismatchMarkerFile, JSON.stringify({ ...mismatchMarker, textHash: "0".repeat(64) }));
+  await writeFile(path.join(outboxDir, missingId + ".json"), JSON.stringify({
+    version: 1, messageId: missingId, textHash: "a".repeat(64), createdAt: new Date().toISOString()
+  }));
+  await writeFile(path.join(outboxDir, "not-a-message.json"), "{}");
+  const brokenId = crypto.randomUUID();
+  await writeFile(path.join(outboxDir, brokenId + ".json"), "{broken");
+
+  const archive = await openTracked(t, {
+    vault, vaultRoot: vault.rootPath(),
+    fetchArticle: async url => {
+      calls.push(url);
+      return fakeArticle({ title: "提交标记恢复", sourceUrl: displayUrl(url) });
+    }
+  });
+  t.after(() => archive.close());
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const saveOnlyActivity = await waitFor(env, saveOnlyId, links => links[0].status === "saved");
+  assert.deepEqual(calls, [saveOnlyRaw], "仅可归档的新消息应补发，且只抓取一次");
+  const saveOnlySnapshot = await api(env, "/api/archives/" + saveOnlyActivity.links[0].snapshotId);
+  assert.equal(saveOnlySnapshot.body.sourceUrl, "https://blog.qatopic.dev/saveonly");
+  const optActivity = await activity(env, optId);
+  assert.equal(optActivity.body.links[0].status, "opted_out");
+  const unclearActivity = await activity(env, unclearId);
+  assert.equal(unclearActivity.body.links[0].status, "unclear");
+  await sleep(80);
+  assert.deepEqual(calls, [saveOnlyRaw], "拒抓、不明确、无链接及不匹配标记不得联网");
+  const mismatchActivity = await activity(env, mismatchId);
+  assert.equal(mismatchActivity.body.links[0].status, "not_queued");
+  assert.equal(mismatchActivity.body.links[0].canArchive, true);
+  const remaining = await readdir(outboxDir);
+  assert.equal(remaining.some(name => name === optId + ".json"), false, "已处理标记应清理");
+  assert.equal(remaining.some(name => name === unclearId + ".json"), false);
+  assert.equal(remaining.some(name => name === saveOnlyId + ".json"), false);
+  assert.equal(remaining.some(name => name === plainId + ".json"), false);
+  assert.equal(remaining.some(name => name === mismatchId + ".json"), false, "不匹配标记应清理且不抓取");
+  assert.equal(remaining.some(name => name === missingId + ".json"), false, "无记录标记应清理且不抓取");
+  assert.ok(remaining.includes("not-a-message.json"), "非法文件名标记保留但不处理");
+  assert.ok(remaining.includes(brokenId + ".json"), "损坏内容标记保留并跳过");
+  await archive.close();
+
+  // 提交标记不可写时仍可记事并由正常归档确认处理，不破坏原流程。
+  const blockDir = await tempDir(t, "shiji-qa-outbox-blocked-");
+  const blockVault = await openVault(blockDir);
+  await writeFile(path.join(blockDir, "archive-outbox"), "blocked");
+  let blockCalls = 0;
+  const blockArchive = await openTracked(t, {
+    vault: blockVault, vaultRoot: blockVault.rootPath(),
+    fetchArticle: async () => { blockCalls++; return fakeArticle({ title: "标记不可写仍归档" }); }
+  });
+  const blockEnv = { JOURNAL: blockVault, ARCHIVE: blockArchive.capability };
+  const blockId = crypto.randomUUID();
+  const blockPosted = await sendMessage(blockEnv, { id: blockId, text: "仍要归档 https://blog.qatopic.dev/blocked-marker" });
+  assert.equal(blockPosted.status, 201, JSON.stringify(blockPosted.body));
+  assert.equal(blockPosted.body.archive.ok, true);
+  assert.equal(blockPosted.body.archive.queued, 1);
+  await waitFor(blockEnv, blockId, links => links[0].status === "saved");
+  assert.equal(blockCalls, 1);
+  await blockArchive.close();
+});
+
 test("R72/R75 归档恢复：Vault 保存成功但意图尚未持久化时中断（保存与派发之间），重启后应自动补发", async t => {
   const dir = await tempDir(t, "shiji-qa-save-dispatch-");
   const vault = await openVault(dir);
@@ -1537,6 +1652,71 @@ test("R72/R75 归档恢复：Vault 保存成功但意图尚未持久化时中断
     "，activity=" + JSON.stringify(state.body));
   const settled = await waitFor(env, id, links => links[0].status === "saved");
   assert.match(settled.links[0].snapshotId, /^[0-9a-f-]{36}$/u);
+});
+
+test("R72/R75 归档恢复：无提交标记时 200 等权重试仍补建任务，重复重试与拒抓重试不重复抓取", async t => {
+  const dir = await tempDir(t, "shiji-qa-retry-200-");
+  const vault = await openVault(dir);
+  const id = crypto.randomUUID();
+  const text = "无标记重试 https://blog.qatopic.dev/retry200?token=secret";
+  await vault.saveMessage({
+    id, text, category: "随手聊", parentId: null, chapterId: null, attachments: [], images: []
+  });
+  // 模拟旧记录/标记已清理：启动时不依赖标记，只由 200 归档确认补建。
+  await vault.consumeArchiveOutbox(id);
+  const optId = crypto.randomUUID();
+  await vault.saveMessage({
+    id: optId, text: "只留网址 https://blog.qatopic.dev/opt200", category: "随手聊",
+    parentId: null, chapterId: null, attachments: [], images: []
+  });
+  await vault.consumeArchiveOutbox(optId);
+  let calls = 0;
+  const archive = await openTracked(t, {
+    vault, vaultRoot: vault.rootPath(),
+    fetchArticle: async () => {
+      calls++;
+      return fakeArticle({ title: "无标记重试成功", sourceUrl: "https://blog.qatopic.dev/retry200" });
+    }
+  });
+  t.after(() => archive.close());
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  await sleep(80);
+  assert.equal(calls, 0, "无标记记录启动时不得自动抓取");
+
+  const replay = await sendMessage(env, { id, text });
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.body.archive?.ok, true, JSON.stringify(replay.body));
+  assert.equal(replay.body.archive.queued, 1);
+  const settled = await waitFor(env, id, links => links[0].status === "saved");
+  const snapshotId = settled.links[0].snapshotId;
+  assert.equal(calls, 1);
+  // 再次等权重试不重复建任务或抓取，快照不变；冲突正文 409 不改变任务。
+  const replayAgain = await sendMessage(env, { id, text });
+  assert.equal(replayAgain.status, 200);
+  assert.equal(replayAgain.body.archive?.queued, 0);
+  await sleep(80);
+  assert.equal(calls, 1);
+  const conflict = await sendMessage(env, { id, text: text + "改写" });
+  assert.equal(conflict.status, 409);
+  await sleep(50);
+  assert.equal(calls, 1);
+  const still = await activity(env, id);
+  assert.equal(still.body.links[0].snapshotId, snapshotId);
+  // 拒抓消息的 200 等权重试仍不联网。
+  const optReplay = await sendMessage(env, { id: optId, text: "只留网址 https://blog.qatopic.dev/opt200" });
+  assert.equal(optReplay.status, 200, JSON.stringify(optReplay.body));
+  assert.equal(optReplay.body.archive.ok, true);
+  assert.equal(optReplay.body.archive.queued, 0);
+  assert.equal(optReplay.body.archive.intent, "opted_out");
+  await sleep(50);
+  assert.equal(calls, 1);
+  const optActivity = await activity(env, optId);
+  assert.equal(optActivity.body.links[0].status, "opted_out");
+  const db = new DatabaseSync(path.join(dir, "archives", "state.sqlite"));
+  const jobCount = db.prepare("SELECT COUNT(*) AS count FROM archive_jobs WHERE message_id=?").get(id).count;
+  db.close();
+  assert.equal(jobCount, 1, "重复 200 重试不得重复建任务");
+  await archive.close();
 });
 
 test("R72/R75 归档恢复：Vault 保存后响应丢失，客户端等权重试（200）应补建归档任务", async t => {

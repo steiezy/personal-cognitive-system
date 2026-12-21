@@ -162,6 +162,8 @@ before(async () => {
     attachments: [],
     images: []
   });
+  // 模拟升级前/外部写入的历史笔记：没有新的提交标记。
+  await vault.consumeArchiveOutbox(historyId);
   const channel = process.env.PLAYWRIGHT_CHANNEL || (process.platform === "win32" ? "msedge" : undefined);
   const executablePath = process.env.PLAYWRIGHT_EXECUTABLE_PATH;
   browser = await chromium.launch(executablePath ? { executablePath } : { channel });
