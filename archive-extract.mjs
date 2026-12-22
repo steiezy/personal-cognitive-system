@@ -268,13 +268,19 @@ function isInsideCodeSubtree(element) {
   return false;
 }
 
+function isProtectedContentContainer(element) {
+  if (element.querySelector("article, main, h1, pre")) return true;
+  return Boolean(element.querySelector("code")) &&
+    !element.querySelector("p, h1, h2, h3, h4, h5, h6");
+}
+
 function removeAuxiliarySections(document) {
   const candidates = Array.from(document.querySelectorAll("aside, [class], [id], [role]"));
   for (const element of candidates) {
     if (!element.parentNode || !AUXILIARY_CONTAINER_TAGS.has(elementTag(element))) continue;
     if (isInsideCodeSubtree(element)) continue;
     if (!isAuxiliarySection(element)) continue;
-    if (element.querySelector("pre, code")) continue;
+    if (isProtectedContentContainer(element)) continue;
     element.remove();
   }
 }
