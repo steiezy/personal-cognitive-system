@@ -1947,3 +1947,51 @@ test('视频直链归档：按响应分流、校验后发布、范围播放、�
   assert.equal((await api(env2, '/api/archives/' + snapshotId)).status, 404);
   await reopened.close();
 });
+
+test('归档调度：慢视频未完成时新消息与后续文章任务不被阻塞', async t => {
+  const vaultDir = await tempDir(t, 'shiji-archive-schedule-');
+  const vault = await openVault(vaultDir);
+  let releaseSlow;
+  const slowGate = new Promise(resolve => { releaseSlow = resolve; });
+  let slowStarted = false;
+  const transport = createMockTransport(options => {
+    const url = new URL(options.path, 'https://' + options.hostname);
+    if (url.pathname === '/slow.mp4') {
+      slowStarted = true;
+      return slowGate.then(() => ({
+        status: 200, headers: { 'content-type': 'video/mp4' }, body: Buffer.from('<html>not mp4</html>')
+      }));
+    }
+    if (url.pathname === '/plain') {
+      return { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from(GO_HOME_HTML) };
+    }
+    return { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: (url, options) => fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    fetchImage: (url, options) => fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    validateVideo: async () => { throw new Error('slow video must not reach validation'); }
+  });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const slowId = crypto.randomUUID();
+  const first = await sendMessage(env, { id: slowId, text: '慢视频 https://video.qatopic.dev/slow.mp4' });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const startDeadline = Date.now() + 2000;
+  while (!slowStarted && Date.now() < startDeadline) await sleep(10);
+  assert.equal(slowStarted, true);
+  const slowRunning = await waitForLink(env, slowId, link => link.status === 'running', 2000);
+  assert.equal(slowRunning.links[0].status, 'running');
+  const laterId = crypto.randomUUID();
+  const second = await sendMessage(env, { id: laterId, text: '后续文章 https://blog.qatopic.dev/plain' });
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+  const later = await waitForLink(env, laterId, link => link.status === 'bookmark', 1500);
+  assert.equal(later.links[0].status, 'bookmark');
+  const stillRunning = await api(env, `/api/messages/${slowId}/activity`);
+  assert.equal(stillRunning.body.links[0].status, 'running');
+  releaseSlow();
+  const failed = await waitForLink(env, slowId, link => link.status === 'failed', 3000);
+  assert.equal(failed.links[0].errorCode, 'unsupported_format');
+  await archive.close();
+});
