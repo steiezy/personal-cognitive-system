@@ -51,3 +51,45 @@
   - **O-V1**：送测自检报告 `packageSha256=9fbdafc5163ce143a469afd13e023f83f619e2954782db26d72ed6c955b5e4a7`、`manifestSha256=6b48ad7610bd6c2205a0a15f03cfbf98104cd7b1d5d8cfb948caab45683ba04d`；QA 从精确产品 SHA `39fa300` 干净工作树两次独立重打均得到 `packageSha256=c40455ec20ed4c1316d499cd50a7bc62bed42ed16db0affc4762036b4b8fe1fc`、`manifestSha256=60d3803a0819a5a8f031f2d6b3ea4ffd665a2dbef545425199a105575830b8aa`（同为 1374 文件、revision 正确），且本机包 `verify:release` 通过。请开发核对自检包生成时点/内容差异，不属于本次 D9 阻断判断。
   - **O-V2**：整体视频任务超时（超过 `videoJobTimeoutMs`）最终错误码为既有 `timeout`（原因“网站响应超时。”），而校验工具内部超时为 `video_timeout`；两者均失败不发布，语义可接受，记录口径。
 - 下一步：开发修复 D9 后以新产品 SHA 复测；测试分支与回执保留，复测通过后再按派单要求提草稿 PR；本轮失败按流程未开 PR、未合并、未部署。
+
+## D9 修复复测 · 产品 ef64b96（2026-12-23，PASS）
+
+结论：**PASS（本机；GitHub Actions 待核）**。D9 已关闭；第二包 R72/R75/R76/R78/R79/R80/R83 视频子项复测与全量回归通过。
+
+### 版本、接入与差异
+
+- 产品 SHA：`ef64b963bc8ef2a8269ce64264cf4c3430c438e5`（分支 `claude/002-archive`，父 `39fa3000acd1796415eacc2aa6526b856c45bbdd`，工作区干净；相对 `39fa300` 仅 2 文件 `archive.mjs`、`tests/archive.test.mjs`，+79/-3；未新增 ARCH、未改 CI/权限/依赖/打包逻辑）。
+- 修复核对：`archive.mjs` 新增 `loopWake`/`wakeLoop()`；`scheduleLoop()` 在 `loopPromise` 已存在时唤醒循环；`runLoop()` 将 `Promise.race(activeJobs)` 与唤醒 promise 竞速，唤醒后按 `maxConcurrentJobs` 重新 claim，claim 后复位 `loopWanted`，`finally` 清理 `loopWake` 并等待在途任务；`close()` 置 `closing` 后不再调度并仍等待 `loopPromise`。断言逻辑覆盖慢视频仍 `running` 时新消息与后续文章完成、释放后收尾慢视频。
+- QA 同一分支 `qa/002-archive`：从原 `01cc031` 合并产品 `ef64b96`，合并提交 `ec53d2d8b472bc312c31f31a64393810eea10e9f`（无冲突，保留测试提交 `3908d86` 与首轮回执 `01cc031`，产品与测试均为当前 HEAD 祖先）；本轮未改测试代码，测试 SHA 保持 `3908d86baffb7dabc2e723cba18d4d24005f7e49`；回执单独提交 `tests/README.md` 与 `tests/evidence-002-archive-video.md`。
+- 工作台三份原文本轮逐个重新打开核对：`F:/AI Workplace/projects/pcs/README.md`、`F:/AI Workplace/coordination.md`、`F:/AI Workplace/development.md`。环境沿用并实测：Windows 11，Node `v26.13.1`，npm `12.2.3`，Edge `158.0.4370.61`（Playwright `1.65.1`，`msedge`），FFmpeg `9.0.2-essentials_build-www.gyan.dev`（`JOURNAL_FFMPEG`）；仅临时 Vault/数据目录与合成视频，未访问正式库/真实 Vault，未联网真实公网站点，未部署。
+
+### D9 关闭核对
+
+- 独立复现用例 `tests/archive-video.qa.test.mjs`「R72/R75/R83 慢视频未完成时继续发送新消息与后续文章不应被阻塞（缺陷复现）」从首轮 2 秒超时失败转为 **1/1 通过**（749 ms，日志 `qa-002-video-r2-d9-only.log`）：慢视频在写出 512 字节后保持不结束、同条慢视频+文章+书签中文章/书签先完成后，继续发送纯文字新消息立即 201 落盘，继续发送带文章链接的新消息在慢视频仍 `running` 时自动完成 `saved`，不再停留 `pending`；释放慢视频后原任务正常收尾。
+- 开发新增回归用例 `tests/archive.test.mjs`「归档调度：慢视频未完成时新消息与后续文章任务不被阻塞」通过；独立文件 **16/16 通过**（4.93 s，`qa-002-video-r2-dev-archive.log`）；24 项既有 QA 第一包 API 与全量回归均通过，修复未引入调度/取消/关闭回归（下载中/校验中关闭回 `pending`、发布后重启不重下、旧 attempt、来源改写、并发槽位串行等均保持通过）。
+
+### 复测执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | 退出 0（QA 工作树及 `ef64b96` 干净 detached 工作树均通过） |
+| `npm run verify:quick` / `npm run lint` | 退出 0（R42–R44、R45–R52/R63 通过） |
+| 独立 `tests/archive-video.qa.test.mjs` | **15/15 通过**，8.18 s（含 D9 复现用例、真实 FFmpeg 校验/归档/范围 HTTP、跨账户/篡改、失败与重试、备份/旧库迁移） |
+| 独立 `tests/archive-video.qa.browser.cjs`（全量浏览器套件内） | 新增 4 项通过；全量浏览器 **59/59 通过 / 0 失败 / 0 跳过**，61.74 s（390×844 模拟视口，无 O8 波动；交付包用例使用 `ef64b96` 解包目录） |
+| 独立 `tests/archive.test.mjs` | **16/16 通过**，4.93 s（含新增 D9 回归） |
+| `npm test` 全量 API | 264 项：**261 通过 / 0 失败 / 3 Linux R32 跳过**，119.14 s（日志 `qa-002-video-r2-full-api.log`） |
+| 产品 `ef64b96` 干净 detached 工作树 `pack:release` | 通过：`files=1374`，`packageSha256=37def0a4429986fb5f4eb95144cf9303e5d60b597e53bd398b378e5f941dbc7f`，`manifestSha256=071978dbd5f3bc4f6938467171fa624a09eb825133ab7b34a8c44eb830f37a69`，`revision=ef64b963bc8ef2a8269ce64264cf4c3430c438e5` |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)`；解包 1374 文件含 `archive-video.mjs`/`RELEASE-MANIFEST.json`，无媒体与本机工具路径（浏览器 R80 用例对 `QA_VIDEO_RELEASE_DIR` 解包目录全文件扫描通过） |
+
+日志：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-002-video-r2-npmci.log`、`qa-002-video-r2-testsci.log`、`qa-002-video-r2-quick.log`、`qa-002-video-r2-lint.log`、`qa-002-video-r2-api-own.log`、`qa-002-video-r2-d9-only.log`、`qa-002-video-r2-dev-archive.log`、`qa-002-video-r2-full-api.log`、`qa-002-video-r2-full-browser.log`、`qa-002-video-r2-release/pack.log`、`qa-002-video-r2-release/verify-release.log`。
+
+### 逐项复核与范围
+
+- R78 音画与拖动：真实 FFmpeg 红/蓝 H.264+AAC 与无音轨保存、摘要/元数据/原文件字节一致；断源重启后全新浏览器上下文搜索进入原消息、实际解码 320×240/3s、0.15s 红帧与 2.2s 蓝帧拖动、HTTP 字节独立解码 440Hz AAC、无音轨标明、零回源全部保持通过。
+- R72/R75/R83 归档部分：**D9 关闭**；慢视频不阻塞后续新消息/文章、混发文章书签先完成、重复提交不重复下载、暂存校验串行、下载中/校验中/发布前残留中断恢复清理、发布后重启不重下、来源改写/删除迟到 stale、旧 attempt superseded、历史笔记不手动不下载、单条重试只抓目标、失败/工具缺失保留旧副本、来源改写旧版本不可见均通过。
+- R76/R79 视频部分：元数据仅元信息；GET/HEAD/206/416 与多段/非法 Range 忽略 200 的字节响应头、跨账户/来源失效/清单文件异常/无能力统一 404 不泄露、无后缀/通用二进制/缺失类型、HTML `.mp4` 走首包、伪装格式与跳转非公网拒绝、附言变体、旧清单/旧状态库迁移不回扫均保持通过。
+- R78 失败与 R80 恢复：声明/缺失超限、长度不符、停顿/整体/校验超时、磁盘/空间、工具缺失、真实截断/非H264/MP3/封面/纯音频/过长/探测超时失败不发布与清理；单条重试转成功；备份恢复断源与 `ef64b96` 交付包解包断源播放及首包图文均通过。
+- 回归：全量 API 0 失败（除 3 个 Linux R32 平台跳过），全量浏览器 59/59，`verify:quick`/`lint` 通过；001、草稿、搜索、非 Vault、第一包文章书签及质量/架构/隔离/发布用例保持通过。
+- 未测/真机单列：未操作真实手机，真机跨设备播放、拖动、音频外放/耳机与弱网切换（H01 与第二包真机验收）未跑，390×844 模拟视口不能代签；真实公网视频站点/HLS/DASH/平台解析/转码、线上部署、GitHub Actions 真实运行与分支保护未执行；3 个 Linux R32 与 POSIX `chmod`/ACL 未在本机运行；真实 Vault/正式库未访问。无 FFmpeg 运行器上真实校验用例按设计不注册以保持 `# skipped 0`（确定性用例仍运行）。
+- 观察：**O-V1 已解释关闭**：开发确认首轮打包摘要差异仅来自全新检出 CRLF 与开发工作树 LF 新写文件的行尾字节，非产品差异；本轮从 `ef64b96` 干净 detached 检出独立打包得到上述新摘要并通过 `verify:release`。**O-V2 保留非阻断**：整体视频任务超时错误码为 `timeout`，校验工具内部超时为 `video_timeout`，两者均失败不发布。
+- 下一步：推送 `qa/002-archive` 并向 `main` 提草稿 PR，交送测方/Codex 审查与核对 GitHub Actions；未合并、未发布、未部署。
