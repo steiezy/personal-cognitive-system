@@ -472,3 +472,41 @@
 - 仅临时 Vault/数据目录与合成输入，未联网真实公网站点、未访问正式库；3 个 Linux R32 与 POSIX `chmod` 在 Windows 跳过，Windows ACL 继承；真实 GitHub Actions 结果与分支保护由派单方核对。
 - O1–O10 观察保留非阻断：O8（既有 `supplement.browser.cjs` R09 21 MiB `setFiles` 5 s 环境时序超时）本轮未复现（全量浏览器 55/55）；O9（图片请求偶发 `ECONNRESET`）与 O10（既有隔离用例中 `local.test.mjs` 动态端口 `bad port` 瞬态）本轮均未出现。
 - 产品 `d4ae413` 工作树干净，PR #19 保持 Draft；按派单要求更新 PR #19 正文为最新产品/测试/回执 SHA 与范围结果，未标 ready、未新开 PR、未合并或部署。
+
+## D8b 修复并合入 QA 最新测试/回执复测 · 产品 cbe5ce6（2026-12-22）
+
+结论：**PASS（本机；GitHub CI 待核）**。产品 `cbe5ce6e55315c3b760d7d8abd5a2cc538b812dc`（merge `d4ae413` 与 QA `61d9f83`）在干净工作树复核通过：D8b 修复（配对检测忽略 trim 后以 `#` 开头的同页锚点 href）与 D8a 布局包装保护、`b8df5eb` 高亮代码保护、`f690228` 推荐区行内 code 清理均有效；完整 QA API 28/28、QA 浏览器 8/8、全量 API 246 项 243 通过/0 失败/3 Linux R32 跳过、全量浏览器 55/55、`pack:release`/`verify:release` 全部通过。此前的 `d4ae413` PASS 回执保留，本次按派单最新产品 `cbe5ce6` 重新绑定测试/回执；产品分支随后快进到 `b78ce96`（含 QA 测试 `008a3aa` 与上一份回执，产品代码与 `cbe5ce6` 相同，无新增产品差异）。
+
+### 版本、接入与差异
+
+- 产品 SHA：`cbe5ce6e55315c3b760d7d8abd5a2cc538b812dc`（分支 `claude/002-archive`，merge 父 `d4ae413` 与 QA `61d9f83`；`cbe5ce6` 相对 `d4ae413` 仅带入 QA `tests/README.md`、`tests/archive.qa.test.mjs`（27 项）、`tests/evidence-002-archive.md`；产品代码相对 `d4ae413` 无差异，相对 `f690228` 仅 `archive-classify.mjs` 的 `linkCountOf` 忽略 `#` 锚点与 `tests/archive.test.mjs` 回归 +36/-2；未新增 ARCH、未改 CI/权限/依赖锁定；工作区干净）。复测时 `claude/002-archive` 工作区实际 HEAD 为 `b78ce96`（其父 `cbe5ce6`，仅多 QA 测试 `008a3aa` 与上一份回执），产品代码与 `cbe5ce6` 相同；打包校验在 `cbe5ce6` 干净 detached 工作树执行。
+- QA 同一分支 `qa/002-archive` 当前 HEAD `b78ce96`；测试 SHA 保持 `008a3aa48d45646f110868eff62cccfd42e3d073`（在 `cbe5ce6` 基础上新增空白/片段锚点边界反例，API 共 28 项；`tests/archive.qa.browser.cjs` 保持 8 项；历史测试 `e318e42`/`e427dbe` 与回执 `1fae4a7`/`61d9f83`/`b78ce96` 均保留）；本回执单独提交 `tests/README.md` 与 `tests/evidence-002-archive.md`，形成最新回执 SHA。
+- 工作台三份原文本轮逐个重新打开核对：`F:/AI Workplace/projects/pcs/README.md`、`F:/AI Workplace/coordination.md`、`F:/AI Workplace/development.md`。环境：Windows 11，Node `v26.13.1`，npm `12.2.3`，Edge（Playwright 1.65.1）390×844 与 1280×800；仅临时 Vault/数据目录与合成样例，未访问正式库、真实 Vault 或真实公网站点。
+
+### 复测执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | QA 工作树（上一轮记录）与 `cbe5ce6` 干净 detached 发布工作树均通过 |
+| `npm run verify:quick` / `npm run lint` | 当前 HEAD `b78ce96` 与测试 SHA 再次退出 0（R42–R44、R45–R52/R63 通过） |
+| 独立 `tests/archive.qa.test.mjs` | **28/28 通过**，本轮复跑 6.75 s（测试耗时 6.52 s）；含 D8a 布局包装 9 对照、D8b 锚点文章 4 版 + 空白/片段锚点边界、高亮代码/行内 code 推荐摘要、D7a/D7b/D6/CodeMirror/逐条重试/旧快照入口 |
+| 独立 `tests/archive.qa.browser.cjs` | **8/8 通过**，46.24 s（同一 `cbe5ce6` + 测试 `008a3aa` 树；日志 `qa-002-fix7-browser-own.log`） |
+| `npm --prefix tests run test:api` | 246 项：**243 通过 / 0 失败 / 3 Linux R32 跳过**，112.32 s（同一 `cbe5ce6` + 测试 `008a3aa` 树；日志 `qa-002-fix7-api-full.log`） |
+| `npm --prefix tests run test:browser` | 55 项：**55 通过 / 0 失败 / 0 跳过**，61.13 s（同一 `cbe5ce6` + 测试 `008a3aa` 树；日志 `qa-002-fix7-browser-full.log`；O8 未复现） |
+| 产品 `cbe5ce6` 干净 detached 工作树 `pack:release` | 通过：`files=1373`，`packageSha256=f257e6d6d779c5c6affb0b1b029d5982cb757357b0f093173dafbc010a1b66c3`，`manifestSha256=12a32bc00ae277f41b91b6ecdb5f656d3b66610a78bd8539470ffb61d2a9c605`，`revision=cbe5ce6e55315c3b760d7d8abd5a2cc538b812dc` |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)` |
+
+日志：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-002-fix8-api-own.log`、`qa-002-fix8-pack.log`、`qa-002-fix8-verify-release.log`、`qa-002-fix7-api-own.log`、`qa-002-fix7-browser-own.log`、`qa-002-fix7-api-full.log`、`qa-002-fix7-browser-full.log`。
+
+### 通过项核对
+
+- **D8b 关闭**：`archive-classify.mjs` 的 `linkCountOf` 先 trim 再忽略以 `#` 开头的同页锚点 href；`sections-author`、`sections-plain`、`sections-og`、`sections-code` 四版锚点小标题文章均 `article` 并保留 4 节正文；新增边界用例 `#s1`、`  #s2  `、` #s3`、`#s4 ` 四节文章仍 `article`，普通 `/updates/` 跨页目录仍 `bookmark`（`blocks=undefined`）。
+- **D8a 关闭**：`content-sidebar-wrap`、`content-sidebar`、`sidebar-content`、`page-sidebar-content`、`main-sidebar` 与 4 个布局对照均 `article` 并保留 4 段正文。
+- **高亮代码与推荐区**：`pre > code.language-js` 内 `span.token.comment`/`span.token.keyword` 的两空格缩进与注释逐字保留；正文行内 `<code>inline-token</code>` 保留；摘要含行内 `<code>链接</code>` 的 `recommended-posts` 仍被清理，4 段正文保留且无相关阅读标题。
+- **既有修复与回归**：D7a/D7b/D6、CodeMirror、逐条重试、旧快照入口、目录分类、恶意页安全、隔离/备份/SQLite 与性能/质量/架构/发布用例如期通过；全量 API 0 失败、全量浏览器 0 失败。
+
+### 未测 / 观察 / 下一步
+
+- 未测/不在本包：轻回应与追问、模型解读/切换、视频、长期记忆、历史导入、真实数据、线上部署、真实手机 H01；仅临时 Vault/数据目录与合成输入，未联网真实公网站点、未访问正式库；3 个 Linux R32 与 POSIX `chmod` 在 Windows 跳过，Windows ACL 继承。
+- O1–O10 观察保留非阻断；O8/O9/O10 本轮未复现。
+- PR #19 保持 Draft；已按派单更新正文为最新产品 `cbe5ce6`/测试 `008a3aa`/本回执 SHA 与范围结果并补评论，未新开 PR、未标 ready、未合并或部署。
