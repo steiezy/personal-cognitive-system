@@ -2697,3 +2697,33 @@ test("R79 D7 修复反例：带锚点链接小标题与正文段落的单篇文�
       name + " 应保留正文段落");
   }
 });
+
+test("R79 D7 增量反例：高亮代码 token.comment、行内注释与含行内 code 的推荐摘要应保留正文和代码原文", async () => {
+  const codeSource = "function run() {\n  // keep this explanation\n  return 1;\n}";
+  const paragraphs = [
+    "第一段正文，说明写长文的经验和观察，内容足够长用于通过正文抽取阈值并继续补充内容，含行内代码 <code>inline-token</code>。",
+    "第二段正文，继续讨论如何整理材料与取舍证据，确保这是一篇可以独立阅读的文章。",
+    "第三段正文，补充结尾和建议，内容足够长用于通过正文长度检查。",
+    "第四段正文，继续说明写作练习的方法，保证正文连续性和独立阅读体验。"
+  ];
+  const pairs = Array.from({ length: 4 }, (_, index) =>
+    `<h3><a href="/related/${index}">相关文章 ${index}</a></h3><p>这是第 ${index} 篇相关文章的摘要说明，介绍主题内容与阅读要点，长度足够。<code>链接</code></p>`
+  ).join("");
+  const html = `<!doctype html><html><head><title>写作方法</title><meta name="author" content="合成作者"><meta property="article:published_time" content="2025-07-01T08:00:00Z"></head><body><main><article><h1>写作方法</h1>${paragraphs.map(text => `<p>${text}</p>`).join("")}<pre><code class="language-js"><span class="token keyword">function</span> run() {\n<span class="token comment">  // keep this explanation</span>\n  <span class="token keyword">return</span> 1;\n}</code></pre><div class="recommended-posts"><h2>相关阅读</h2>${pairs}</div></article></main></body></html>`;
+  const transport = fixtureRoutes({ "/posts/highlight-token": htmlPage(html) });
+  const result = await fetchArticlePage("https://site.qatopic.dev/posts/highlight-token", {
+    lookup: transport.lookup, request: transport.request
+  });
+  assert.equal(result.kind, "article", "含高亮代码和推荐阅读的文章应为 article");
+  for (const paragraphStart of ["第一段正文", "第二段正文", "第三段正文", "第四段正文"]) {
+    assert.ok(result.blocks?.some(block => block.type === "paragraph" && block.text.includes(paragraphStart)),
+      "应保留主文章正文段落：" + paragraphStart);
+  }
+  assert.match(result.blocks.find(block => block.type === "paragraph" && block.text.includes("第一段正文")).text,
+    /inline-token/u, "正文行内 code 文本应保留");
+  const codes = result.blocks.filter(block => block.type === "code").map(block => block.text);
+  assert.deepEqual(codes, [codeSource],
+    "高亮代码块应逐字保留 token.comment 注释、两空格缩进和换行；实际=" + JSON.stringify(codes));
+  assert.equal(result.blocks.some(block => block.type === "heading" && block.text === "相关文章 0"), false,
+    "推荐阅读条目不应进入主文章正文");
+});
