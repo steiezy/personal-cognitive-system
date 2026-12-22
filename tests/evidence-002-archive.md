@@ -272,3 +272,61 @@
 - 未测/不在本包：轻回应与追问、模型解读/视频、长期记忆、历史导入、真实 Vault/真实数据、线上部署、真实手机 H01；未对真实公网站点联网（使用 mock/注入传输 + 合成页面 + 临时 Vault），3 个 Linux R32 与 POSIX `chmod` 在 Windows 跳过、Windows ACL 继承。
 - O1–O5（历史观察）与 O6、O7（上一轮环境/列表合并观察）保留非阻断，本轮未针对其扩大验证；O8（环境时序观察）：本机本轮整机偏慢（全量 API 251.42 s、全量浏览器 136.63 s），导致既有 `archive.test.mjs` 慢站用例一次超时（单跑 202 ms 通过，重跑全量通过）与既有 `supplement.browser.cjs` R09 的 21 MiB `setFiles` 5 s 超时（30 s 探针 5.96 s 完成、15 s 超时临时副本通过），均非产品断言失败，未修改产品测试。
 - PR #19 仍为 Draft，未新开 PR、未标 ready、未合并或部署；因 FAIL 仅追加 PR 评论，不更新正文中的旧产品/测试/回执 SHA。
+
+## D6 修复复测 · 产品 5ccf6c3（2026-12-22）
+
+结论：**FAIL（本机）**。D6 原始反例（带作者/发布时间、唯一 `<article>`、4 段连续正文、文末 `section.related` 含 4 组相关阅读标题+摘要对，无代码块、无 `og:type=article`）已修复：返回 `article` 并保留 4 段正文，不混入相关阅读标题；补充验证 `aside`、`role=complementary`、`class=sidebar`、`class/id=related-posts`、无作者元数据的唯一 `<article>`+2 段正文+`section.related` 也均返回 `article` 且主正文完整，普通 `/updates/` 目录正例仍为 `bookmark`。但本次修复引入/暴露两项阻断缺陷：**D7a** 推荐阅读容器 `recommended-posts` 的文章虽判为 `article`，抽取结果只保存推荐阅读列表，主文章 4 段正文全部丢失；**D7b** 目录主列表使用 `related` 容器或带站点作者/卡片时间时被判为 `article` 而非 `bookmark`。上一轮 FAIL 记录保留，仅绑定对应版本，本版本整体 FAIL。
+
+### 版本、接入与差异
+
+- 产品 SHA：`5ccf6c3b3a5de317d3b6b2fe1e877598b626c463`（分支 `claude/002-archive`，父 `dd8fce4431ef27f200702a2e3fd37ef6393e1098`；工作区干净）。相对父提交仅 2 文件 +40/-4：`archive-classify.mjs`（新增 `AUXILIARY_SECTION_PATTERN`/`isAuxiliarySection` 跳过 ASIDE、role=complementary/navigation 及 id/class 命中 related/recommend/more-articles/read-more/suggest/similar/share/comments/sidebar 的容器；新增 `hasArticleIdentity` 和 `repeatedPairEntry` 联动）、`tests/archive.test.mjs`（补充 D6 相关阅读变体与目录正例）。未新增 ARCH、未改 CI/权限/依赖锁定；开发未改 QA 用例/fixtures/README/evidence。
+- QA 同一分支 `qa/002-archive` 从 `dd8fce4` 快进到产品 `5ccf6c3`；先提交独立反例测试，测试 SHA `da152a7630692a4fdbe539084c13c4217c35d368`（`tests/archive.qa.test.mjs` 追加 3 项，共 24 项：D6 辅助容器/强文章身份通过对照、`recommended-posts` 正文保留反例、目录 related 容器/作者+卡片时间反例；`tests/archive.qa.browser.cjs` 保持 8 项）；本回执单独提交 `tests/README.md` 与 `tests/evidence-002-archive.md`。
+- 工作台三份原文本轮逐个重新打开核对：`F:/AI Workplace/projects/pcs/README.md`（独立验收/完整 SHA/不回填历史）、`F:/AI Workplace/coordination.md`（复用 QA 线、handoff 字段与 SHA 祖先要求）、`F:/AI Workplace/development.md`（固定版本、合成隔离与环境分开记录）。环境：Windows 11，Node `v26.13.1`，npm `12.2.3`，Edge（Playwright 1.65.1）390×844 与 1280×800；仅临时 Vault/数据目录与合成样例，未访问正式库、真实 Vault 或真实公网站点。
+
+### 复测执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | QA 工作树与干净 detached 发布工作树均通过（约 4 s / 2–7 s） |
+| `npm run verify:quick` / `npm run lint` | 最终测试 SHA 退出 0（R42–R44、R45–R52/R63 通过） |
+| 独立 `tests/archive.qa.test.mjs` | 24 项：**22 通过 / 2 失败（D7a、D7b）**，9.50 s；原 D6 用例与新增辅助容器/强身份对照通过，2 项新反例失败 |
+| 独立 `tests/archive.qa.browser.cjs` | **8/8 通过**，51.27 s（既有 CodeMirror、逐条重试、旧快照入口等保持通过） |
+| `npm --prefix tests run test:api` | 242 项：**237 通过 / 2 失败（D7a、D7b）/ 3 Linux R32 跳过**，134.77 s（测试耗时 133.51 s；除 2 项新反例外无其他失败） |
+| `npm --prefix tests run test:browser` | 55 项：**54 通过 / 1 失败 / 0 跳过**，74.97 s（测试耗时 73.85 s）；唯一失败仍为既有 `tests/supplement.browser.cjs:102` R09：`:131` 默认 5 s 超时 `fileChooser.setFiles` 附加 3×7 MiB 缓冲区超时（O8 环境时序；此前 30 s 探针约 5.96 s 完成且提示「这条消息太大了，请分开发送照片。」、15 s 超时临时副本单跑通过；非产品断言失败，未改产品测试） |
+| 产品 `5ccf6c3` 干净 detached 工作树 `pack:release` | 通过：`files=1373`，`packageSha256=c4be0fccb7a819e3ed8734e1b08691e70cde4a05d7a4b65a6ef6776107306750`，`manifestSha256=ae5a7f8b2808283f1c31fdaa9e0099f817a86cfe0de5d78542e5235b68a63ee9`，`revision=5ccf6c3b3a5de317d3b6b2fe1e877598b626c463` |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)` |
+
+日志与探针：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-002-fix4-api-own.log`、`qa-002-fix4-browser-own.log`、`qa-002-fix4-api-full.log`、`qa-002-fix4-browser-full.log`、`qa-002-fix4-pack.log`、`qa-002-fix4-verify-release.log`、`qa-002-fix4-npmci.log`、`qa-probe-d6fix.mjs`。
+
+### 阻断缺陷
+
+#### D7a（R79/D6 残余）推荐阅读容器 `recommended-posts` 的文章被判 article，但保存的正文只有推荐列表，主文章正文丢失
+
+- 触发（`tests/archive.qa.test.mjs` 用例「R79 D6 修复反例：推荐阅读容器 recommended-posts 中的文章应保留主文章正文而非只存推荐条目」；也可运行 `node C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-probe-d6fix.mjs` 查看 `d6_class_recommended_posts` / `d6_id_recommended`）：
+  1. 单篇文章页面：`title` 关于写作的思考，`meta author` 合成作者，`meta article:published_time` 2025-07-01T08:00:00Z；`<main><article>` 内 1 个 `<h1>` + 4 段连续正文（每段 ≥20 字）；文末 `<div class="recommended-posts"><h2>相关阅读</h2>` 含 4 组相邻 `<h3><a href="/related/N">相关文章 N</a></h3><p>这是第 N 篇相关文章的摘要说明…</p>`（`id="recommended-posts"` 同样复现）。
+  2. 调用 `fetchArticlePage("https://site.qatopic.dev/posts/essay-recommended", { lookup, request })`。
+- 预期：`kind="article"`，正文块保留主文章 4 段（至少包含「第一段正文…」），推荐阅读不应替代主文章成为存档正文。
+- 实际：`kind="article"`，但 `blocks` 仅 9 块：`heading:相关阅读` + 4 组 `heading:相关文章 N` / `paragraph:这是第 N 篇相关文章的摘要说明…`，4 段主文章正文全部缺失；浏览器打开本地正文将只看到推荐列表而非原文。`class="related-posts"`、`id="related-posts"`、`class="related"`、`aside`、`role="complementary"`、`class="sidebar"` 变体通过。
+- 根因/建议：分类器修复后允许文章通过，但抽取层仍把完整 DOM 交给 Readability；`recommended-posts` 容器（含 `post` 正向权重且文本密度接近）被选为主内容候选，主文章正文未保留。建议在抽取前用同一辅助区识别排除推荐/相关阅读容器（至少 `recommended-posts`/`related-posts` 等）或确保唯一主文章容器优先，并补 class 与 id 两种 `recommended-posts` 回归断言主文章段落保留。
+
+#### D7b（R79 结构目录回归）目录主列表使用 `related` 容器或带站点作者/卡片时间时被判为文章而非书签
+
+- 触发（`tests/archive.qa.test.mjs` 用例「R79 D6 修复反例：目录主列表使用 related 容器或带站点作者/卡片时间仍应判为书签」）：两个无正文、无代码块、无文章型 JSON-LD/og:article 的目录页：
+  1. `/updates-related`：`<main><h1>相关阅读</h1><section class="related">` 内 6 组相邻 `<h3><a href="/u/N">更新条目 N</a></h3><p>这是第 N 条更新的摘要说明…</p>`；
+  2. `/updates-author-time`：`<meta name="author" content="合成作者">`，`<main><h1>全部更新</h1>` 内 6 组相邻 `<h3><a>更新条目 N</a></h3><p><time datetime="2025-07-01">2025-07-01</time> 这是第 N 条更新的摘要说明…</p>`（`<time>` 在摘要 `<p>` 内；卡片时间被 `extractPageMetadata` 取为页面 `publishedAt`，6 个摘要 `<p>` 被 `collectLinkStats` 计为 `paragraphCount`）。
+- 预期：两者均为 `bookmark`（目录仅存书签元数据，不保存正文块/配图），与 `/updates/` 正例一致。
+- 实际：`{"relatedContainer":"article","authorAndCardTime":"article"}`；两页均判 `article` 并抽取 9 个文本块，按文章保存列表条目。根因：`findRepeatedTitleSummaryPairs` 把整个 `section.related` 跳过，且 `hasArticleIdentity` 在无唯一 `<article>`、无文章 JSON-LD/og 时仅凭站点 `author` + 首张卡片 `<time>` 得到的 `publishedAt` + 6 个摘要 `<p>` 判定强文章身份，从而抑制 `repeatedPairEntry`，后续评分倒向 article。
+- 影响与建议：按结构识别目录的规则被“辅助容器类名”和“卡片摘要段落/卡片时间”误伤；普通目录容器若用 `related`/recommended 等常见类名，或站点模板在列表页输出作者 meta、卡片带 `<time>` 摘要，会把目录当文章存正文。建议：仅在辅助容器嵌套于主文章内容时跳过，若辅助容器是 `main` 的唯一/主要列表容器且无真实文章正文仍按列表计数；`hasArticleIdentity` 的文章段落/发布时间应来自真实文章主体（单一 `<article>`/正文容器，排除重复配对卡片与卡片时间），或仅在确实无重复目录结构时覆盖配对证据；补两类目录回归与 `/updates/` 正例。
+
+### 通过项与回归
+
+- **D6 原始反例已关闭（本项通过，但整体因 D7a/D7b FAIL）**：原 `ARTICLE_RELATED_D6_HTML`（作者/日期、唯一 `<article>`、4 段正文、`section.related` 4 组配对、无代码/og:type）现返回 `article`、保留 4 段正文且不包含相关阅读标题（`archive.qa.test.mjs` 第 18 项通过）；`tests/archive.test.mjs` 开发 D6 变体通过。
+- **D6 辅助容器/强身份独立对照通过**：`aside`、`role=complementary`、`class=sidebar`、`class=related-posts`、`class=related`、无作者元数据的唯一 `<article>` + 2 段正文 + `section.related` 均返回 `article` 且正文完整；普通 `/updates/` 6 组配对目录仍 `bookmark`（测试 22 通过）。
+- **既有修复回归保持通过**：上一轮全部 21 项 QA API 用例通过（包括目录正例、CodeMirror 块行保真、逐条重试、旧快照入口）；QA 浏览器 8/8 通过；全量 API 除 D7a/D7b 外无失败，全量浏览器除既有 R09 5 s 超时外无失败；`verify:quick`、`lint`、`pack:release`、`verify:release` 均通过。
+- **范围说明**：本轮只针对 D6 修复及被其触及的结构分类/抽取回归；上一轮已核对且未改动的 ②/③ 修复范围保持通过；R72/R75/R76/R77/R79/R80 其余归档能力沿用前轮并通过全量回归。
+
+### 未测 / 跳过 / 观察
+
+- 未测/不在本包：轻回应与追问、模型解读/视频、长期记忆、历史导入、真实 Vault/真实数据、线上部署、真实手机 H01；未对真实公网站点联网；3 个 Linux R32 与 POSIX `chmod` 在 Windows 跳过，Windows ACL 继承。
+- O1–O7 保留非阻断（见前几轮记录）；O8 本轮再次出现：全量浏览器既有 `supplement.browser.cjs` R09 在 21 MiB `fileChooser.setFiles` 默认 5 s 超时失败（54/55），为环境时序问题；此前 30 s 探针 5.96 s 完成且提示正确、15 s 超时临时副本通过。
+- PR #19 保持 Draft/OPEN/MERGEABLE，未新开 PR、未标 ready、未合并或部署；因本轮 FAIL，未更新 PR #19 正文中的旧 1286786/测试/回执 SHA，仅追加本轮评论。
