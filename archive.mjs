@@ -371,6 +371,7 @@ export async function openArchive({
   let loopPromise = null;
   let loopScheduled = false;
   let loopWanted = false;
+  let loopWake = null;
   const activeControllers = new Set();
   const activeJobs = new Set();
   const videoSemaphore = createSemaphore(limits.maxConcurrentVideos ?? 1);
@@ -475,14 +476,29 @@ export async function openArchive({
     return initPromise;
   }
 
+  function wakeLoop() {
+    const wake = loopWake;
+    if (!wake) return;
+    loopWake = null;
+    wake();
+  }
+
   function scheduleLoop() {
     if (closing) return;
     loopWanted = true;
-    if (loopPromise || loopScheduled) return;
+    if (loopPromise) {
+      wakeLoop();
+      return;
+    }
+    if (loopScheduled) return;
     loopScheduled = true;
     setImmediate(() => {
       loopScheduled = false;
-      if (closing || loopPromise) return;
+      if (closing) return;
+      if (loopPromise) {
+        wakeLoop();
+        return;
+      }
       loopWanted = false;
       loopPromise = runLoop()
         .catch(error => {
@@ -511,10 +527,22 @@ export async function openArchive({
             });
           activeJobs.add(task);
         }
+        loopWanted = false;
         if (!activeJobs.size) break;
-        await Promise.race(activeJobs);
+        await new Promise(resolve => {
+          let settled = false;
+          const wake = () => {
+            if (settled) return;
+            settled = true;
+            if (loopWake === wake) loopWake = null;
+            resolve();
+          };
+          loopWake = wake;
+          Promise.race(activeJobs).then(wake, wake);
+        });
       }
     } finally {
+      loopWake = null;
       if (activeJobs.size) await Promise.allSettled([...activeJobs]);
     }
   }
