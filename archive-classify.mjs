@@ -318,7 +318,8 @@ function findRepeatedGroupCount(root) {
 function linkCountOf(element) {
   return Array.from(element.querySelectorAll("a")).filter(anchor => {
     const href = attributeValue(anchor, "href");
-    return typeof href === "string" && href.trim() !== "" && !/^javascript:/iu.test(href.trim());
+    const value = typeof href === "string" ? href.trim() : "";
+    return value !== "" && !value.startsWith("#") && !/^javascript:/iu.test(value);
   }).length;
 }
 

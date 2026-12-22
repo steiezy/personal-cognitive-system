@@ -143,6 +143,23 @@ function updatesDirectoryHtml({ wrapper = '', head = '', cardTime = false } = {}
   return `<!doctype html><html><head>${head || '<title>更新记录 - 合成站</title><meta name="description" content="全部更新记录">'}</head><body><main><h1>全部更新</h1>${list}</main></body></html>`;
 }
 
+function layoutWrapperEssayHtml(wrapper) {
+  const tag = wrapper.split(' ')[0];
+  return `<!doctype html><html><head><title>关于写作的思考</title><meta name="author" content="合成作者"><meta property="article:published_time" content="2025-07-01T08:00:00Z"></head><body><main><${wrapper}><article><h1>关于写作的思考</h1>
+<p>第一段正文，说明写长文的经验和观察，内容足够长用于通过正文抽取阈值并继续补充内容。</p>
+<p>第二段正文，继续讨论如何整理材料与取舍证据，确保这是一篇可以独立阅读的文章。</p>
+<p>第三段正文，补充结尾和建议，内容足够长用于通过正文长度检查。</p>
+<p>第四段正文，继续说明写作练习的方法，保证正文连续性和独立阅读体验。</p>
+</article></${tag}></main></body></html>`;
+}
+
+function linkedSectionsEssayHtml({ author = true } = {}) {
+  const head = author ? '<meta name="author" content="合成作者"><meta property="article:published_time" content="2025-07-01T08:00:00Z">' : '';
+  const sections = Array.from({ length: 4 }, (_, i) =>
+    `<h2><a href="#s${i + 1}">第 ${i + 1} 节 写作方法</a></h2><p>第 ${i + 1} 节正文内容，继续说明写作练习的方法与注意事项，内容足够长用于通过正文抽取长度检查并保持段落独立。</p>`).join('');
+  return `<!doctype html><html><head><title>写作方法</title>${head}</head><body><main><article><h1>写作方法</h1>${sections}</article></main></body></html>`;
+}
+
 function createTransport(routes, { delayMs = 0 } = {}) {
   const requests = [];
   const lookup = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -940,6 +957,11 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
     '/updates-related-dir': { body: Buffer.from(updatesDirectoryHtml({ wrapper: 'section class="related"', head: '<title>相关阅读 - 合成站</title><meta name="description" content="相关文章目录">' })) },
     '/updates-related-id-dir': { body: Buffer.from(updatesDirectoryHtml({ wrapper: 'section id="related-posts"', head: '<title>相关阅读 - 合成站</title><meta name="description" content="相关文章目录">' })) },
     '/updates-author-time-dir': { body: Buffer.from(updatesDirectoryHtml({ head: '<title>更新记录 - 合成站</title><meta name="description" content="全部更新记录"><meta name="author" content="合成作者">', cardTime: true })) },
+    '/posts/layout-content-sidebar-wrap': { body: Buffer.from(layoutWrapperEssayHtml('div class="content-sidebar-wrap"')) },
+    '/posts/layout-content-sidebar': { body: Buffer.from(layoutWrapperEssayHtml('div class="content-sidebar"')) },
+    '/posts/layout-sidebar-content': { body: Buffer.from(layoutWrapperEssayHtml('div class="sidebar-content"')) },
+    '/posts/sections-author': { body: Buffer.from(linkedSectionsEssayHtml({ author: true })) },
+    '/posts/sections-plain': { body: Buffer.from(linkedSectionsEssayHtml({ author: false })) },
     '/unknown': { body: Buffer.from(AMBIGUOUS_HTML) },
     '/plain-post': { body: Buffer.from('<!doctype html><html><head><title>合成单篇</title></head><body><article><h1>合成单篇</h1><p>第一段合成正文，包含足够多的文字来通过正文抽取阈值，继续补充内容确保可以独立阅读。</p><p>第二段合成正文，用于核对本地副本正文在断开原站后仍然完整可读。</p></article></body></html>') }
   });
@@ -993,6 +1015,18 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
     assert.equal(listPage.blocks, undefined, route);
     assert.equal(listPage.images, undefined, route);
   }
+  for (const route of ['/posts/layout-content-sidebar-wrap', '/posts/layout-content-sidebar', '/posts/layout-sidebar-content']) {
+    const wrapped = await fetchArticlePage('https://site.qatopic.dev' + route, opts);
+    assert.equal(wrapped.kind, 'article', route);
+    assert.ok(wrapped.blocks.some(block => block.type === 'paragraph' && block.text.includes('第一段正文')), route);
+  }
+  for (const route of ['/posts/sections-author', '/posts/sections-plain']) {
+    const sectioned = await fetchArticlePage('https://site.qatopic.dev' + route, opts);
+    assert.equal(sectioned.kind, 'article', route);
+    for (let i = 1; i <= 4; i++) {
+      assert.ok(sectioned.blocks.some(block => block.type === 'paragraph' && block.text.includes(`第 ${i} 节正文内容`)), route + ' section ' + i);
+    }
+  }
 
   const article = await fetchArticlePage('https://tutorial.qatopic.dev/learn/thinking-in-react?token=secret#frag', opts);
   assert.equal(article.kind, 'article');
@@ -1033,7 +1067,7 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
   assert.equal(unknown.reasonCode, 'classification_insufficient');
   const plain = await fetchArticlePage('https://blog.qatopic.dev/plain-post', opts);
   assert.equal(plain.kind, 'article');
-  assert.equal(transport.requests.length, 18);
+  assert.equal(transport.requests.length, 23);
 
   const extracted = extractArticle(
     '<!doctype html><html><body><article><h1>代码结构</h1>' +
