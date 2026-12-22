@@ -2620,3 +2620,80 @@ test("R79 D6 修复反例：目录主列表使用 related 容器或带站点作�
     assert.equal(result.images, undefined, name + " 书签不应保存配图");
   }
 });
+
+test("R79 D7 修复反例：布局包装类 content-sidebar 等不应被辅助区清理误删而丢失文章正文", async () => {
+  const paragraphs = [
+    "第一段正文，说明写长文的经验和观察，内容足够长用于通过正文抽取阈值并继续补充内容。",
+    "第二段正文，继续讨论如何整理材料与取舍证据，确保这是一篇可以独立阅读的文章。",
+    "第三段正文，补充结尾和建议，内容足够长用于通过正文长度检查。",
+    "第四段正文，继续说明写作练习的方法，保证正文连续性和独立阅读体验。"
+  ];
+  const head = "<meta name=\"author\" content=\"合成作者\"><meta property=\"article:published_time\" content=\"2025-07-01T08:00:00Z\">";
+  const wrappers = {
+    contentSidebarWrap: "div class=\"content-sidebar-wrap\"",
+    contentSidebar: "div class=\"content-sidebar\"",
+    sidebarContent: "div class=\"sidebar-content\"",
+    pageSidebarContent: "div class=\"page-sidebar-content\"",
+    mainSidebar: "div class=\"main-sidebar\"",
+    layoutSidebarControl: "div class=\"layout-sidebar\"",
+    contentWithSidebarControl: "div class=\"content-with-sidebar\"",
+    gridColsControl: "div class=\"grid-cols-sidebar-content\"",
+    tailwindGridControl: "div class=\"lg:grid-cols-sidebar-content\""
+  };
+  const routes = {};
+  for (const [name, wrapper] of Object.entries(wrappers)) {
+    const tag = wrapper.split(" ")[0];
+    routes["/posts/layout-" + name] = htmlPage(
+      `<!doctype html><html><head><title>关于写作的思考</title>${head}</head><body><main><${wrapper}><article><h1>关于写作的思考</h1>${paragraphs.map(text => `<p>${text}</p>`).join("")}</article></${tag}></main></body></html>`
+    );
+  }
+  const transport = fixtureRoutes(routes);
+  const options = { lookup: transport.lookup, request: transport.request };
+  const results = {};
+  for (const name of Object.keys(wrappers)) {
+    results[name] = await fetchArticlePage("https://site.qatopic.dev/posts/layout-" + name, options);
+  }
+  const actual = Object.fromEntries(Object.entries(results).map(([name, result]) =>
+    [name, result.kind === "article" ? "article" : result.kind + ":" + (result.reasonCode || "")]));
+  const expected = Object.fromEntries(Object.keys(wrappers).map(name => [name, "article"]));
+  assert.deepEqual(actual, expected,
+    "布局包装类（content-sidebar-wrap/content-sidebar/sidebar-content 等）不应被当作辅助区整块删除导致主文章正文消失；实际 " + JSON.stringify(actual));
+  for (const [name, result] of Object.entries(results)) {
+    assert.ok(result.blocks?.some(block => block.type === "paragraph" && block.text.includes("第一段正文")),
+      name + " 应保留主文章正文");
+    assert.equal(result.blocks.some(block => block.type === "heading" && block.text === "相关文章 0"), false,
+      name + " 不应包含相关阅读条目");
+  }
+});
+
+test("R79 D7 修复反例：带锚点链接小标题与正文段落的单篇文章不应被判为书签", async () => {
+  const sections = Array.from({ length: 4 }, (_, index) =>
+    `<h2><a href="#s${index + 1}">第 ${index + 1} 节 写作方法</a></h2><p>第 ${index + 1} 节正文内容，继续说明写作练习的方法与注意事项，内容足够长用于通过正文抽取长度检查并保持段落独立。</p>`
+  ).join("");
+  const head = "<meta name=\"author\" content=\"合成作者\"><meta property=\"article:published_time\" content=\"2025-07-01T08:00:00Z\">";
+  const page = ({ extraHead = "", extraBody = "" } = {}) =>
+    `<!doctype html><html><head><title>写作方法</title>${extraHead}</head><body><main><article><h1>写作方法</h1>${sections}${extraBody}</article></main></body></html>`;
+  const routes = {
+    "/posts/sections-author": htmlPage(page({ extraHead: head })),
+    "/posts/sections-plain": htmlPage(page()),
+    "/posts/sections-og": htmlPage(page({ extraHead: head + "<meta property=\"og:type\" content=\"article\">" })),
+    "/posts/sections-code": htmlPage(page({ extraHead: head, extraBody: "<pre><code>const x = 1;</code></pre>" }))
+  };
+  const transport = fixtureRoutes(routes);
+  const options = { lookup: transport.lookup, request: transport.request };
+  const results = {};
+  for (const name of ["sections-author", "sections-plain", "sections-og", "sections-code"]) {
+    results[name] = await fetchArticlePage("https://site.qatopic.dev/posts/" + name, options);
+  }
+  const actual = Object.fromEntries(Object.entries(results).map(([name, result]) => [name, result.kind]));
+  assert.deepEqual(actual, {
+    "sections-author": "article",
+    "sections-plain": "article",
+    "sections-og": "article",
+    "sections-code": "article"
+  }, "带锚点链接小标题+正文段落的单篇文章（含作者/日期或唯一 article）不应被重复标题-摘要配对规则判为书签；实际 " + JSON.stringify(actual));
+  for (const [name, result] of Object.entries(results)) {
+    assert.ok(result.blocks?.some(block => block.type === "paragraph" && block.text.includes("第 1 节正文内容")),
+      name + " 应保留正文段落");
+  }
+});
