@@ -21,7 +21,14 @@ const ROOT_SOURCE_FILES = Object.freeze([
   'search.mjs',
   'sql-journal.mjs',
   'vault.mjs',
-  'vault-format.mjs'
+  'vault-format.mjs',
+  'archive.mjs',
+  'archive-classify.mjs',
+  'archive-links.mjs',
+  'archive-policy.mjs',
+  'archive-extract.mjs',
+  'archive-fetch.mjs',
+  'archive-store.mjs'
 ]);
 const SOURCE_DIRECTORIES = Object.freeze(['client', 'scripts', 'drizzle']);
 const REAL_SERVER_SCRIPTS = Object.freeze([

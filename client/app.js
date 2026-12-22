@@ -43,7 +43,7 @@ function routeInfo() {
   const hash = location.hash.slice(1);
   const split = hash.indexOf("?");
   const path = split < 0 ? hash : hash.slice(0, split);
-  return {view:["search","categories","timeline","courses","course","conclusions","conclusion"].includes(path) ? path : "chat", params:new URLSearchParams(split < 0 ? "" : hash.slice(split + 1))};
+  return {view:["search","categories","timeline","courses","course","conclusions","conclusion","archive"].includes(path) ? path : "chat", params:new URLSearchParams(split < 0 ? "" : hash.slice(split + 1))};
 }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function uuid() {
@@ -89,6 +89,10 @@ let conclusionListRequest = 0;
 const selectedSources = new Set();
 let conclusionEditor = null;
 let nextEditorInstance = 0;
+const ARCHIVE_URL_HINT = /https?:\/\//i;
+let archiveEnabled = false;
+let archiveSnapshotRequest;
+const archiveActivities = new Map();
 function draftFor(routeCategory) {
   const key=JSON.stringify(routeCategory);
   if (!drafts.has(key)) {
@@ -380,6 +384,345 @@ function relatedCard(id, {record,newer,older}) {
   }
   return card;
 }
+function archiveActivity(messageId) {
+  let entry = archiveActivities.get(messageId);
+  if (!entry) {
+    entry = { loading: false, data: null, error: "", timer: null, forceAfter: false };
+    archiveActivities.set(messageId, entry);
+  }
+  return entry;
+}
+function clearArchiveTimer(messageId) {
+  const entry = archiveActivities.get(messageId);
+  if (entry?.timer) { clearTimeout(entry.timer); entry.timer = null; }
+}
+function archiveNeedsPolling(data) {
+  return Boolean(data?.links?.some(link => link.status === "pending" || link.status === "running"));
+}
+function scheduleArchivePoll(messageId) {
+  const entry = archiveActivities.get(messageId);
+  if (!entry || !archiveNeedsPolling(entry.data) || entry.timer) return;
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    void loadArchiveActivity(messageId, true);
+  }, 900);
+}
+async function loadArchiveActivity(messageId, force = false) {
+  if (!archiveEnabled) return;
+  const entry = archiveActivity(messageId);
+  if (entry.loading) { entry.forceAfter = entry.forceAfter || force; return; }
+  if (!force && entry.data && !entry.error) { renderArchivePanels(messageId); scheduleArchivePoll(messageId); return; }
+  if (force) clearArchiveTimer(messageId);
+  entry.loading = true;
+  try {
+    const data = await request("/api/messages/" + messageId + "/activity");
+    if (archiveActivities.get(messageId) !== entry) return;
+    entry.data = data;
+    entry.error = "";
+  } catch (error) {
+    if (archiveActivities.get(messageId) !== entry) return;
+    entry.error = error.message || "暂时无法读取服务器副本状态。";
+  } finally {
+    entry.loading = false;
+  }
+  renderArchivePanels(messageId);
+  scheduleArchivePoll(messageId);
+  if (entry.forceAfter) { entry.forceAfter = false; void loadArchiveActivity(messageId, true); }
+}
+function archiveStatusText(link) {
+  switch (link.status) {
+    case "pending": return "等待转存…";
+    case "running": return "正在转存…";
+    case "bookmark": return "已收藏";
+    case "saved": return "已保存服务器副本" + (link.savedAt ? " · 保存于 " + savedAt(link.savedAt) : "");
+    case "partial": {
+      const missing = Number(link.missingImages) || 0;
+      return "未存全：已保存服务器副本" + (missing ? "，缺少 " + missing + " 张配图" : "") +
+        (link.savedAt ? " · 保存于 " + savedAt(link.savedAt) : "");
+    }
+    case "uncertain": return "待判断：尚未存正文" + (link.reason ? "（" + link.reason + "）" : "");
+    case "failed": return "未保存服务器副本：" + (link.reason || "暂时无法保存。");
+    default: return "待判断：尚未存正文";
+  }
+}
+function archiveLinkRow(message, link) {
+  const row = node("div", "archive-link");
+  row.dataset.linkIndex = String(link.linkIndex);
+  const state = node("span", "archive-state archive-state-" + link.status, archiveStatusText(link));
+  row.append(node("span", "archive-link-url", link.url));
+  if (link.status === "bookmark") {
+    if (link.title) row.append(node("span", "archive-bookmark-title", link.title));
+    if (link.description) row.append(node("span", "archive-bookmark-desc", link.description));
+  }
+  row.append(state);
+  if (link.previousSnapshotId) {
+    const previousParts = ["上次保存的正文仍可打开" + (link.previousSnapshotState === "partial" ? "（未存全）" : "")];
+    if (link.previousSnapshotSavedAt) previousParts.push("保存于 " + savedAt(link.previousSnapshotSavedAt));
+    row.append(node("span", "archive-previous-note", previousParts.join(" · ")));
+  }
+  const actions = node("div", "archive-actions");
+  if ((link.status === "saved" || link.status === "partial") && link.snapshotId) {
+    const open = node("a", "archive-open", "打开本地正文");
+    open.href = address("archive", {id: link.snapshotId, message: message.id});
+    actions.append(open);
+  }
+  if (link.previousSnapshotId) {
+    const open = node("a", "archive-open archive-open-previous", "打开上一次副本");
+    open.href = address("archive", {id: link.previousSnapshotId, message: message.id});
+    actions.append(open);
+  }
+  if ((link.status === "failed" || link.status === "partial") && link.canRetry) {
+    const retry = node("button", "subtle-button archive-retry", "重试");
+    retry.type = "button";
+    retry.addEventListener("click", () => void archiveAction(message, link, "retry", retry));
+    actions.append(retry);
+  }
+  if (link.canArchive) {
+    const save = node("button", "subtle-button archive-save", "转存正文");
+    save.type = "button";
+    save.addEventListener("click", () => void archiveAction(message, link, "archive", save));
+    actions.append(save);
+  }
+  if (link.canRejudge) {
+    const rejudge = node("button", "subtle-button archive-rejudge", "重新判断");
+    rejudge.type = "button";
+    rejudge.addEventListener("click", () => void archiveAction(message, link, "rejudge", rejudge));
+    actions.append(rejudge);
+  }
+  if (actions.childElementCount) row.append(actions);
+  return row;
+}
+function drawArchivePanel(panel, messageId) {
+  const entry = archiveActivity(messageId);
+  const body = panel.querySelector(".archive-body");
+  if (!body) return;
+  if (entry.error && !entry.data) {
+    const error = node("p", "archive-error", entry.error);
+    const retry = node("button", "subtle-button archive-refresh", "重试读取");
+    retry.type = "button";
+    retry.addEventListener("click", () => void loadArchiveActivity(messageId, true));
+    error.append(retry);
+    body.replaceChildren(error);
+    return;
+  }
+  if (!entry.data) {
+    body.replaceChildren(node("p", "archive-loading", "正在读取服务器副本状态…"));
+    return;
+  }
+  const links = entry.data.links || [];
+  if (!links.length) { panel.hidden = true; return; }
+  panel.hidden = false;
+  const message = messagesById.get(messageId) || {id: messageId};
+  body.replaceChildren(...links.map(link => archiveLinkRow(message, link)));
+}
+function renderArchivePanels(messageId) {
+  for (const panel of document.querySelectorAll(".message-archive")) {
+    if (panel.dataset.messageId === messageId) drawArchivePanel(panel, messageId);
+  }
+}
+function archivePanel(message) {
+  const panel = node("section", "message-archive");
+  panel.dataset.messageId = message.id;
+  panel.append(node("h3", "archive-heading", "服务器副本"));
+  const body = node("div", "archive-body");
+  panel.append(body);
+  panel.addEventListener("click", event => event.stopPropagation());
+  drawArchivePanel(panel, message.id);
+  void loadArchiveActivity(message.id);
+  return panel;
+}
+async function archiveAction(message, link, kind, button) {
+  const entry = archiveActivity(message.id);
+  const revision = entry.data?.revision;
+  if (!revision) { void loadArchiveActivity(message.id, true); return; }
+  button.disabled = true;
+  const original = button.textContent;
+  button.textContent = kind === "retry" ? "重试中…" : kind === "rejudge" ? "判断中…" : "排队中…";
+  try {
+    const suffix = kind === "retry" ? "/retry" : kind === "rejudge" ? "/rejudge" : "";
+    const path = "/api/messages/" + message.id + "/archive" + suffix;
+    const payload = {revision, linkIndex: link.linkIndex};
+    const data = await request(path, {
+      method: "POST",
+      headers: {"content-type": "application/json", ...(draftScope && {"x-journal-draft-scope": draftScope})},
+      body: JSON.stringify(payload)
+    });
+    entry.data = data;
+    entry.error = "";
+    $("notice").textContent = kind === "retry"
+      ? "已重新排队转存未完成的链接。"
+      : kind === "rejudge"
+        ? "已重新排队判断页面性质。"
+        : "已开始转存服务器副本。";
+    renderArchivePanels(message.id);
+    scheduleArchivePoll(message.id);
+  } catch (error) {
+    if (button.isConnected) { button.disabled = false; button.textContent = original; }
+    $("notice").textContent = error.message || "暂时无法提交转存请求。";
+    if (error.status === 409) void loadArchiveActivity(message.id, true);
+  }
+}
+function resetArchiveState() {
+  for (const entry of archiveActivities.values()) if (entry.timer) clearTimeout(entry.timer);
+  archiveActivities.clear();
+}
+async function showArchive(params, run) {
+  archiveSnapshotRequest?.abort();
+  archiveSnapshotRequest = new AbortController();
+  const controller = archiveSnapshotRequest;
+  const snapshotId = (params.get("id") || "").toLowerCase();
+  if (!UUID.test(snapshotId)) {
+    empty("找不到这份服务器副本", "回到原来的记录再看看。", "book");
+    return;
+  }
+  empty("正在打开服务器副本", "", "book");
+  try {
+    const data = await request("/api/archives/" + snapshotId, {signal: controller.signal});
+    if (run !== currentRoute || controller.signal.aborted) return;
+    drawArchiveSnapshot(data, params);
+  } catch (error) {
+    if (run !== currentRoute || controller.signal.aborted || error.name === "AbortError") return;
+    if (error.status === 404) empty("找不到这份服务器副本", "原消息可能已更新，或这份副本尚未保存完成。", "book");
+    else empty("服务器副本暂时打不开", error.message + " 可以再打开一次。", "book");
+  }
+}
+function safeArchiveLinkHref(raw) {
+  if (typeof raw !== "string" || !raw || raw.length > 4096) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (parsed.username || parsed.password) return "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+function fillArchiveInline(parent, block) {
+  const text = typeof block.text === "string" ? block.text : "";
+  const links = Array.isArray(block.links) ? block.links.slice().sort((a, b) => a.start - b.start) : [];
+  let cursor = 0;
+  for (const link of links) {
+    if (!link || !Number.isInteger(link.start) || !Number.isInteger(link.end) ||
+        link.start < cursor || link.end <= link.start || link.end > text.length) continue;
+    const href = safeArchiveLinkHref(link.href);
+    if (!href) continue;
+    if (link.start > cursor) parent.append(document.createTextNode(text.slice(cursor, link.start)));
+    const anchor = node("a", "archive-inline-link", text.slice(link.start, link.end));
+    anchor.href = href;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer nofollow";
+    anchor.setAttribute("referrerpolicy", "no-referrer");
+    parent.append(anchor);
+    cursor = link.end;
+  }
+  if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+}
+function appendArchiveTable(article, block) {
+  const rows = Array.isArray(block.rows) ? block.rows : [];
+  if (!rows.length) return;
+  const table = node("table", "archive-block archive-table");
+  if (block.caption) table.append(node("caption", "archive-table-caption", block.caption));
+  const headerRows = Number.isInteger(block.headerRows) ? Math.min(block.headerRows, rows.length) : 0;
+  let head = null;
+  let body = null;
+  rows.forEach((cells, rowIndex) => {
+    const isHeader = rowIndex < headerRows;
+    const container = isHeader ? (head || (head = table.appendChild(document.createElement("thead"))))
+      : (body || (body = table.appendChild(document.createElement("tbody"))));
+    const tr = node("tr");
+    for (const cell of Array.isArray(cells) ? cells : []) {
+      tr.append(node(isHeader ? "th" : "td", "", typeof cell === "string" ? cell : ""));
+    }
+    container.append(tr);
+  });
+  article.append(table);
+}
+function drawArchiveSnapshot(data, params) {
+  const content = $("content");
+  content.classList.remove("empty");
+  content.replaceChildren();
+  const header = node("section", "archive-snapshot-head");
+  header.append(node("h2", "archive-snapshot-title", data.title || "未命名文章"));
+  const metaParts = ["服务器副本 · 保存于 " + savedAt(data.savedAt)];
+  if (data.siteName) metaParts.push(data.siteName);
+  if (data.author) metaParts.push("作者：" + data.author);
+  if (data.publishedAt) metaParts.push("发布：" + data.publishedAt);
+  header.append(node("p", "archive-snapshot-meta", metaParts.join(" · ")));
+  if (data.sourceUrl) header.append(node("p", "archive-snapshot-source", data.sourceUrl));
+  if (data.partial) {
+    const missing = Number(data.missingImages) || 0;
+    if (missing > 0) header.append(node("p", "archive-snapshot-warning", "未存全，缺少 " + missing + " 张配图。"));
+  }
+  content.append(header);
+  const article = node("article", "archive-snapshot-body");
+  const images = Array.isArray(data.images) ? data.images : [];
+  const blocks = Array.isArray(data.blocks) ? data.blocks : [];
+  for (let index = 0; index < blocks.length; index++) {
+    const block = blocks[index];
+    if (!block || typeof block !== "object") continue;
+    if (block.type === "image") {
+      const image = images[block.imageIndex];
+      if (!image) continue;
+      const src = image.status === "saved" ? imageUrl(image.url) : "";
+      const caption = image.caption || image.alt || "";
+      if (src) {
+        const figure = node("figure", "archive-figure");
+        const img = node("img");
+        img.src = src; img.alt = image.alt || "文章配图"; img.loading = "lazy"; img.decoding = "async";
+        figure.append(img);
+        if (caption) figure.append(node("figcaption", "archive-figcaption", caption));
+        article.append(figure);
+      } else {
+        const detail = caption ? "：" + caption : "";
+        const reason = image.message ? "（" + image.message + "）" : "";
+        article.append(node("p", "archive-missing-image", "配图未存全" + detail + reason));
+      }
+      continue;
+    }
+    if (block.type === "table") {
+      appendArchiveTable(article, block);
+      continue;
+    }
+    if (block.type === "heading") {
+      const level = Math.min(6, Math.max(2, Number(block.level) + 1));
+      const heading = node("h" + level, "archive-block archive-block-heading");
+      fillArchiveInline(heading, block);
+      article.append(heading);
+    } else if (block.type === "quote") {
+      const quote = node("blockquote", "archive-block archive-block-quote");
+      fillArchiveInline(quote, block);
+      article.append(quote);
+    } else if (block.type === "code") {
+      const pre = node("pre", "archive-block archive-block-code");
+      pre.append(node("code", "", String(block.text ?? "")));
+      article.append(pre);
+    } else if (block.type === "list") {
+      const ordered = Boolean(block.ordered);
+      const list = node(ordered ? "ol" : "ul", "archive-block archive-block-list");
+      let cursor = index;
+      while (cursor < blocks.length) {
+        const candidate = blocks[cursor];
+        if (!candidate || candidate.type !== "list" || Boolean(candidate.ordered) !== ordered) break;
+        const item = node("li");
+        fillArchiveInline(item, candidate);
+        list.append(item);
+        cursor++;
+      }
+      index = cursor - 1;
+      article.append(list);
+    } else {
+      const paragraph = node("p", "archive-block");
+      fillArchiveInline(paragraph, block);
+      article.append(paragraph);
+    }
+  }
+  if (Number(data.omittedImages) > 0) {
+    article.append(node("p", "archive-missing-image", "未存全：另有 " + data.omittedImages + " 张配图超过保存上限，未保存。"));
+  }
+  content.append(article);
+  const sourceMessage = messagesById.get(data.messageId || params.get("message"));
+  if (sourceMessage) backLink("返回原来的记录", messageAddress(sourceMessage));
+}
 function messageElement(m, context, originQuery="", related=[]) {
   const {view,params}=routeInfo();
   const marked=context==="chat" && view==="chat" && params.get("id")===m.id;
@@ -407,6 +750,7 @@ function messageElement(m, context, originQuery="", related=[]) {
   }
   if (m.text) article.append(richText(m.text));
   if (m.images?.length) article.append(photoGrid(m.images));
+  if (archiveEnabled && ARCHIVE_URL_HINT.test(m.text)) article.append(archivePanel(m));
   if (context==="chat") {
     const continueButton=node("button","continue-record subtle-button","接着记");
     continueButton.type="button";
@@ -818,6 +1162,7 @@ function renderPage() {
   const run=++currentRoute;
   searchRequest?.abort();
   conclusionRequest?.abort();
+  archiveSnapshotRequest?.abort();
   const {view,params}=routeInfo(), category=params.get("category")||HOME;
   const chapterChat=view==="chat" && params.has("chapter");
   const membership=chapterChat ? chaptersById.get(params.get("chapter")) : null;
@@ -828,14 +1173,14 @@ function renderPage() {
     if(a.dataset.nav===nav) a.setAttribute("aria-current","page"); else a.removeAttribute("aria-current");
   }
   const title=({categories:"大类",search:"搜索聊天",courses:"课程",course:course?.title || "课程",
-    conclusions:"结论",
+    conclusions:"结论",archive:"服务器副本",
     conclusion:params.has("ids") ? "整理结论" : params.get("edit")==="1" ? "修订结论" : "结论详情"})[view] ||
     (chapterChat ? membership?.chapter.title || "章节" : category);
   $("page-title").textContent=title; document.title=title+" · 拾记";
   $("where").textContent=chapterChat
     ? course?.title || "课程"
     : ({chat:"拾记 / 对话",categories:"拾记 / 时间线",timeline:"大类 / 时间线",search:"拾记 / 查找",courses:"拾记 / 学习",course:"课程 / 复习",
-      conclusions:"拾记 / 结论",conclusion:"拾记 / 结论"})[view];
+      conclusions:"拾记 / 结论",conclusion:"拾记 / 结论",archive:"拾记 / 服务器副本"})[view];
   $("compose-zone").hidden=view!=="chat" || (chapterChat && !membership);
   $("search-panel").hidden=view!=="search";
   document.querySelector(".search-shortcut").hidden=view==="search";
@@ -847,6 +1192,10 @@ function renderPage() {
   if (view==="conclusion") {
     if (params.get("edit")==="1") backLink("返回结论",address("conclusion",{id:params.get("id")}));
     else if (!params.has("ids")) backLink("返回结论列表",address("conclusions"));
+  }
+  if (view==="archive") {
+    const source=messagesById.get(params.get("message"));
+    backLink(source ? "返回原来的记录" : "返回随手聊", source ? messageAddress(source) : address("chat"));
   }
   if (!$("compose-zone").hidden) {
     syncComposer();
@@ -864,6 +1213,7 @@ function renderPage() {
   }
   if (view==="conclusions") showConclusions();
   else if (view==="conclusion") void showConclusion(params,run);
+  else if (view==="archive") void showArchive(params,run);
   else if (view==="courses") showCourses();
   else if (view==="course") {
     if (course) showCourse(course);
@@ -931,6 +1281,11 @@ async function loadMessages() {
     if(!conclusionsEnabled) {
       selectedSources.clear(); setConclusions([]);
       conclusionsStatus="idle";
+    }
+    const nextArchiveEnabled=data.capabilities?.archive===true;
+    if(nextArchiveEnabled!==archiveEnabled) {
+      archiveEnabled=nextArchiveEnabled;
+      resetArchiveState();
     }
     messages=data.messages.sort(byDate);
     messagesById=new Map(messages.map(message=>[message.id,message]));
@@ -1080,6 +1435,7 @@ async function sendMessage(event) {
   const store = draftStore;
   const headers = draftScope ? {"x-journal-draft-scope":draftScope} : undefined;
   draft.busy=true; draft.attempted=true; updateButtons(draft); drawDraftPhotos(draft);
+  $("compose-notice").hidden=true; $("compose-notice").textContent="";
   setDraftStatus(draft,"正在保存…");
   try {
     await persistDraft(draft);
@@ -1109,7 +1465,15 @@ async function sendMessage(event) {
       if(location.hash!==next) location.hash=next;
       else renderPage();
     } else renderPage();
-    $("notice").textContent=draft.chapterId ? "笔记已保存。" : "消息已保存到"+m.category+"。";
+    const savedNotice=draft.chapterId ? "笔记已保存。" : "消息已保存到"+m.category+"。";
+    const archiveFailure=data.archive?.ok===false
+      ? (typeof data.archive.notice==="string" && data.archive.notice ? data.archive.notice : "后台转存暂时未能排队。")
+      : "";
+    $("notice").textContent=savedNotice+archiveFailure;
+    if(archiveFailure) {
+      $("compose-notice").textContent=archiveFailure;
+      $("compose-notice").hidden=false;
+    }
   } catch(error) {
     draft.busy=false;
     setDraftStatus(draft,error.message || "保存失败。内容还在输入框里，可以重试。",true);

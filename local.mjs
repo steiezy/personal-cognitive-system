@@ -9,6 +9,7 @@ import { Readable } from "node:stream";
 import worker from "./dist/server/index.js";
 import { migrations } from "./migrations.mjs";
 import { openVault } from "./vault.mjs";
+import { openArchive } from "./archive.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const proxyHeader = "x-shiji-proxy-token";
@@ -134,6 +135,14 @@ async function openSqlite(data) {
 const env = process.env.JOURNAL_VAULT === undefined
   ? await openSqlite(data)
   : { JOURNAL: await openVault(process.env.JOURNAL_VAULT) };
+let archive = null;
+if (env.JOURNAL) {
+  archive = await openArchive({ vault: env.JOURNAL, vaultRoot: env.JOURNAL.rootPath() });
+  env.ARCHIVE = archive.capability;
+  if (archive.initError) {
+    console.error("journal_archive_init_error", archive.initError.code ?? archive.initError.name ?? "unknown");
+  }
+}
 const port = Number(process.env.PORT || 4783);
 const server = http.createServer(async (incoming,outgoing) => {
   const host = incoming.headers.host;
@@ -196,6 +205,9 @@ if (tailscaleSite) {
   if (recoverSocket) await recoverStaleSocket(tailscaleSite.socket);
   server.listen(tailscaleSite.socket, ready);
 } else server.listen(port, "127.0.0.1", ready);
-const close = () => server.close(() => env.close?.());
+const close = () => {
+  const archived = Promise.resolve(archive?.close?.()).catch(() => {});
+  server.close(() => { void archived.finally(() => env.close?.()); });
+};
 process.once("SIGTERM", close);
 if (tailscaleSite) process.once("SIGINT", close);

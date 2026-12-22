@@ -94,9 +94,9 @@
 
 ### Markdown 文件与备份
 
-启用 `JOURNAL_VAULT` 后，记录、课程、章节和结论存为 UTF-8 Markdown，分别位于 `records/`、`courses/`、`chapters/` 和 `conclusions/`，原图也保存在 vault 里。可以用编辑器打开已生成的记录，保留文件名与文件开头的元数据，修改正文并保存。下次网页加载记录或执行搜索时读取更新后的内容。结论的每一版单独保存，旧版文件不再改写。
+启用 `JOURNAL_VAULT` 后，记录、课程、章节和结论存为 UTF-8 Markdown，分别位于 `records/`、`courses/`、`chapters/` 和 `conclusions/`，原图也保存在 vault 里。公开文章归档与书签使用同目录下的 `archives/`（`state.sqlite`、`snapshots/` 和临时 `staging/`，目录 0700、文件 0600）和暂存提交标记的 `archive-outbox/`，也随 vault 一起备份。书签只在 `state.sqlite` 中保存链接与标题、描述等元数据，不创建快照文件；文章副本和配图按不可变版本保存在 `snapshots/<id>/`，重试生成的新版本不会覆盖旧副本，历史版本仍可凭原链接读取。可以用编辑器打开已生成的记录，保留文件名与文件开头的元数据，修改正文并保存。下次网页加载记录或执行搜索时读取更新后的内容；修改原记录后，旧版本的文章副本不再展示。结论的每一版单独保存，旧版文件不再改写。
 
-备份前运行 `systemctl --user stop shiji-tailnet.service`，暂停编辑，复制整个 vault 到私有备份目录，然后重新启动服务。恢复时用备份的独立副本作为新的 `JOURNAL_VAULT`，保留原 vault 和备份原件。启动后核对消息 ID、正文、原图、续记、课程章节和已接受的关联。SQLite 部署按[数据与备份](../README.md#数据与备份)中的步骤复制整个 `JOURNAL_DATA`。
+备份前运行 `systemctl --user stop shiji-tailnet.service`，暂停编辑，复制整个 vault 到私有备份目录，然后重新启动服务。恢复时用备份的独立副本作为新的 `JOURNAL_VAULT`，保留原 vault 和备份原件。启动后核对消息 ID、正文、原图、续记、课程章节、已接受的关联和已保存的文章副本。SQLite 部署按[数据与备份](../README.md#数据与备份)中的步骤复制整个 `JOURNAL_DATA`。
 
 ## Sites 托管配置
 

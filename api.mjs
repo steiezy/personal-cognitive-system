@@ -99,13 +99,15 @@ function publicMessage(row) {
   };
 }
 
-async function savedMessage(journal, row, status) {
+async function savedMessage(journal, row, status, archiveResult) {
   const message = publicMessage(row);
   const relatedRecord = await optionalRelatedRecords(() => journal.suggestRelatedRecord(row), null);
-  return json(relatedRecord ? { message, relatedRecord } : { message }, status);
+  const payload = relatedRecord ? { message, relatedRecord } : { message };
+  if (archiveResult && (archiveResult.links > 0 || archiveResult.ok === false)) payload.archive = archiveResult;
+  return json(payload, status);
 }
 
-async function saveMessage(request, journal, owner) {
+async function saveMessage(request, journal, owner, archive) {
   const form = await parseForm(request);
   const id = field(form, 'id').toLowerCase();
   const text = field(form, 'text').replaceAll('\r\n', '\n');
@@ -127,7 +129,20 @@ async function saveMessage(request, journal, owner) {
   if (missingChapter) throw new InvalidRequest(404, '找不到这个章节。');
   if (status === 404) throw new InvalidRequest(404, '找不到可以引用的原消息。');
   if (status === 409) throw new InvalidRequest(409, '这条消息的内容已变化，请作为新消息发送。');
-  return savedMessage(journal, row, status);
+  let archiveResult = null;
+  if ((status === 201 || status === 200) && archive && typeof archive.submitMessage === 'function') {
+    try {
+      archiveResult = await archive.submitMessage({
+        scope: owner,
+        messageId: row.id,
+        message: { id: row.id, text: row.text, category: row.category, createdAt: row.created_at }
+      });
+    } catch (error) {
+      console.error('journal_archive_submit_error', error instanceof Error ? error.name : 'unknown');
+      archiveResult = { ok: false, notice: '消息已保存，但后台转存暂时未能排队。' };
+    }
+  }
+  return savedMessage(journal, row, status, archiveResult);
 }
 
 async function serveImage(journal, id, position) {
@@ -141,6 +156,50 @@ async function serveImage(journal, id, position) {
     'cache-control': 'private, no-store',
     'x-content-type-options': 'nosniff'
   } });
+}
+
+function archiveSupported(env) {
+  return Boolean(env.ARCHIVE) &&
+    typeof env.ARCHIVE.submitMessage === 'function' &&
+    typeof env.ARCHIVE.activity === 'function' &&
+    typeof env.ARCHIVE.requestArchive === 'function' &&
+    typeof env.ARCHIVE.rejudge === 'function' &&
+    typeof env.ARCHIVE.retryFailed === 'function' &&
+    typeof env.ARCHIVE.getSnapshot === 'function' &&
+    typeof env.ARCHIVE.getSnapshotImage === 'function';
+}
+
+function requireArchive(env) {
+  if (!archiveSupported(env)) throw new InvalidRequest(404, '当前模式暂不支持归档。');
+}
+
+async function archiveActivity(env, owner, messageId) {
+  requireArchive(env);
+  if (!UUID.test(messageId)) throw new InvalidRequest(404, '找不到这条消息的归档状态。');
+  const result = await env.ARCHIVE.activity({ scope: owner, messageId: messageId.toLowerCase() });
+  if (result.status !== 200) {
+    throw new InvalidRequest(result.status, result.error || '找不到这条消息的归档状态。');
+  }
+  return json(result.activity);
+}
+
+async function archiveAction(env, owner, operation, payload, messageId) {
+  requireArchive(env);
+  if (!UUID.test(messageId)) throw new InvalidRequest(404, '找不到这条消息。');
+  const result = await env.ARCHIVE[operation]({ scope: owner, messageId: messageId.toLowerCase(), ...payload });
+  if (result.status !== 200) {
+    throw new InvalidRequest(result.status, result.error || '暂时无法完成请求，请稍后重试。');
+  }
+  return json(result.activity);
+}
+
+function archiveSnapshotHeaders(image) {
+  return {
+    'content-type': image.type,
+    'content-length': String(image.size),
+    'cache-control': 'private, no-store',
+    'x-content-type-options': 'nosniff'
+  };
 }
 
 function conclusionsSupported(journal) {
@@ -225,7 +284,71 @@ export async function handleApi(request, env) {
     const { pathname, searchParams } = new URL(request.url);
     if (pathname === '/api/messages' && request.method === 'POST') {
       await requireAccountScope(request, owner, '当前账号已切换。请切回原账号，再发送这份草稿。');
-      return await saveMessage(request, journal, owner);
+      return await saveMessage(request, journal, owner, archiveSupported(env) ? env.ARCHIVE : null);
+    }
+    const activityRoute = pathname.match(/^\/api\/messages\/([^/]+)\/activity$/);
+    if (activityRoute && request.method === 'GET') {
+      return await archiveActivity(env, owner, activityRoute[1]);
+    }
+    const retryRoute = pathname.match(/^\/api\/messages\/([^/]+)\/archive\/retry$/);
+    if (retryRoute && request.method === 'POST') {
+      requireArchive(env);
+      await requireAccountScope(request, owner, '当前账号已切换。请刷新后再操作。');
+      const data = await request.json().catch(() => null);
+      const revision = typeof data?.revision === 'string' ? data.revision : '';
+      if (!revision) throw new InvalidRequest(400, '缺少原消息版本，请刷新后再试。');
+      const hasLinkIndex = data !== null && typeof data === 'object' && Object.hasOwn(data, 'linkIndex');
+      if (hasLinkIndex && (!Number.isInteger(data.linkIndex) || data.linkIndex < 0)) {
+        throw new InvalidRequest(400, '链接位置无效。');
+      }
+      const payload = hasLinkIndex ? { revision, linkIndex: data.linkIndex } : { revision };
+      return await archiveAction(env, owner, 'retryFailed', payload, retryRoute[1]);
+    }
+    const rejudgeRoute = pathname.match(/^\/api\/messages\/([^/]+)\/archive\/rejudge$/);
+    if (rejudgeRoute && request.method === 'POST') {
+      requireArchive(env);
+      await requireAccountScope(request, owner, '当前账号已切换。请刷新后再操作。');
+      const data = await request.json().catch(() => null);
+      const revision = typeof data?.revision === 'string' ? data.revision : '';
+      if (!revision) throw new InvalidRequest(400, '缺少原消息版本，请刷新后再试。');
+      if (!Number.isInteger(data?.linkIndex) || data.linkIndex < 0) {
+        throw new InvalidRequest(400, '链接位置无效。');
+      }
+      return await archiveAction(env, owner, 'rejudge', { revision, linkIndex: data.linkIndex }, rejudgeRoute[1]);
+    }
+    const archiveRoute = pathname.match(/^\/api\/messages\/([^/]+)\/archive$/);
+    if (archiveRoute && request.method === 'POST') {
+      requireArchive(env);
+      await requireAccountScope(request, owner, '当前账号已切换。请刷新后再操作。');
+      const data = await request.json().catch(() => null);
+      const revision = typeof data?.revision === 'string' ? data.revision : '';
+      if (!revision) throw new InvalidRequest(400, '缺少原消息版本，请刷新后再试。');
+      if (!Number.isInteger(data?.linkIndex) || data.linkIndex < 0) {
+        throw new InvalidRequest(400, '链接位置无效。');
+      }
+      return await archiveAction(env, owner, 'requestArchive', { revision, linkIndex: data.linkIndex }, archiveRoute[1]);
+    }
+    const archiveImageRoute = pathname.match(/^\/api\/archives\/([^/]+)\/images\/([^/]+)$/);
+    if (archiveImageRoute && request.method === 'GET') {
+      requireArchive(env);
+      const snapshotId = archiveImageRoute[1].toLowerCase();
+      if (!UUID.test(snapshotId) || !/^\d{1,3}$/.test(archiveImageRoute[2])) {
+        throw new InvalidRequest(404, '找不到这张配图。');
+      }
+      const result = await env.ARCHIVE.getSnapshotImage({
+        scope: owner, snapshotId, index: Number(archiveImageRoute[2])
+      });
+      if (result.status !== 200) throw new InvalidRequest(result.status, result.error || '找不到这张配图。');
+      return new Response(result.image.body, { headers: archiveSnapshotHeaders(result.image) });
+    }
+    const archiveSnapshotRoute = pathname.match(/^\/api\/archives\/([^/]+)$/);
+    if (archiveSnapshotRoute && request.method === 'GET') {
+      requireArchive(env);
+      const snapshotId = archiveSnapshotRoute[1].toLowerCase();
+      if (!UUID.test(snapshotId)) throw new InvalidRequest(404, '找不到这份服务器副本。');
+      const result = await env.ARCHIVE.getSnapshot({ scope: owner, snapshotId });
+      if (result.status !== 200) throw new InvalidRequest(result.status, result.error || '找不到这份服务器副本。');
+      return json(result.snapshot);
     }
     const course = pathname.match(/^\/api\/courses\/([^/]+)\/chapters$/);
     if (request.method === 'POST' && (pathname === '/api/courses' || course)) {
@@ -263,7 +386,7 @@ export async function handleApi(request, env) {
       const relatedRecords = await optionalRelatedRecords(() => journal.listRelatedRecords(), []);
       return json({
         messages, draftScope, relatedRecords, courses: await journal.listCourses(),
-        capabilities: { conclusions: conclusionsSupported(journal) }
+        capabilities: { conclusions: conclusionsSupported(journal), archive: archiveSupported(env) }
       });
     }
     const image = pathname.match(/^\/api\/images\/([^/]+)\/([^/]+)$/);
