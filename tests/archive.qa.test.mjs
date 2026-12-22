@@ -2727,3 +2727,26 @@ test("R79 D7 增量反例：高亮代码 token.comment、行内注释与含行�
   assert.equal(result.blocks.some(block => block.type === "heading" && block.text === "相关文章 0"), false,
     "推荐阅读条目不应进入主文章正文");
 });
+
+test("R79 D8 修复边界：带空白/片段锚点小标题的文章保持 article，跨页目录配对仍为 bookmark", async () => {
+  const hrefs = ["#s1", "  #s2  ", " #s3", "#s4 "];
+  const sections = Array.from({ length: 4 }, (_, index) =>
+    `<h2><a href="${hrefs[index]}">第 ${index + 1} 节 写作方法</a></h2><p>第 ${index + 1} 节正文内容，继续说明写作练习的方法与注意事项，内容足够长用于通过正文抽取长度检查并保持段落独立。</p>`
+  ).join("");
+  const head = "<meta name=\"author\" content=\"合成作者\"><meta property=\"article:published_time\" content=\"2025-07-01T08:00:00Z\">";
+  const article = `<!doctype html><html><head><title>写作方法</title>${head}</head><body><main><article><h1>写作方法</h1>${sections}</article></main></body></html>`;
+  const transport = fixtureRoutes({
+    "/posts/anchor-whitespace": htmlPage(article),
+    "/updates/": htmlPage(UPDATES_DIRECTORY_HTML)
+  });
+  const options = { lookup: transport.lookup, request: transport.request };
+  const pageResult = await fetchArticlePage("https://site.qatopic.dev/posts/anchor-whitespace", options);
+  assert.equal(pageResult.kind, "article", "空白包围的片段锚点小标题不应让文章被判为 bookmark");
+  for (let index = 1; index <= 4; index++) {
+    assert.ok(pageResult.blocks?.some(block => block.type === "paragraph" && block.text.includes(`第 ${index} 节正文内容`)),
+      "应保留第 " + index + " 节正文");
+  }
+  const directoryResult = await fetchArticlePage("https://site.qatopic.dev/updates/", options);
+  assert.equal(directoryResult.kind, "bookmark", "跨页目录配对仍应判为 bookmark");
+  assert.equal(directoryResult.blocks, undefined, "目录书签不应抽取正文");
+});
