@@ -330,3 +330,59 @@
 - 未测/不在本包：轻回应与追问、模型解读/视频、长期记忆、历史导入、真实 Vault/真实数据、线上部署、真实手机 H01；未对真实公网站点联网；3 个 Linux R32 与 POSIX `chmod` 在 Windows 跳过，Windows ACL 继承。
 - O1–O7 保留非阻断（见前几轮记录）；O8 本轮再次出现：全量浏览器既有 `supplement.browser.cjs` R09 在 21 MiB `fileChooser.setFiles` 默认 5 s 超时失败（54/55），为环境时序问题；此前 30 s 探针 5.96 s 完成且提示正确、15 s 超时临时副本通过。
 - PR #19 保持 Draft/OPEN/MERGEABLE，未新开 PR、未标 ready、未合并或部署；因本轮 FAIL，未更新 PR #19 正文中的旧 1286786/测试/回执 SHA，仅追加本轮评论。
+
+## D7a/D7b 修复复测 · 产品 6a120cf（2026-12-22）
+
+结论：**FAIL（本机）**。上一轮 D7a/D7b 已修复：`recommended-posts` 的文章返回 `article` 且保留 4 段主正文、不混入相关阅读标题（class/id 两种）；`/updates-related`（`section.related` 主列表）与 `/updates-author-time`（站点作者+卡片时间）均返回 `bookmark`（`blocks/images` undefined），普通 `/updates/` 目录仍 `bookmark`，上一轮 24 项 QA API 全部通过。但本次改动（共享辅助区清理 `removeAuxiliarySections` 与 `primaryParagraphCount`/`hasArticleIdentity` 调整）引入两项新的阻断回归：**D8a** 常见布局包装类 `content-sidebar-wrap`/`content-sidebar`/`sidebar-content`/`page-sidebar-content`/`main-sidebar` 包住文章时被辅助区清理连同 `<main>/<article>` 整块删除，`fetchArticlePage` 变为 `uncertain/extraction_unreliable`、正文丢失；**D8b** 带锚点链接小标题（`<h2><a href="#sN">…</a></h2>` + 正文段落的 4 节单篇文章）被重复标题-摘要配对规则判为 `bookmark`、正文丢弃（作者+日期、唯一 `<article>` 也不足以挽回）。两者在上一产品 `5ccf6c3` 的独立探针中均为 `article` 且保留正文，属本版本回归，整体 FAIL。
+
+### 版本、接入与差异
+
+- 产品 SHA：`6a120cf219ff0f6577f61e5c0c4182ebccc43367`（分支 `claude/002-archive`，父 `f0ce0f3a494197057944005a260c1c0dd7bd3f15`；工作区干净）。相对父提交 3 文件 +133/-23：`archive-classify.mjs`（扩展 `AUXILIARY_SECTION_PATTERN` 与 `hasAuxiliaryLabel`、新增 `isAuxiliarySection` 导出/布局类跳过、`analyzeTitleSummaryPairs` 上下文感知与 `primaryParagraphCount`、`hasArticleIdentity` 改为 article 版/主正文段落）、`archive-extract.mjs`（Readability 前 `removeAuxiliarySections` 清理 ASIDE/辅助 class/id/role 容器）、`tests/archive.test.mjs`（D7 合成回归）。未新增 ARCH、未改 CI/权限/依赖锁定；开发未改 QA 用例/fixtures/README/evidence。
+- QA 同一分支 `qa/002-archive` 从 `f0ce0f3` 快进到产品 `6a120cf`；先提交独立反例测试，测试 SHA `e318e42838d67e8ec4e83ab64cf140dcf1d05ed5`（`tests/archive.qa.test.mjs` 追加 2 项，共 26 项：布局包装类误删反例、锚点链接小标题单篇文章反例；既有 24 项含 D7a/D7b、D6、CodeMirror、逐条重试、旧快照入口保持；`tests/archive.qa.browser.cjs` 保持 8 项）；本回执单独提交 `tests/README.md` 与 `tests/evidence-002-archive.md`。
+- 工作台三份原文本轮逐个重新打开核对：`F:/AI Workplace/projects/pcs/README.md`、`F:/AI Workplace/coordination.md`、`F:/AI Workplace/development.md`（独立验收/完整 SHA/复用 QA 线/合成隔离）。环境：Windows 11，Node `v26.13.1`，npm `12.2.3`，Edge（Playwright 1.65.1）390×844 与 1280×800；仅临时 Vault/数据目录与合成样例，未访问正式库、真实 Vault 或真实公网站点。
+
+### 复测执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | QA 工作树与干净 detached 发布工作树均通过 |
+| `npm run verify:quick` / `npm run lint` | 最终测试 SHA 退出 0（R42–R44、R45–R52/R63 通过） |
+| 独立 `tests/archive.qa.test.mjs` | 26 项：**24 通过 / 2 失败（D8a、D8b）**，10.90 s；上一轮 24 项（D7a/D7b/D6/目录/CodeMirror/逐条重试/旧快照入口）全部通过，2 项新反例失败 |
+| 独立 `tests/archive.qa.browser.cjs` | **8/8 通过**，48.71 s（首轮 1 项 `ECONNRESET` 瞬态，定向重跑 1/1 与全文件重跑 8/8 均通过，记 O9；全量浏览器 55/55 也通过） |
+| `npm --prefix tests run test:api` | 244 项：**239 通过 / 2 失败（D8a、D8b）/ 3 Linux R32 跳过**，179.48 s（测试耗时 178.11 s；除 2 项新反例外无失败） |
+| `npm --prefix tests run test:browser` | 55 项：**55 通过 / 0 失败 / 0 跳过**，87.59 s（测试耗时 85.87 s；本轮 R09 未复现 O8 超时） |
+| 产品 `6a120cf` 干净 detached 工作树 `pack:release` | 通过：`files=1373`，`packageSha256=6e9447e8c8374fe9d7b6cf7414cbc3a7003ff1ab61f9e0b04ffe3e2bd1481248`，`manifestSha256=fabf976ebcdc8729e1aae569d83be2a9f89d8ee42cafa4a51aa690d73f98f48d`，`revision=6a120cf219ff0f6577f61e5c0c4182ebccc43367` |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)` |
+
+日志与探针：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-002-fix5-api-own.log`、`qa-002-fix5-browser-own-first.log`（首轮 ECONNRESET）、`qa-002-fix5-browser-own.log`（重跑 8/8）、`qa-002-fix5-api-full.log`、`qa-002-fix5-browser-full.log`、`qa-002-fix5-pack.log`、`qa-002-fix5-verify-release.log`、`qa-probe-d7fix.mjs`、`qa-probe-old-layout-anchor.mjs`（旧版 5ccf6c3 对照）。
+
+### 阻断缺陷
+
+#### D8a（R79/D7 修复回归）布局包装类 `content-sidebar` 等被辅助区清理连同主文章删除，文章变为 `uncertain/extraction_unreliable`
+
+- 触发（`tests/archive.qa.test.mjs` 用例「R79 D7 修复反例：布局包装类 content-sidebar 等不应被辅助区清理误删而丢失文章正文」；也可运行 `node C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-probe-d7fix.mjs`）：
+  1. 普通单篇文章：`title` 关于写作的思考、`meta author`、`article:published_time`、`<main>` 内 `<div class="content-sidebar-wrap"><article><h1>…</h1>` + 4 段正文 `</article></div>`（`content-sidebar`、`sidebar-content`、`page-sidebar-content`、`main-sidebar` 同样复现；加 `og:type=article` 也复现）。
+  2. 调用 `fetchArticlePage("https://site.qatopic.dev/posts/layout-contentSidebarWrap", { lookup, request })`。
+- 预期：`article`，保留 4 段主正文（不因页面布局包装类丢正文）。
+- 实际：`kind="uncertain"`、`reasonCode="extraction_unreliable"`、`blocks=undefined`；`layout-sidebar`、`content-with-sidebar`、`grid-cols-sidebar-content`、`lg:grid-cols-sidebar-content` 对照返回 `article` 并保留正文。旧版 5ccf6c3 探针对 `content-sidebar-wrap` 返回 `article`（5 块，含正文），确认由本版 `removeAuxiliarySections` 回归：`hasAuxiliaryLabel` 命中 `sidebar` 但跳过清单未覆盖 `content-sidebar*`/`sidebar-content`/`main-sidebar` 等常见布局包装类，且清理时只保护 ARTICLE/MAIN/BODY/HTML 标签本身，未保护包含 `<main>/<article>`/主内容的 DIV 祖先，整块删除后 Readability 无正文可抽。
+- 建议：布局包装保护应覆盖 `content-sidebar`、`sidebar-content`、`page-sidebar-content`、`main-sidebar` 等（或按容器是否包含 `<main>/<article>`/主内容正文判断不得整块删除）；只移除真正叶子辅助区（推荐/相关列表/侧栏小部件），不要移除 `main/article` 的祖先布局容器；补这些包装类回归。
+
+#### D8b（R79 目录配对回归）带锚点链接小标题与正文段落的单篇文章被判为 `bookmark`
+
+- 触发（`tests/archive.qa.test.mjs` 用例「R79 D7 修复反例：带锚点链接小标题与正文段落的单篇文章不应被判为书签」）：单篇文章页面（`<article>` 唯一）内 `<h1>写作方法</h1>` 后连续 4 组 `<h2><a href="#sN">第 N 节 写作方法</a></h2><p>第 N 节正文内容…</p>`（每段足够长，无代码块、无 `og:type=article`/JSON-LD），分有 `meta author`+`article:published_time`（`/posts/sections-author`）与无作者元数据（`/posts/sections-plain`）两版；另两版加 `og:type=article` 与加代码块作对照。
+- 预期：四版均为 `article`，保留正文段落（有作者/日期且唯一 `<article>` 的单篇文章至少应被判 article）。
+- 实际：`{"sections-author":"bookmark","sections-plain":"bookmark","sections-og":"article","sections-code":"article"}`；有作者/日期版仍为 `bookmark`、`blocks=undefined`，正文丢失。旧版 5ccf6c3 探针对有作者/日期版返回 `article`（9 块，含 4 节正文与小标题），确认由本版 `primaryParagraphCount`/`hasArticleIdentity` 改动回归：配对分析把 `<h2><a href="#sN">…</a></h2>` + 后续 `<p>` 当作目录标题+摘要对（4 对、覆盖率 8/9），`primaryParagraphCount` 又把这些配对后的正文 `<p>` 排除而得到 0；`hasArticleIdentity` 不再使用作者/日期且要求 `articleElementCount===1 && primaryParagraphCount>=1` 或 `primaryParagraphCount>=2`，均为 false，`repeatedPairEntry`（无代码块）提前返回 `bookmark`。
+- 建议：目录配对检测应排除同页锚点链接（`href` 以 `#` 开头）及文章正文内的分节标题/段落后继，或只对跨页链接的标题+摘要计数；保留作者+发布时间/唯一 `<article>` 等强文章身份；`primaryParagraphCount` 不应把正文容器中被标题引导的段落全部排除；补锚点小标题文章回归（有/无作者、有/无 og:type、有/无代码）。
+
+### 通过项与回归
+
+- **D7a 原反例已关闭（本项通过，整体仍 FAIL）**：`recommended-posts`（class 与 id）及 D6 原 `section.related` 文章均返回 `article`，保留 `h1` + 4 段主正文，不包含「相关文章 N」标题；`aside`、`role=complementary`、`sidebar`、`related-posts` 等对照保持通过。
+- **D7b 原反例已关闭（本项通过，整体仍 FAIL）**：`/updates-related`、`/updates-author-time` 均返回 `bookmark`、`blocks/images=undefined`；普通 `/updates/` 目录正例仍 `bookmark`；目录与作者/卡片时间回归通过。
+- **既有修复保持**：上一轮 24 项 QA API 全部通过（D6 原例、目录、CodeMirror 块行保真、逐条重试、旧快照入口等）；QA 浏览器 8/8；全量 API 除 D8a/D8b 外无失败；全量浏览器 55/55；`verify:quick`、`lint`、`pack:release`、`verify:release` 均通过。
+- **范围说明**：本轮只针对 D7a/D7b 修复及被其触及的结构分类/抽取回归；上一轮其余归档范围保持通过；R72/R75/R76/R77/R79/R80 其余归档能力未改并回归通过。
+
+### 未测 / 跳过 / 观察
+
+- 未测/不在本包：轻回应与追问、模型解读/视频、长期记忆、历史导入、真实 Vault/真实数据、线上部署、真实手机 H01；未对真实公网站点联网；3 个 Linux R32 与 POSIX `chmod` 在 Windows 跳过，Windows ACL 继承。
+- O1–O7 保留非阻断；O8 本轮未复现（全量浏览器 55/55 通过）；O9（新增非阻断环境瞬态）：独立 QA 浏览器首轮第 1 项在 `assertLocalImage` 的 `page.request.get` 图片请求出现 `read ECONNRESET`，定向单跑 1/1 与 QA 浏览器全文件重跑 8/8 及全量浏览器 55/55 均通过，与本次产品分类/抽取断言无关，未修改产品测试。
+- PR #19 保持 Draft/OPEN/MERGEABLE，未新开 PR、未标 ready、未合并或部署；因本轮 FAIL，未更新 PR #19 正文中的旧 1286786/测试/回执 SHA，仅追加本轮评论。
