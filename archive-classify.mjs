@@ -323,6 +323,11 @@ function linkCountOf(element) {
 }
 
 const AUXILIARY_SECTION_PATTERN = /(?:^|[\s_-])(?:related|recommend(?:ed|ation)?s?|more-articles|read-more|further-reading|see-also|popular-posts|trending|suggest(?:ed|ion)?s?|similar|share|comments?|sidebar)(?:$|[\s_-])/iu;
+const NON_AUXILIARY_TAGS = new Set([
+  "ARTICLE", "MAIN", "BODY", "HTML", "SPAN", "A", "CODE", "PRE", "EM", "STRONG", "B", "I", "U",
+  "S", "SMALL", "MARK", "ABBR", "TIME", "SUB", "SUP", "KBD", "SAMP", "VAR", "BDI", "BDO", "WBR",
+  "BR", "IMG", "PICTURE", "VIDEO", "AUDIO", "CANVAS", "SVG"
+]);
 
 function hasAuxiliaryLabel(value) {
   const raw = String(value ?? "").trim().toLowerCase();
@@ -338,7 +343,7 @@ function hasAuxiliaryLabel(value) {
 
 export function isAuxiliarySection(element) {
   const tag = elementTag(element);
-  if (tag === "ARTICLE" || tag === "MAIN" || tag === "BODY" || tag === "HTML") return false;
+  if (NON_AUXILIARY_TAGS.has(tag)) return false;
   if (tag === "ASIDE") return true;
   const role = String(attributeValue(element, "role") ?? "").trim().toLowerCase();
   if (role === "complementary" || role === "navigation") return true;

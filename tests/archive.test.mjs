@@ -928,6 +928,10 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
     '/posts/essay-related-plain': { body: Buffer.from(relatedEssayHtml({ author: false })) },
     '/posts/essay-recommended': { body: Buffer.from(relatedEssayHtml({ auxTag: 'div', auxAttrs: 'class="recommended-posts"' })) },
     '/posts/essay-recommended-id': { body: Buffer.from(relatedEssayHtml({ auxTag: 'div', auxAttrs: 'id="recommended-posts"' })) },
+    '/posts/essay-highlight': { body: Buffer.from(relatedEssayHtml({
+      extra: '<pre><code class="language-js"><span class="token keyword">function</span> run() {\n<span class="token comment">  // keep this explanation</span>\n  <span class="token keyword">return</span> 1;\n}</code></pre>',
+      auxTag: 'div', auxAttrs: 'class="recommended-posts"'
+    })) },
     '/updates-related-dir': { body: Buffer.from(updatesDirectoryHtml({ wrapper: 'section class="related"', head: '<title>相关阅读 - 合成站</title><meta name="description" content="相关文章目录">' })) },
     '/updates-related-id-dir': { body: Buffer.from(updatesDirectoryHtml({ wrapper: 'section id="related-posts"', head: '<title>相关阅读 - 合成站</title><meta name="description" content="相关文章目录">' })) },
     '/updates-author-time-dir': { body: Buffer.from(updatesDirectoryHtml({ head: '<title>更新记录 - 合成站</title><meta name="description" content="全部更新记录"><meta name="author" content="合成作者">', cardTime: true })) },
@@ -964,6 +968,13 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
     assert.ok(essay.blocks.some(block => block.type === 'paragraph' && block.text.includes('第一段正文')), route);
     assert.equal(essay.blocks.some(block => block.type === 'heading' && block.text === '相关文章 0'), false, route);
   }
+  const highlightEssay = await fetchArticlePage('https://site.qatopic.dev/posts/essay-highlight', opts);
+  assert.equal(highlightEssay.kind, 'article');
+  assert.ok(highlightEssay.blocks.some(block => block.type === 'paragraph' && block.text.includes('第一段正文')));
+  assert.deepEqual(highlightEssay.blocks.filter(block => block.type === 'code').map(block => block.text), [
+    'function run() {\n  // keep this explanation\n  return 1;\n}'
+  ]);
+  assert.equal(highlightEssay.blocks.some(block => block.type === 'heading' && block.text === '相关文章 0'), false);
   for (const route of ['/updates-related-dir', '/updates-related-id-dir', '/updates-author-time-dir']) {
     const listPage = await fetchArticlePage('https://site.qatopic.dev' + route, opts);
     assert.equal(listPage.kind, 'bookmark', route);
@@ -1010,7 +1021,7 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
   assert.equal(unknown.reasonCode, 'classification_insufficient');
   const plain = await fetchArticlePage('https://blog.qatopic.dev/plain-post', opts);
   assert.equal(plain.kind, 'article');
-  assert.equal(transport.requests.length, 16);
+  assert.equal(transport.requests.length, 17);
 
   const extracted = extractArticle(
     '<!doctype html><html><body><article><h1>代码结构</h1>' +
