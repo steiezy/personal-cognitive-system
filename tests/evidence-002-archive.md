@@ -434,3 +434,41 @@
 - 未测/不在本包：轻回应与追问、模型解读/视频、长期记忆、历史导入、真实 Vault/真实数据、线上部署、真实手机 H01；未对真实公网站点联网；3 个 Linux R32 与 POSIX `chmod` 在 Windows 跳过，Windows ACL 继承。
 - O1–O7 保留非阻断；O8 本轮全量浏览器再次出现既有 R09 的 21 MiB `setFiles` 默认 5 s 超时（54/55），上一轮全量 55/55 通过；O9 本轮未出现；O10（新增非阻断环境瞬态）：全量 API 首轮中既有 `tests/isolation.test.mjs:428` 隔离用例因 `tests/local.test.mjs` 动态端口 `bad port` 失败一次，单跑该用例通过（3.33 s），全量重跑通过。
 - PR #19 保持 Draft/OPEN/MERGEABLE，未新开 PR、未标 ready、未合并或部署；因本轮 FAIL，未更新 PR #19 正文中的旧 1286786/测试/回执 SHA，仅追加本轮评论。
+
+## D8a/D8b 修复复测 · 产品 d4ae413（2026-12-22）
+
+结论：**PASS（本机；GitHub CI 待核）**。D8a 与 D8b 均已关闭：布局包装类（`content-sidebar-wrap`/`content-sidebar`/`sidebar-content`/`page-sidebar-content`/`main-sidebar` 与布局对照）均返回 `article` 并保留 4 段正文；带同页锚点链接小标题（含首尾空白片段锚点）与正文段落的单篇文章四版（有作者/日期、无作者、`og:type=article`、代码块）均返回 `article` 并保留 4 节正文；普通 `/updates/` 跨页目录仍 `bookmark`。此前修复 D7a/D7b/D6、高亮代码 `span.token.comment`/`span.token.keyword` 原文、推荐摘要行内 `<code>链接</code>` 清理、CodeMirror、逐条重试、旧快照入口与全量回归全部通过。整体 PASS；历史 FAIL/PASS 回执保留，不回填旧版本。
+
+### 版本、接入与差异
+
+- 产品 SHA：`d4ae41315d7622b409565953183bd898b6711950`（分支 `claude/002-archive`，父 merge `3dc3b98` 已合入 QA 测试 `e318e42`/回执 `1fae4a7`，并含 `b8df5eb` 高亮代码保护与 `f690228` 推荐区行内 code 修复；工作区干净）。相对 `f690228` 产品代码仅 2 文件：`archive-classify.mjs` 的 `linkCountOf` 忽略 trim 后以 `#` 开头的同页锚点链接（不把锚点小标题+正文当目录配对），`tests/archive.test.mjs` 增加 3 种布局包装与有/无作者锚点小标题回归（+36/-2）；未新增 ARCH、未改 CI/权限/依赖锁定。产品分支当前 head `cbe5ce6` 是 `d4ae413` 与 QA `61d9f83` 的合并提交（仅带入 QA 文件，无额外产品代码差异）；QA 分支已快进至 `cbe5ce6` 同步该树。
+- QA 同一分支 `qa/002-archive`：在原 `61d9f83` 基础上快进到 `cbe5ce6` 后新增独立边界反例测试，测试 SHA `008a3aa48d45646f110868eff62cccfd42e3d073`（`tests/archive.qa.test.mjs` 追加 1 项空白/片段锚点边界与跨页目录对照，共 28 项；`tests/archive.qa.browser.cjs` 保持 8 项；既有 D8a/D8b/D7a/D7b/D6/高亮代码/CodeMirror/逐条重试/旧快照入口用例全部保留）；本回执单独提交 `tests/README.md` 与 `tests/evidence-002-archive.md`。
+- 工作台三份原文本轮逐个重新打开核对：`F:/AI Workplace/projects/pcs/README.md`、`F:/AI Workplace/coordination.md`、`F:/AI Workplace/development.md`。环境：Windows 11，Node `v26.13.1`，npm `12.2.3`，Edge（Playwright 1.65.1）390×844 与 1280×800；仅临时 Vault/数据目录与合成样例，未访问正式库、真实 Vault 或真实公网站点。
+
+### 复测执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | QA 工作树与干净 detached 发布工作树均通过 |
+| `npm run verify:quick` / `npm run lint` | 最终测试 SHA 退出 0（R42–R44、R45–R52/R63 通过） |
+| 独立 `tests/archive.qa.test.mjs` | **28/28 通过**，7.54 s（测试耗时 7.26 s）；含 D8a 布局包装 9 对照、D8b 锚点文章 4 版、新增空白/片段锚点边界与 `/updates/` 跨页目录、高亮代码/行内 code 推荐摘要、D7a/D7b/D6/CodeMirror/逐条重试/旧快照入口 |
+| 独立 `tests/archive.qa.browser.cjs` | **8/8 通过**，46.24 s（测试耗时 46.01 s） |
+| `npm --prefix tests run test:api` | 246 项：**243 通过 / 0 失败 / 3 Linux R32 跳过**，112.32 s（测试耗时 111.49 s） |
+| `npm --prefix tests run test:browser` | 55 项：**55 通过 / 0 失败 / 0 跳过**，61.13 s（测试耗时 60.20 s；本轮 O8 未复现） |
+| 产品 `d4ae413` 干净 detached 工作树 `pack:release` | 通过：`files=1373`，`packageSha256=56fddb39eceda22d14aab0313e72d6dd266c2a5750783a5e7a726b43bbec17ec`，`manifestSha256=b2168d3359e9de32599e2a9ebb38d5cbb7b5bd83e8461fe4fa4b148738faef14`，`revision=d4ae41315d7622b409565953183bd898b6711950` |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)` |
+
+日志：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-002-fix7-api-own.log`、`qa-002-fix7-browser-own.log`、`qa-002-fix7-api-full.log`、`qa-002-fix7-browser-full.log`、`qa-002-fix7-pack.log`、`qa-002-fix7-verify-release.log`、`qa-002-fix7-npmci.log`。
+
+### 缺陷关闭核对
+
+- **D8a 关闭**：`tests/archive.qa.test.mjs` 用例「布局包装类 content-sidebar 等不应被辅助区清理误删而丢失文章正文」通过：`content-sidebar-wrap`、`content-sidebar`、`sidebar-content`、`page-sidebar-content`、`main-sidebar` 及布局对照 `layout-sidebar`、`content-with-sidebar`、`grid-cols-sidebar-content`、`lg:grid-cols-sidebar-content` 均 `article`、保留 4 段正文且不混入相关阅读条目；`isProtectedContentContainer` 保护含 `article/main/h1/pre` 的容器不整块删除。
+- **D8b 关闭**：`archive-classify.mjs` 的 `linkCountOf` 先 trim 再忽略以 `#` 开头的 href，同页锚点小标题不再计入目录标题+摘要配对；`tests/archive.qa.test.mjs` 用例「带锚点链接小标题与正文段落的单篇文章不应被判为书签」四版 `sections-author`/`sections-plain`/`sections-og`/`sections-code` 均 `article` 且保留 4 节正文。新增独立边界用例「带空白/片段锚点小标题的文章保持 article，跨页目录配对仍为 bookmark」通过：`href` 为 `#s1`、`  #s2  `、` #s3`、`#s4 ` 的 4 节文章仍 `article` 保留 4 节正文，普通 `/updates/` 6 组跨页链接目录仍 `bookmark`（`blocks=undefined`）。
+- **既有修复保持通过**：D7a（`recommended-posts` class/id 与 `section.related` 文章保留 4 段正文、不混入相关阅读）、D7b（`/updates-related`、`/updates-author-time` 目录 `bookmark`，`/updates/` 正例 `bookmark`）、高亮代码 `span.token.comment`/`span.token.keyword` 两空格缩进注释逐字保留与推荐摘要行内 `<code>链接</code>` 清理（测试 27）、D6 原例、CodeMirror 块行保真、逐条重试/旧快照入口全部通过。
+
+### 范围、未测与观察
+
+- 本轮针对 D8a/D8b 及既有 `b8df5eb`/`f690228` 增量的合并树复测；R72/R75/R76/R77/R79/R80 归档用例与全量回归通过（包含 R01–R71 既有功能、Vault/SQLite、安全与隔离回归）。轻回应/追问、模型解读/切换、视频、长期记忆、历史导入、真实数据、线上部署、真实手机 H01 不在本包/未测。
+- 仅临时 Vault/数据目录与合成输入，未联网真实公网站点、未访问正式库；3 个 Linux R32 与 POSIX `chmod` 在 Windows 跳过，Windows ACL 继承；真实 GitHub Actions 结果与分支保护由派单方核对。
+- O1–O10 观察保留非阻断：O8（既有 `supplement.browser.cjs` R09 21 MiB `setFiles` 5 s 环境时序超时）本轮未复现（全量浏览器 55/55）；O9（图片请求偶发 `ECONNRESET`）与 O10（既有隔离用例中 `local.test.mjs` 动态端口 `bad port` 瞬态）本轮均未出现。
+- 产品 `d4ae413` 工作树干净，PR #19 保持 Draft；按派单要求更新 PR #19 正文为最新产品/测试/回执 SHA 与范围结果，未标 ready、未新开 PR、未合并或部署。
