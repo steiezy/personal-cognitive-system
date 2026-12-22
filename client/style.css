@@ -252,6 +252,10 @@ dialog::backdrop { background:#1c281e60 }
 .archive-state-uncertain { color:#7a5b1e }
 .archive-previous-note { color:var(--muted); font-size:.82rem; line-height:1.5; overflow-wrap:anywhere }
 .archive-state-failed,.archive-state-error { color:var(--danger) }
+.archive-video-meta { color:var(--muted); font-size:.82rem; line-height:1.5; overflow-wrap:anywhere }
+.archive-video { display:block; width:100%; max-width:100%; max-height:70dvh; border-radius:.55rem; background:#000 }
+.archive-video-status { margin:.35rem 0 0; color:var(--muted); font-size:.86rem; line-height:1.55; overflow-wrap:anywhere }
+.archive-video-status:empty { display:none }
 .archive-bookmark-title { font-size:.92rem; font-weight:600; color:var(--deep); overflow-wrap:anywhere }
 .archive-bookmark-desc { color:var(--muted); font-size:.84rem; line-height:1.55; overflow-wrap:anywhere }
 .archive-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.35rem .55rem }

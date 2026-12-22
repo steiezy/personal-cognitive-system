@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, statfs } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { rasterImageType } from "./images.mjs";
 
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const SNAPSHOT_FILE = /^[0-9a-f]{64}\.(?:png|jpg|gif|webp)$/u;
+const SNAPSHOT_VIDEO_FILE = /^[0-9a-f]{64}\.mp4$/u;
+const STAGING_VIDEO_PART = "video.part";
+const STAGING_FILE = /^(?:manifest\.json|[0-9a-f]{64}\.(?:png|jpg|gif|webp|mp4)|video\.part)$/u;
 const STAGING_NAME = /^[0-9a-f-]{36}-\d+-[0-9a-f-]{36}$/u;
 const MAX_IMAGE_FILE = 8 * 1024 * 1024;
 const MAX_MANIFEST_FILE = 4 * 1024 * 1024;
@@ -54,6 +57,8 @@ CREATE TABLE IF NOT EXISTS archive_publications (
   missing_images INTEGER NOT NULL,
   image_count INTEGER NOT NULL,
   published_at TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'article',
+  video_meta TEXT,
   PRIMARY KEY (scope, message_id, revision, link_index, job_kind)
 );
 CREATE INDEX IF NOT EXISTS archive_publications_snapshot ON archive_publications (scope, snapshot_id);
@@ -70,6 +75,8 @@ CREATE TABLE IF NOT EXISTS archive_publication_history (
   missing_images INTEGER NOT NULL,
   image_count INTEGER NOT NULL,
   published_at TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'article',
+  video_meta TEXT,
   PRIMARY KEY (scope, message_id, revision, link_index, job_kind, snapshot_id)
 );
 CREATE INDEX IF NOT EXISTS archive_publication_history_snapshot ON archive_publication_history (scope, snapshot_id);
@@ -195,6 +202,19 @@ async function readPrivateFile(filename, limit) {
   }
 }
 
+async function treeBytes(directory) {
+  let total = 0;
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const full = path.join(directory, entry.name);
+    const info = await lstat(full).catch(() => null);
+    if (!info || info.isSymbolicLink()) continue;
+    if (info.isDirectory()) total += await treeBytes(full);
+    else if (info.isFile()) total += info.size;
+  }
+  return total;
+}
+
 export async function openArchiveStore(vaultRoot) {
   if (typeof vaultRoot !== "string" || !path.isAbsolute(vaultRoot)) throw storeError("INVALID_ARCHIVE_DIR");
   const rootInfo = await lstat(vaultRoot).catch(error => {
@@ -223,10 +243,19 @@ export async function openArchiveStore(vaultRoot) {
     if (!jobColumns.includes("url_hash")) {
       db.exec("ALTER TABLE archive_jobs ADD COLUMN url_hash TEXT");
     }
+    for (const table of ["archive_publications", "archive_publication_history"]) {
+      const columns = db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name);
+      if (!columns.includes("kind")) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN kind TEXT NOT NULL DEFAULT 'article'`);
+      }
+      if (!columns.includes("video_meta")) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN video_meta TEXT`);
+      }
+    }
     db.exec(
       "INSERT OR IGNORE INTO archive_publication_history " +
-      "(scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at) " +
-      "SELECT scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at " +
+      "(scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at, kind, video_meta) " +
+      "SELECT scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at, kind, video_meta " +
       "FROM archive_publications"
     );
   } catch (error) {
@@ -550,10 +579,72 @@ export async function openArchiveStore(vaultRoot) {
           path.dirname(path.resolve(stagingPath)) !== path.resolve(stagingDir)) {
         throw storeError("INVALID_STAGING_PATH");
       }
-      if (!/^(?:manifest\.json|[0-9a-f]{64}\.(?:png|jpg|gif|webp))$/u.test(filename)) {
+      if (!STAGING_FILE.test(filename)) {
         throw storeError("INVALID_STAGING_FILE");
       }
       await writePrivateFile(path.join(stagingPath, filename), data);
+    },
+
+    async openStagingVideoFile(stagingPath) {
+      checkOpen();
+      if (!STAGING_NAME.test(path.basename(stagingPath)) ||
+          path.dirname(path.resolve(stagingPath)) !== path.resolve(stagingDir)) {
+        throw storeError("INVALID_STAGING_PATH");
+      }
+      const filename = path.join(stagingPath, STAGING_VIDEO_PART);
+      const handle = await open(filename, "wx", 0o600);
+      let closed = false;
+      const closeHandle = async () => {
+        if (closed) return;
+        closed = true;
+        try { await handle.close(); } catch {}
+      };
+      return {
+        async write(buffer) {
+          if (closed) throw storeError("INVALID_STAGING_FILE");
+          let offset = 0;
+          while (offset < buffer.length) {
+            const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset);
+            if (!bytesWritten) throw storeError("ARCHIVE_STORE_CONFLICT");
+            offset += bytesWritten;
+          }
+        },
+        async finish() {
+          if (closed) throw storeError("INVALID_STAGING_FILE");
+          try {
+            await handle.sync();
+          } finally {
+            await closeHandle();
+          }
+          await enforceFileMode(filename);
+        },
+        async abort() {
+          await closeHandle();
+          await rm(filename, { force: true }).catch(() => {});
+        }
+      };
+    },
+
+    async finalizeStagingVideo(stagingPath, sha256) {
+      checkOpen();
+      if (!STAGING_NAME.test(path.basename(stagingPath)) ||
+          path.dirname(path.resolve(stagingPath)) !== path.resolve(stagingDir)) {
+        throw storeError("INVALID_STAGING_PATH");
+      }
+      if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(sha256)) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      const from = path.join(stagingPath, STAGING_VIDEO_PART);
+      const info = await lstat(from).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!info?.isFile() || info.isSymbolicLink()) throw storeError("INVALID_STAGING_FILE");
+      const filename = sha256 + ".mp4";
+      const target = path.join(stagingPath, filename);
+      await rename(from, target);
+      await enforceFileMode(target);
+      return filename;
     },
 
     async removeStagingDir(stagingPath) {
@@ -563,13 +654,17 @@ export async function openArchiveStore(vaultRoot) {
     },
 
     async publishStagedSnapshot({
-      stagingPath, snapshotId, jobId, attempt, state, title, missingImages, imageCount, publishedAt, now
+      stagingPath, snapshotId, jobId, attempt, state, title, missingImages, imageCount, publishedAt, now,
+      kind = "article", videoMeta = null
     }) {
       checkOpen();
       if (!UUID_TEXT.test(snapshotId) || !STAGING_NAME.test(path.basename(stagingPath)) ||
           path.dirname(path.resolve(stagingPath)) !== path.resolve(stagingDir)) {
         throw storeError("INVALID_SNAPSHOT");
       }
+      const snapshotKind = kind === "video" ? "video" : "article";
+      const serializedVideoMeta = snapshotKind === "video" && videoMeta && typeof videoMeta === "object"
+        ? JSON.stringify(videoMeta) : null;
       const target = path.join(snapshotsDir, snapshotId);
       const existingTarget = await lstat(target).catch(error => {
         if (error.code === "ENOENT") return null;
@@ -589,20 +684,21 @@ export async function openArchiveStore(vaultRoot) {
           if (existing && existing.attempt > attempt) return { ok: false, reason: "superseded" };
           run(
             "INSERT INTO archive_publications " +
-            "(scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at) " +
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) " +
+            "(scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at, kind, video_meta) " +
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) " +
             "ON CONFLICT(scope, message_id, revision, link_index, job_kind) DO UPDATE SET " +
             "attempt=excluded.attempt, snapshot_id=excluded.snapshot_id, state=excluded.state, title=excluded.title, " +
-            "missing_images=excluded.missing_images, image_count=excluded.image_count, published_at=excluded.published_at",
+            "missing_images=excluded.missing_images, image_count=excluded.image_count, published_at=excluded.published_at, " +
+            "kind=excluded.kind, video_meta=excluded.video_meta",
             job.scope, job.message_id, job.revision, job.link_index, job.job_kind, attempt, snapshotId,
-            state, title, missingImages, imageCount, publishedAt
+            state, title, missingImages, imageCount, publishedAt, snapshotKind, serializedVideoMeta
           );
           run(
             "INSERT OR REPLACE INTO archive_publication_history " +
-            "(scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at) " +
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "(scope, message_id, revision, link_index, job_kind, attempt, snapshot_id, state, title, missing_images, image_count, published_at, kind, video_meta) " +
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             job.scope, job.message_id, job.revision, job.link_index, job.job_kind, attempt, snapshotId,
-            state, title, missingImages, imageCount, publishedAt
+            state, title, missingImages, imageCount, publishedAt, snapshotKind, serializedVideoMeta
           );
           const done = run(
             "UPDATE archive_jobs SET state='done', error_code=NULL, error_detail=NULL, snapshot_id=?, " +
@@ -661,6 +757,67 @@ export async function openArchiveStore(vaultRoot) {
       if (!type || type !== expected) return null;
       if (createHash("sha256").update(buffer).digest("hex") !== filename.split(".")[0]) return null;
       return buffer;
+    },
+
+    async statSnapshotVideo(snapshotId, filename) {
+      if (!UUID_TEXT.test(snapshotId) || typeof filename !== "string" || !SNAPSHOT_VIDEO_FILE.test(filename)) return null;
+      const directory = path.join(snapshotsDir, snapshotId);
+      const directoryInfo = await lstat(directory).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!directoryInfo?.isDirectory() || directoryInfo.isSymbolicLink() ||
+          await realpath(directory) !== directory) return null;
+      const file = path.join(directory, filename);
+      const fileInfo = await lstat(file).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!fileInfo?.isFile() || fileInfo.isSymbolicLink()) return null;
+      return { size: fileInfo.size };
+    },
+
+    async openSnapshotVideoStream(snapshotId, filename, { start, end } = {}) {
+      if (!UUID_TEXT.test(snapshotId) || typeof filename !== "string" || !SNAPSHOT_VIDEO_FILE.test(filename)) return null;
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) return null;
+      const directory = path.join(snapshotsDir, snapshotId);
+      const directoryInfo = await lstat(directory).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!directoryInfo?.isDirectory() || directoryInfo.isSymbolicLink() ||
+          await realpath(directory) !== directory) return null;
+      let handle = null;
+      try {
+        handle = await open(
+          path.join(directory, filename),
+          constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)
+        );
+        const info = await handle.stat();
+        if (!info.isFile() || info.size < 1 || end >= info.size) {
+          await handle.close().catch(() => {});
+          return null;
+        }
+        const stream = handle.createReadStream({ start, end, autoClose: true });
+        return { size: info.size, stream };
+      } catch {
+        await handle?.close().catch(() => {});
+        return null;
+      }
+    },
+
+    async freeDiskBytes() {
+      try {
+        const stats = await statfs(archiveDir);
+        const available = Number(stats.bavail) * Number(stats.bsize);
+        return Number.isFinite(available) ? available : null;
+      } catch {
+        return null;
+      }
+    },
+
+    async archiveUsageBytes() {
+      return await treeBytes(archiveDir);
     },
 
     async cleanStaging() {

@@ -434,7 +434,10 @@ function archiveStatusText(link) {
     case "pending": return "等待转存…";
     case "running": return "正在转存…";
     case "bookmark": return "已收藏";
-    case "saved": return "已保存服务器副本" + (link.savedAt ? " · 保存于 " + savedAt(link.savedAt) : "");
+    case "saved": {
+      const audioNote = link.kind === "video" && link.video && link.video.hasAudio === false ? " · 无音轨" : "";
+      return "已保存服务器副本" + (link.savedAt ? " · 保存于 " + savedAt(link.savedAt) : "") + audioNote;
+    }
     case "partial": {
       const missing = Number(link.missingImages) || 0;
       return "未存全：已保存服务器副本" + (missing ? "，缺少 " + missing + " 张配图" : "") +
@@ -444,6 +447,22 @@ function archiveStatusText(link) {
     case "failed": return "未保存服务器副本：" + (link.reason || "暂时无法保存。");
     default: return "待判断：尚未存正文";
   }
+}
+function archiveDurationText(durationMs) {
+  const total = Math.max(0, Math.round(Number(durationMs) / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const two = value => String(value).padStart(2, "0");
+  return hours > 0 ? hours + ":" + two(minutes) + ":" + two(seconds) : two(minutes) + ":" + two(seconds);
+}
+function archiveVideoMetaText(video) {
+  if (!video || typeof video !== "object") return "";
+  const parts = [];
+  if (Number(video.width) > 0 && Number(video.height) > 0) parts.push(video.width + "×" + video.height);
+  if (Number(video.durationMs) > 0) parts.push(archiveDurationText(video.durationMs));
+  parts.push(video.hasAudio === false ? "无音轨" : "含原声");
+  return parts.join(" · ");
 }
 function archiveLinkRow(message, link) {
   const row = node("div", "archive-link");
@@ -455,14 +474,19 @@ function archiveLinkRow(message, link) {
     if (link.description) row.append(node("span", "archive-bookmark-desc", link.description));
   }
   row.append(state);
+  if (link.kind === "video" && (link.status === "saved" || link.status === "partial") && link.video) {
+    const videoMeta = archiveVideoMetaText(link.video);
+    if (videoMeta) row.append(node("span", "archive-video-meta", videoMeta));
+  }
   if (link.previousSnapshotId) {
-    const previousParts = ["上次保存的正文仍可打开" + (link.previousSnapshotState === "partial" ? "（未存全）" : "")];
+    const previousLabel = link.previousSnapshotKind === "video" ? "上次保存的视频仍可打开" : "上次保存的正文仍可打开";
+    const previousParts = [previousLabel + (link.previousSnapshotState === "partial" ? "（未存全）" : "")];
     if (link.previousSnapshotSavedAt) previousParts.push("保存于 " + savedAt(link.previousSnapshotSavedAt));
     row.append(node("span", "archive-previous-note", previousParts.join(" · ")));
   }
   const actions = node("div", "archive-actions");
   if ((link.status === "saved" || link.status === "partial") && link.snapshotId) {
-    const open = node("a", "archive-open", "打开本地正文");
+    const open = node("a", "archive-open", link.kind === "video" ? "播放服务器副本" : "打开本地正文");
     open.href = address("archive", {id: link.snapshotId, message: message.id});
     actions.append(open);
   }
@@ -637,7 +661,46 @@ function appendArchiveTable(article, block) {
   });
   article.append(table);
 }
+function drawVideoArchiveSnapshot(data, params) {
+  const content = $("content");
+  content.classList.remove("empty");
+  content.replaceChildren();
+  const video = data.video && typeof data.video === "object" ? data.video : {};
+  const snapshotId = typeof data.id === "string" ? data.id.toLowerCase() : "";
+  const header = node("section", "archive-snapshot-head");
+  header.append(node("h2", "archive-snapshot-title", data.title || "未命名视频"));
+  const metaParts = ["服务器副本 · 保存于 " + savedAt(data.savedAt), "视频"];
+  if (Number(video.width) > 0 && Number(video.height) > 0) metaParts.push(video.width + "×" + video.height);
+  if (Number(video.durationMs) > 0) metaParts.push(archiveDurationText(video.durationMs));
+  metaParts.push(video.hasAudio === false ? "无音轨" : "含原声");
+  header.append(node("p", "archive-snapshot-meta", metaParts.join(" · ")));
+  if (data.sourceUrl) header.append(node("p", "archive-snapshot-source", data.sourceUrl));
+  content.append(header);
+  if (UUID.test(snapshotId)) {
+    const player = document.createElement("video");
+    player.className = "archive-video";
+    player.controls = true;
+    player.setAttribute("controls", "");
+    player.playsInline = true;
+    player.setAttribute("playsinline", "");
+    player.preload = "metadata";
+    player.src = "/api/archives/" + snapshotId + "/video";
+    const status = node("p", "archive-video-status");
+    player.addEventListener("error", () => {
+      status.textContent = "视频暂时无法播放，请稍后重新打开这份服务器副本。";
+    });
+    content.append(player, status);
+  } else {
+    content.append(node("p", "archive-missing-image", "找不到这段视频的播放地址。"));
+  }
+  const sourceMessage = messagesById.get(data.messageId || params.get("message"));
+  if (sourceMessage) backLink("返回原来的记录", messageAddress(sourceMessage));
+}
 function drawArchiveSnapshot(data, params) {
+  if (data && data.kind === "video") {
+    drawVideoArchiveSnapshot(data, params);
+    return;
+  }
   const content = $("content");
   content.classList.remove("empty");
   content.replaceChildren();

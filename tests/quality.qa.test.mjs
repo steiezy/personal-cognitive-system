@@ -30,7 +30,8 @@ const ROOT_FILES = Object.freeze([
   'archive-policy.mjs',
   'archive-extract.mjs',
   'archive-fetch.mjs',
-  'archive-store.mjs'
+  'archive-store.mjs',
+  'archive-video.mjs'
 ]);
 const SOURCE_DIRS = Object.freeze(['client', 'scripts', 'drizzle']);
 const REAL_SERVER_SCRIPTS = Object.freeze([

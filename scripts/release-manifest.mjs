@@ -15,6 +15,7 @@ export const RUNTIME_ROOT_FILES = Object.freeze([
   "archive-extract.mjs",
   "archive-fetch.mjs",
   "archive-store.mjs",
+  "archive-video.mjs",
   "migrations.mjs",
   "vault.mjs",
   "vault-format.mjs",

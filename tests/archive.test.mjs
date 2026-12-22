@@ -17,6 +17,8 @@ import { extractMessageLinks } from '../archive-links.mjs';
 import { displayUrl, isPublicAddress, validateUrlSyntax } from '../archive-policy.mjs';
 import { openArchive } from '../archive.mjs';
 import { openArchiveStore } from '../archive-store.mjs';
+import { isIsoBmffMp4, parseVideoProbe, parseVideoProgress } from '../archive-video.mjs';
+import { createMockTransport } from './helpers/archive-qa-mock.mjs';
 import { openVault } from '../vault.mjs';
 import serviceEnvModule from './helpers/service-env.cjs';
 
@@ -70,7 +72,7 @@ async function api(env, route, { owner = 'local-owner', method = 'GET', json, he
   }
   const response = await handleApi(new Request('http://127.0.0.1' + route, init), env);
   const type = response.headers.get('content-type') || '';
-  if (type.startsWith('image/')) {
+  if (type.startsWith('image/') || type.startsWith('video/')) {
     return { status: response.status, body: Buffer.from(await response.arrayBuffer()), headers: response.headers };
   }
   let body = null;
@@ -1750,4 +1752,198 @@ test('本机服务：Vault 模式注入归档能力与私有目录，SQLite 模�
   assert.ok(sqliteFiles.includes('journal.sqlite'));
   assert.equal(sqliteFiles.includes('archives'), false);
   await sqlite.stop();
+});
+
+test('视频校验解析：MP4 文件头、FFmpeg 输入探测与解码进度', () => {
+  const ftyp = Buffer.concat([
+    Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'),
+    Buffer.from([0, 0, 2, 0]), Buffer.from('isomiso2avc1mp41', 'latin1'), Buffer.alloc(64, 7)
+  ]);
+  assert.equal(isIsoBmffMp4(ftyp), true);
+  assert.equal(isIsoBmffMp4(Buffer.from('<html>not a video</html>')), false);
+  assert.equal(isIsoBmffMp4(png), false);
+  const quicktime = Buffer.concat([
+    Buffer.from([0, 0, 0, 20]), Buffer.from('ftypqt  ', 'latin1'),
+    Buffer.from([0, 0, 0, 0]), Buffer.from('qt  ', 'latin1')
+  ]);
+  assert.equal(isIsoBmffMp4(quicktime), false);
+  const probeText = [
+    "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'sample.mp4':",
+    '  Duration: 00:00:02.00, start: 0.000000, bitrate: 121 kb/s',
+    '  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 320x240 [SAR 1:1 DAR 4:3], 41 kb/s, 15 fps (default)',
+    '  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, mono, fltp, 69 kb/s (default)',
+    '  Stream #0:2[0x0]: Video: png, rgb24(pc), 8x8, 90k tbr (attached pic)',
+    'At least one output file must be specified'
+  ].join('\n');
+  const parsed = parseVideoProbe(probeText);
+  assert.equal(parsed.format, 'mov,mp4,m4a,3gp,3g2,mj2');
+  assert.equal(parsed.durationMs, 2000);
+  assert.deepEqual(parsed.streams.map(stream => [stream.index, stream.kind, stream.codec, stream.width, stream.height, stream.attachedPic]), [
+    [0, 'video', 'h264', 320, 240, false],
+    [1, 'audio', 'aac', null, null, false],
+    [2, 'video', 'png', null, null, true]
+  ]);
+  assert.equal(parseVideoProbe('Invalid data found when processing input'), null);
+  assert.deepEqual(parseVideoProgress('frame=30\nout_time_us=2000000\nprogress=end\n'), { frame: 30, outTimeUs: 2000000, ended: true });
+  assert.deepEqual(parseVideoProgress('frame=1\nout_time_us=40000\nprogress=continue\n'), { frame: 1, outTimeUs: 40000, ended: false });
+});
+
+test('视频直链归档：按响应分流、校验后发布、范围播放、失败重试与来源校验', async t => {
+  const vaultDir = await tempDir(t, 'shiji-archive-video-');
+  const vault = await openVault(vaultDir);
+  const fakeVideo = Buffer.concat([
+    Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'),
+    Buffer.from([0, 0, 2, 0]), Buffer.from('isomiso2avc1mp41', 'latin1'), Buffer.alloc(300, 9)
+  ]);
+  const fakeHash = createHash('sha256').update(fakeVideo).digest('hex');
+  const fakeNoAudio = Buffer.concat([
+    Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'),
+    Buffer.from([0, 0, 2, 0]), Buffer.from('isomiso2avc1mp41', 'latin1'), Buffer.alloc(120, 3)
+  ]);
+  const fakeHashNoAudio = createHash('sha256').update(fakeNoAudio).digest('hex');
+  let retryCalls = 0;
+  const transport = createMockTransport(options => {
+    const url = new URL(options.path, 'https://' + options.hostname);
+    if (url.pathname === '/stream') return { status: 200, headers: { 'content-type': 'video/mp4' }, body: fakeVideo };
+    if (url.pathname === '/noaudio') return { status: 200, headers: { 'content-type': 'application/octet-stream' }, body: fakeNoAudio };
+    if (url.pathname === '/retry') {
+      retryCalls++;
+      if (retryCalls === 1) return { status: 503, headers: { 'content-type': 'text/plain' }, body: Buffer.from('busy') };
+      return { status: 200, headers: { 'content-type': 'video/mp4' }, body: fakeVideo };
+    }
+    if (url.pathname === '/page.mp4') return { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from(GO_HOME_HTML) };
+    if (url.pathname === '/fake.mp4') return { status: 200, headers: { 'content-type': 'video/mp4' }, body: Buffer.from('<html>not a video</html>') };
+    return { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  const validated = [];
+  let toolMissing = false;
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: (url, options) => fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    fetchImage: (url, options) => fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    validateVideo: async (filePath, options) => {
+      if (toolMissing) throw Object.assign(new Error('video_tool_unavailable'), { code: 'video_tool_unavailable' });
+      const data = await readFile(filePath);
+      const hash = createHash('sha256').update(data).digest('hex');
+      validated.push({ hash, size: data.length, hasSignal: Boolean(options.signal), hasLimits: Boolean(options.limits) });
+      const hasAudio = hash !== fakeHashNoAudio;
+      return {
+        container: 'mp4', videoCodec: 'h264', audioCodec: hasAudio ? 'aac' : null, hasAudio,
+        width: 320, height: 240, durationMs: 2000, frameCount: 30
+      };
+    }
+  });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const messageId = crypto.randomUUID();
+  const text = '视频 https://video.qatopic.dev/stream?token=secret#frag 和页面 https://blog.qatopic.dev/page.mp4';
+  const posted = await sendMessage(env, { id: messageId, text });
+  assert.equal(posted.status, 201, JSON.stringify(posted.body));
+  let activity = await waitForLink(env, messageId, link => link.status === 'saved' || link.status === 'bookmark');
+  assert.equal(activity.links[0].kind, 'video');
+  assert.equal(activity.links[0].video.hasAudio, true);
+  assert.equal(activity.links[0].video.width, 320);
+  assert.equal(activity.links[0].video.durationMs, 2000);
+  assert.equal(activity.links[0].url, 'https://video.qatopic.dev/stream?token=secret#frag');
+  assert.equal(activity.links[1].status, 'bookmark');
+  assert.equal(activity.links[1].kind, 'bookmark');
+  assert.equal(validated.length, 1);
+  assert.equal(validated[0].hash, fakeHash);
+  assert.equal(validated[0].size, fakeVideo.length);
+  assert.equal(validated[0].hasSignal, true);
+  assert.equal(validated[0].hasLimits, true);
+  const snapshotId = activity.links[0].snapshotId;
+  const manifest = JSON.parse(await readFile(path.join(vaultDir, 'archives', 'snapshots', snapshotId, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.version, 1);
+  assert.equal(manifest.kind, 'video');
+  assert.equal(manifest.video.file, fakeHash + '.mp4');
+  assert.equal(manifest.video.sha256, fakeHash);
+  assert.equal(manifest.video.size, fakeVideo.length);
+  assert.equal(manifest.video.videoCodec, 'h264');
+  assert.equal(manifest.video.audioCodec, 'aac');
+  assert.equal(manifest.source.urlHash, createHash('sha256').update('https://video.qatopic.dev/stream?token=secret#frag').digest('hex'));
+  assert.equal(JSON.stringify(manifest).includes('secret'), false);
+  const stored = await readFile(path.join(vaultDir, 'archives', 'snapshots', snapshotId, fakeHash + '.mp4'));
+  assert.deepEqual(stored, fakeVideo);
+  const snapshot = await api(env, '/api/archives/' + snapshotId);
+  assert.equal(snapshot.status, 200);
+  assert.equal(snapshot.body.kind, 'video');
+  assert.equal(snapshot.body.blocks, undefined);
+  assert.equal(snapshot.body.images, undefined);
+  assert.equal(snapshot.body.video.url, '/api/archives/' + snapshotId + '/video');
+  assert.equal(snapshot.body.video.hasAudio, true);
+  assert.equal(snapshot.body.video.size, fakeVideo.length);
+  assert.equal(snapshot.body.video.durationMs, 2000);
+  const videoUrl = '/api/archives/' + snapshotId + '/video';
+  const full = await api(env, videoUrl);
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('content-type'), 'video/mp4');
+  assert.equal(full.headers.get('accept-ranges'), 'bytes');
+  assert.equal(full.headers.get('content-length'), String(fakeVideo.length));
+  assert.equal(full.headers.get('content-range'), null);
+  assert.deepEqual(full.body, fakeVideo);
+  const head = await api(env, videoUrl, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.body.length, 0);
+  assert.equal(head.headers.get('content-length'), String(fakeVideo.length));
+  const prefix = await api(env, videoUrl, { headers: { range: 'bytes=0-9' } });
+  assert.equal(prefix.status, 206);
+  assert.equal(prefix.headers.get('content-range'), `bytes 0-9/${fakeVideo.length}`);
+  assert.equal(prefix.headers.get('content-length'), '10');
+  assert.deepEqual(prefix.body, fakeVideo.subarray(0, 10));
+  const suffix = await api(env, videoUrl, { headers: { range: 'bytes=-16' } });
+  assert.equal(suffix.status, 206);
+  assert.deepEqual(suffix.body, fakeVideo.subarray(fakeVideo.length - 16));
+  const open = await api(env, videoUrl, { headers: { range: 'bytes=100-' } });
+  assert.equal(open.status, 206);
+  assert.deepEqual(open.body, fakeVideo.subarray(100));
+  const out = await api(env, videoUrl, { headers: { range: `bytes=${fakeVideo.length}-` } });
+  assert.equal(out.status, 416);
+  assert.equal(out.headers.get('content-range'), `bytes */${fakeVideo.length}`);
+  const multi = await api(env, videoUrl, { headers: { range: 'bytes=0-1,4-5' } });
+  assert.equal(multi.status, 200);
+  assert.deepEqual(multi.body, fakeVideo);
+  const cross = await api(env, videoUrl, { owner: 'other-owner' });
+  assert.equal(cross.status, 404);
+  assert.equal(String(cross.headers.get('content-type')).startsWith('video/'), false);
+  assert.equal(cross.headers.get('content-range'), null);
+  const crossHead = await api(env, videoUrl, { owner: 'other-owner', method: 'HEAD' });
+  assert.equal(crossHead.status, 404);
+  const noAudioId = crypto.randomUUID();
+  await sendMessage(env, { id: noAudioId, text: '无音轨 https://video.qatopic.dev/noaudio' });
+  const noAudioActivity = await waitForLink(env, noAudioId, link => link.status === 'saved');
+  assert.equal(noAudioActivity.links[0].kind, 'video');
+  assert.equal(noAudioActivity.links[0].video.hasAudio, false);
+  assert.equal(noAudioActivity.links[0].video.audioCodec, null);
+  const noAudioSnap = await api(env, '/api/archives/' + noAudioActivity.links[0].snapshotId);
+  assert.equal(noAudioSnap.body.video.hasAudio, false);
+  const failId = crypto.randomUUID();
+  await sendMessage(env, { id: failId, text: '伪装 https://video.qatopic.dev/fake.mp4 重试 https://video.qatopic.dev/retry' });
+  let failActivity = await waitForLink(env, failId, link => link.status === 'failed' || link.status === 'saved');
+  assert.equal(failActivity.links[0].errorCode, 'unsupported_format');
+  assert.equal(failActivity.links[1].errorCode, 'http_503');
+  assert.equal(validated.length, 2);
+  const retried = await api(env, `/api/messages/${failId}/archive/retry`, { method: 'POST', json: { revision: failActivity.revision, linkIndex: 1 } });
+  assert.equal(retried.status, 200);
+  failActivity = await waitForLink(env, failId, link => link.linkIndex === 0 ? link.status === 'failed' : link.status === 'saved');
+  assert.equal(failActivity.links[1].kind, 'video');
+  assert.equal(failActivity.links[0].status, 'failed');
+  assert.equal(retryCalls, 2);
+  assert.equal(validated.length, 3);
+  toolMissing = true;
+  const missingId = crypto.randomUUID();
+  await sendMessage(env, { id: missingId, text: '工具缺失 https://video.qatopic.dev/stream' });
+  const missingActivity = await waitForLink(env, missingId, link => link.status === 'failed');
+  assert.equal(missingActivity.links[0].errorCode, 'video_tool_unavailable');
+  assert.match(missingActivity.links[0].reason, /校验工具不可用/);
+  assert.equal((await api(env, videoUrl, { headers: { range: 'bytes=0-3' } })).status, 206);
+  await archive.close();
+  const recordPath = path.join(vaultDir, 'records', messageId + '.md');
+  const raw = await readFile(recordPath, 'utf8');
+  await writeFile(recordPath, raw.replace('https://video.qatopic.dev/stream?token=secret#frag', 'https://video.qatopic.dev/changed'));
+  const reopened = await openArchive({ vault, vaultRoot: vault.rootPath(), validateVideo: async () => { throw new Error('must not fetch'); } });
+  const env2 = { JOURNAL: vault, ARCHIVE: reopened.capability };
+  assert.equal((await api(env2, videoUrl)).status, 404);
+  assert.equal((await api(env2, '/api/archives/' + snapshotId)).status, 404);
+  await reopened.close();
 });
