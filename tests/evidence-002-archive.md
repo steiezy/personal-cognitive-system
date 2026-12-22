@@ -220,3 +220,55 @@
 - **D5 关闭**：独立用例 `archive.qa.browser.cjs:414` 通过：快照正文中 `ol.archive-block-list` 数量为 1，`> li` 依次为「第一步：读取原文」「第二步：保留结构」「第三步：保存副本」，有序编号恢复 1/2/3；开发 `archive.browser.cjs` 更新后的 3 项有序列表断言在全量 52/52 中通过。客户端仅合并连续且 `ordered` 相同的块，遇到有序/无序切换会断开（代码核对）；API 仍按列表项输出 `ordered:true` 块，兼容既有 API 断言。
 - **回归与其余范围**：页面分类（首页/长目录/工具入口/项目主页书签、`og:type=website` 教程文章、暂不确定、重定向、登录失败）、5 种附言/标点/顺序变体一致、首次提交/200 等权/提交标记崩溃恢复一致、书签元数据/无正文无配图无快照/操作空操作、手动转存与重新判断、历史笔记无标记不自动抓取且手动按规则、结构化正文（引用/表格/代码缩进与重复块/安全链接/懒加载图与图注/作者发布时间/文本安全显示）、恶意页不执行不额外请求、SSRF/DNS/逐跳/限制/无凭据头/无代理/日志隐私、跨账户 404、备份离线、旧版 state.sqlite 迁移、SQLite 无归档面板等上一轮通过项全部保持；全量 API 与浏览器 0 失败。
 - **未测/跳过/观察**：未测/不在本包（轻回应与追问、模型、视频、记忆、历史导入、真实数据、部署、H01）、3 个 Linux R32 跳过、POSIX chmod/Windows ACL 跳过、未联网真实公网；O1–O5 保留非阻断；O6 首轮全量 API 一次 Windows 测试进程挂起（单跑与重跑通过）；O7：客户端按连续同类型块合并列表，原文若有两段相邻且无分隔的独立同类型列表会显示为一个连续列表，嵌套列表仍为扁平项（本包未要求更强层级，记为观察）。
+
+## Q06 退回三项修复复测 · 产品 413958ad（2026-12-22）
+
+结论：**FAIL（本机）**。Q06 复核退回的三项中，② CodeMirror 块行代码保真与 ③ 逐条重试/旧快照入口的独立反例全部通过；① 结构目录识别在非固定路径 `/updates/` 与含代码块文章对照通过，但发现新的阻断缺陷 **D6**：单篇文章因文末 4 条「相关阅读」标题+摘要对（无代码块、无 `og:type=article`）被误判为 `bookmark` 并丢弃正文。上一轮 PASS 仅绑定 `628a0bab`，不回填到本版本；因结论 FAIL，未更新 PR #19 正文（仍为旧 1286786 说明），仅在 PR 评论附本轮结果。
+
+### 版本、接入与差异
+
+- 产品 SHA：`413958ad1021a18c3159fe439269ac7a7d29c529`（分支 `claude/002-archive`，父 `1f5b5097a4432f0d66f14840a8a1795ef54b3161` 即上一轮 QA 回执；工作区干净）。相对 `1f5b509` 差异 9 文件 +564/-19：`README.md`、`api.mjs`、`archive-classify.mjs`、`archive-extract.mjs`、`archive.mjs`、`client/app.js`、`client/style.css`、`tests/archive.browser.cjs`、`tests/archive.test.mjs`。未新增 ARCH、未改 CI/权限/依赖锁定；开发未修改 QA 用例/fixtures/README/evidence。
+- QA 同一分支 `qa/002-archive` 从 `1f5b509` 快进到产品 `413958ad`（保留历轮提交）。先提交独立反例测试，测试 SHA `27281a89de70cdb20ff2856954515ddea45296b1`：`tests/archive.qa.test.mjs` 追加 5 项（共 21 项：结构目录/含代码对照、D6 单篇相关阅读反例、CodeMirror 保真、逐条重试、旧快照入口）；`tests/archive.qa.browser.cjs` 追加 3 项（共 8 项：结构目录与 CodeMirror 渲染、混合消息逐条重试、失败/转书签旧副本入口与离线重启）；`tests/helpers/archive-qa-mock.mjs`、`tests/helpers/archive-qa-server.mjs` 增加 `UPDATES_DIRECTORY_HTML`、`CODEMIRROR_HTML`、`ARTICLE_RELATED_D6_HTML` 与 `/updates/`、`/learn/codemirror`、`/mix-a..d`、`/old-fail`、`/old-bookmark`、`/old-uncertain` 路由/计数。本回执单独提交 `tests/README.md` 与 `tests/evidence-002-archive.md`。
+- 工作台三份原文本轮逐个重新打开核对：`F:/AI Workplace/projects/pcs/README.md`（发布交接/002 阶段说明）、`F:/AI Workplace/coordination.md`（开始前核对 SHA/工单、交接与 handoff 命令）、`F:/AI Workplace/development.md`（开发范围与验证以工单/独立验收为准）。环境：Windows 11，Node `v26.13.1`，npm `12.2.3`，Edge（Playwright 1.65.1）390×844 与 1280×800；仅临时 Vault/数据目录与合成样例，未访问正式库、真实 Vault 或真实公网站点。
+
+### 复测执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | 通过（约 4 s / 7 s） |
+| `npm run verify:quick` / `npm run lint` | 最终测试 SHA 退出 0（R42–R44、R45–R52/R63 通过） |
+| 独立 `tests/archive.qa.test.mjs` | 21 项：**20 通过 / 1 失败（D6）**，11.43 s（测试耗时 10.34 s）；修复 ②、③ 全部新增反例通过；① 的 `/updates/` 与含代码文章对照通过，仅 D6 用例失败 |
+| 独立 `tests/archive.qa.browser.cjs` | **8/8 通过**，65.59 s（测试耗时 64.83 s） |
+| `npm --prefix tests run test:api` | 239 项：**235 通过 / 1 失败（D6）/ 3 Linux R32 跳过**，251.42 s（测试耗时 249.66 s）。首轮全量多出 1 项环境时序波动：既有 `tests/archive.test.mjs`「归档流程：慢站不阻塞回执…」在整机变慢时超时，单独运行该用例通过（202 ms），重跑全量仅余 D6（见 O8） |
+| `npm --prefix tests run test:browser` | 55 项：**54 通过 / 1 失败 / 0 跳过**，136.63 s（测试耗时 134.05 s）。唯一失败为既有 `tests/supplement.browser.cjs:102` R09：`:131` 用默认 5 s 超时 `fileChooser.setFiles` 附加 3×7 MiB 缓冲区超时；独立复跑同失败；临时探针将超时放宽到 30 s 后同一操作约 5.96 s 完成且提示「这条消息太大了，请分开发送照片。」，将 R09 上下文超时放宽到 15 s 的临时副本单跑通过（10.68 s），确认是环境变慢导致的测试夹具时序问题而非产品回归，记 O8 |
+| 产品 `413958ad` 干净 detached 工作树 `pack:release` | 通过：`files=1373`，`packageSha256=3d1cdc7ac2b84fef896de87b91a0ac0ba674d5d3d8136b5456c8bbb912251535`，`manifestSha256=54138d9c3e639bdb88140af8f8385b9e1efcfa47fb96f88fb9513bcd0de67dd8`，`revision=413958ad1021a18c3159fe439269ac7a7d29c529` |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)` |
+
+日志与探针：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-002-fix3-api-own.log`、`qa-002-fix3-browser-own.log`、`qa-002-fix3-api-full.log`（首轮含慢站时序失败）、`qa-002-fix3-api-full2.log`（重跑）、`qa-002-fix3-browser-full.log`、`qa-002-fix3-pack.log`、`qa-002-fix3-verify-release.log`、`qa-r09-probe.cjs`、`qa-supplement-timeout-probe.browser.cjs`。D6 原始探针：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-probe-essay.mjs`。
+
+### 阻断缺陷
+
+#### D6（R79 结构分类）单篇文章因文末「相关阅读」4 条标题+摘要对被误判为书签并丢弃正文
+
+- 触发（`tests/archive.qa.test.mjs` 用例「R79 结构分类反例：带作者日期与连续正文、仅文末有相关阅读标题摘要对的单篇文章应仍为文章」；可运行 `node --test --test-name-pattern='带作者日期与连续正文' tests/archive.qa.test.mjs`，或 `node C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-probe-essay.mjs`）：
+  1. 准备一个普通单篇文章页面：`<title>关于写作的思考</title>`，`<meta name="author" content="合成作者">`，`<meta property="article:published_time" content="2025-07-01T08:00:00Z">`，无 `og:type`、无 JSON-LD、无代码块、无表格/引用；`<main><article>` 内有一个 `<h1>` 与 4 段连续正文（每段 ≥20 字，整页无其他 `<article>`）；文末 `<section class="related"><h2>相关阅读</h2>` 含 4 组相邻 `<h3><a href="/related/N">相关文章 N</a></h3><p>这是第 N 篇相关文章的摘要说明…</p>`。
+  2. 调用 `fetchArticlePage("https://site.qatopic.dev/posts/essay", { lookup, request })`。
+- 预期：按页面分类规则，带作者、发布时间、唯一 `<article>` 与 4 段连续正文的单篇文章应判为 `article`，抽取正文 4 段与标题，相关阅读标题/摘要不应让整页变成 `bookmark` 而丢弃正文（相关条目可忽略或按结构处理，但不得丢失主文章）。
+- 实际：返回 `kind="bookmark"`、`blocks=undefined`；同一页面仅增加 `<meta property="og:type" content="article">` 或仅增加一个 `<pre><code>` 代码块即返回 `article`（后者产出正文块；对照断言在 `archive.qa.test.mjs` 同一轮通过）。全量 API 与 QA 独立 API 均因此 1 项失败；未改 QA 用例的产品基线不涉及此新反例。
+- 根因：`archive-classify.mjs` 的 `findRepeatedTitleSummaryPairs` 会递归扫描整个内容根（唯一 `<article>`）内的任意父容器，命中文末 `<section class="related">`；`decidePageKind` 中 `repeatedPairEntry = repeatedPairs.count >= 4 && repeatedPairs.coverage >= 0.5 && !signals.jsonLdArticle && metadata.ogType !== "article" && stats.codeBlockCount === 0` 位于提前返回链路，直接返回 `{ kind: "bookmark" }`，未考虑作者/发布时间、唯一 `<article>`、连续正文段落等强文章证据，也未区分主文章内容与相关阅读/推荐区；因此只要相关阅读使用 4 组以上标题+摘要结构且页面无代码块/文章型元数据，就会被误判为书签并丢失正文。
+- 影响与建议：普通博客文章带「相关阅读/延伸阅读」列表（4 条以上标题+摘要、无代码块、未标 `og:type=article`）会被归档成书签，正文与配图都不保存。建议让结构配对证据仅在缺少强文章证据时生效（例如排除有作者/发布时间/唯一 article 且连续正文达标的主文章），或把配对扫描限定在主内容区域、排除 related/recommend/aside 类容器，并按主内容与相关区的覆盖率区分；补「单篇文章 + 4 条以上相关阅读标题摘要对（有/无代码块、有/无 og:type）」与目录正例的回归。
+- 现状：因此本轮整体 **FAIL**；① 的目录正例与含代码对照通过，但结构分类规则的新反例阻断本项，不把 ① 记为完整通过；②、③ 独立反例通过。
+
+### 通过项核对（②、③ 与 ① 已覆盖部分）
+
+- **② CodeMirror 块行代码保真（通过）**：独立合成页面含 4 个代码块（同一 CodeMirror 代码重复两次、普通 `<pre><code>`、含实体与 `<script>` 的安全文本代码）。`extractArticle`/保存快照/浏览器渲染均逐字得到：`function SearchBar(props) {\n    const [filterText, setFilterText] = useState("");\n\n\treturn <input value={filterText} />;\n}` 两次（4 空格缩进、空行、制表符、行内 `<span>` token 均保留，无 `SearchBarfilterText` 粘连，两块各自独立）；普通 pre 保留 4 空格/制表/尾随换行；实体解码为纯文本 `<img src=x onerror=alert(1)>` 且不成为元素；`<script>` 被剔除，`window.__cmBad` 未定义；`.archive-block-code` 的 `white-space: pre`；全量浏览器与 QA 浏览器均通过。另外探针 `qa-probe-code.mjs` 验证 `br` 行尾不产生重复换行、`span.cm-line` 分行、`span` 包裹块行、空行空白保留等。
+- **③ 逐条重试（通过）**：同条消息 A(partial)/B(failed 503)/C(saved)/D(bookmark 结构目录) 首次抓取各 1 次；`POST /archive/retry {revision, linkIndex:1}` 返回状态 `[partial,pending,saved,bookmark]`，仅 B 重抓（计数 A1/B2/C1/D1），A/C 快照 id 与 D 书签 id 不变；非法/越界 `linkIndex`（`-1,1.5,"0",null,true,99,4`）全部 400「链接位置无效。」且不重试任何链接；指定已保存/书签索引为空操作不重抓；只重试 A 生成新快照、旧未存全快照仍按原 id 200、B/C/D 不重抓；缺省 `linkIndex` 保留旧语义并重试全部可重试项（legacy A/B 各抓 2 次）。浏览器混合 4 链接验证点击 B 重试时请求体仅 `{revision, linkIndex:1}`、响应状态 `[partial,pending,saved,bookmark]`、B 成功且 A/C/D 不重抓，B 新正文可打开、A 旧快照 200。
+- **③ 旧快照入口（通过）**：partial 重试失败（503→failed）、重试后来源变目录（→bookmark）、来源变暂不确定（→uncertain，`classification_insufficient`）三种最新状态均保留 `previousSnapshotId/previousSnapshotTitle/previousSnapshotState=partial/previousSnapshotSavedAt/previousMissingImages=2/previousImageCount=1`，最新状态不携带 `snapshotId` 伪装已保存，旧快照与旧配图按原 id 200，新书签 id 访问 `/api/archives/{id}` 404；跨账户访问旧快照/旧图片/新书签/activity/retry 均 404；关闭重开（无联网）状态、旧字段、旧快照/旧图片仍有效；外部编辑原记录后 activity 变 `uncertain/not_classified`、旧入口字段消失、旧快照/旧图片 404 且不自动重抓。浏览器界面：重试失败/转书签后显示 `上次保存的正文仍可打开（未存全） · 保存于 …` 与「打开上一次副本」，点击打开旧 partial 正文（标题「未存全的配图文章」、未存全缺少 2 张配图警告），重启离线服务后两条消息仍显示说明/入口并可离线打开旧副本且无联网抓取。
+- **① 结构目录已覆盖部分（通过，但有 D6 阻断）**：非固定路径 `/updates/`（6 组 `div.title>a` + `div.summary` 配对）判为 `bookmark`，无 `blocks/images`，仅请求页面 1 次、不请求 `/img/logo.png`、不创建快照目录、落库 `archive_bookmarks` 仅标题/说明/原 URL/哈希且 `/api/archives/{bookmarkId}` 404；浏览器显示书签标题「更新记录 - 合成站」与说明，不显示「转存正文/打开本地正文」；同一文章结构加代码块时正确判为 `article` 并保留代码块。目录正例本身通过，D6 使结构分类规则整体不计通过。
+
+### 范围、未测与遗留观察
+
+- 本轮仅为 Q06 退回三项修复的独立复测；R72/R75/R76/R77/R79/R80 其余归档范围沿用上一轮 PASS（`628a0bab`）但本轮未对全部旧项重复展开；D6 导致本轮整体 FAIL，修复后需换新产品 SHA 复测。
+- 未测/不在本包：轻回应与追问、模型解读/视频、长期记忆、历史导入、真实 Vault/真实数据、线上部署、真实手机 H01；未对真实公网站点联网（使用 mock/注入传输 + 合成页面 + 临时 Vault），3 个 Linux R32 与 POSIX `chmod` 在 Windows 跳过、Windows ACL 继承。
+- O1–O5（历史观察）与 O6、O7（上一轮环境/列表合并观察）保留非阻断，本轮未针对其扩大验证；O8（环境时序观察）：本机本轮整机偏慢（全量 API 251.42 s、全量浏览器 136.63 s），导致既有 `archive.test.mjs` 慢站用例一次超时（单跑 202 ms 通过，重跑全量通过）与既有 `supplement.browser.cjs` R09 的 21 MiB `setFiles` 5 s 超时（30 s 探针 5.96 s 完成、15 s 超时临时副本通过），均非产品断言失败，未修改产品测试。
+- PR #19 仍为 Draft，未新开 PR、未标 ready、未合并或部署；因 FAIL 仅追加 PR 评论，不更新正文中的旧产品/测试/回执 SHA。
