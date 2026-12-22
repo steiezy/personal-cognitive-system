@@ -22,9 +22,10 @@ import { openArchiveStore } from "../archive-store.mjs";
 import { openVault } from "../vault.mjs";
 import serviceEnvModule from "./helpers/service-env.cjs";
 import {
-  AMBIGUOUS_HTML, DIRECTORY_HTML, EVIL_HTML, GOOD_ONLY_HTML, HOME_HTML, LOGIN_HTML,
-  PARTIAL_HTML, PLAIN_ARTICLE_HTML, PNG, PNG_HASH, PROJECT_HTML, SAVED_HTML, TOOL_HTML,
-  TUTORIAL_CODE, TUTORIAL_HTML, createMockTransport, fakeArticle, htmlArticle, sha256Hex, sleep
+  AMBIGUOUS_HTML, ARTICLE_RELATED_D6_HTML, CODEMIRROR_CODE, CODEMIRROR_HTML, CODEMIRROR_SAFE_CODE,
+  DIRECTORY_HTML, EVIL_HTML, GOOD_ONLY_HTML, HOME_HTML, LOGIN_HTML, PARTIAL_HTML, PLAIN_ARTICLE_HTML,
+  PNG, PNG_HASH, PROJECT_HTML, SAVED_HTML, TOOL_HTML, TUTORIAL_CODE, TUTORIAL_HTML,
+  UPDATES_DIRECTORY_HTML, createMockTransport, fakeArticle, htmlArticle, sha256Hex, sleep
 } from "./helpers/archive-qa-mock.mjs";
 
 const { createServiceEnv } = serviceEnvModule;
@@ -2194,4 +2195,340 @@ test("R76/R80 旧版归档数据迁移：旧 state.sqlite 无新列/新表时旧
   const dirs = await readdir(path.join(dir, "archives", "snapshots"));
   assert.ok(dirs.includes(snapshotId));
   await archive.close();
+});
+
+test("R79 结构分类反例：非固定目录路径的重复标题-摘要对判为书签，不抽取正文不请求配图，含代码块文章仍为文章", async t => {
+  const withCode = ARTICLE_RELATED_D6_HTML.replace(
+    "<section class=\"related\">",
+    "<pre><code>const example = 1;</code></pre><section class=\"related\">"
+  );
+  const transport = fixtureRoutes({
+    "/updates/": htmlPage(UPDATES_DIRECTORY_HTML),
+    "/posts/essay-code": htmlPage(withCode)
+  });
+  const pageOpts = { lookup: transport.lookup, request: transport.request };
+  const directory = await fetchArticlePage("https://site.qatopic.dev/updates/", pageOpts);
+  assert.equal(directory.kind, "bookmark", "重复标题-摘要对目录应识别为书签，不依赖 URL 路径");
+  assert.equal(directory.title, "更新记录 - 合成站");
+  assert.match(directory.description, /全部更新记录/);
+  assert.equal(directory.blocks, undefined);
+  assert.equal(directory.images, undefined);
+  const articleWithCode = await fetchArticlePage("https://site.qatopic.dev/posts/essay-code", pageOpts);
+  assert.equal(articleWithCode.kind, "article", "含代码块的文章不应被重复配对规则判为书签");
+  assert.ok(articleWithCode.blocks.some(block => block.type === "code" && block.text === "const example = 1;"));
+
+  const dir = await tempDir(t, "shiji-qa-pairs-");
+  const vault = await openVault(dir);
+  const archive = await archiveWithTransport(t, transport, { vault });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const id = crypto.randomUUID();
+  const raw = "https://site.qatopic.dev/updates/";
+  await sendMessage(env, { id, text: `只留网址 ${raw}` });
+  const activityBody = await waitFor(env, id, links => links[0].status === "bookmark");
+  assert.equal(activityBody.links[0].status, "bookmark");
+  assert.equal(activityBody.links[0].title, "更新记录 - 合成站");
+  assert.match(activityBody.links[0].bookmarkId, /^[0-9a-f-]{36}$/u);
+  assert.equal(transport.requests.filter(options => options.path === "/updates/").length, 2);
+  assert.equal(transport.requests.filter(options => options.path === "/img/logo.png").length, 0, "目录书签不得请求配图");
+  assert.deepEqual(await readdir(path.join(dir, "archives", "snapshots")).catch(() => []), [], "书签不得创建快照目录");
+  const db = new DatabaseSync(path.join(dir, "archives", "state.sqlite"));
+  const row = db.prepare("SELECT title, description, source_url, url_hash FROM archive_bookmarks WHERE message_id=?").get(id);
+  db.close();
+  assert.equal(row.title, "更新记录 - 合成站");
+  assert.match(row.description, /全部更新记录/);
+  assert.equal(row.source_url, raw);
+  assert.equal(row.url_hash, sha256Hex(raw));
+  assert.equal((await api(env, "/api/archives/" + activityBody.links[0].bookmarkId)).status, 404);
+  await archive.close();
+});
+
+test("R79 结构分类反例：带作者日期与连续正文、仅文末有相关阅读标题摘要对的单篇文章应仍为文章", async () => {
+  const transport = fixtureRoutes({ "/posts/essay": htmlPage(ARTICLE_RELATED_D6_HTML) });
+  const result = await fetchArticlePage("https://site.qatopic.dev/posts/essay", {
+    lookup: transport.lookup, request: transport.request
+  });
+  assert.equal(result.kind, "article",
+    "单篇文章（作者/日期/4 段连续正文/唯一 article，无代码块）仅因文末 4 条相关阅读标题+摘要被误判为 " +
+    result.kind + "，应为 article 并保留正文，不应作为 bookmark 丢弃正文");
+  assert.ok(result.blocks?.some(block => block.type === "paragraph" && block.text.includes("第一段正文")));
+  assert.equal(result.blocks.some(block => block.type === "heading" && block.text === "相关文章 0"), false, "相关阅读标题不应混入文章正文块");
+});
+
+test("R79 CodeMirror 块行代码保真：前导空格/制表/空行/行内 token、重复块、普通 pre 与安全文本", async t => {
+  const extracted = extractArticle(CODEMIRROR_HTML, {
+    url: "https://tutorial.qatopic.dev/learn/codemirror", limits: ARCHIVE_LIMITS
+  });
+  const codes = extracted.blocks.filter(block => block.type === "code").map(block => block.text);
+  assert.deepEqual(codes, [
+    CODEMIRROR_CODE,
+    CODEMIRROR_CODE,
+    "    plain first\n\tplain second\n",
+    CODEMIRROR_SAFE_CODE
+  ]);
+  assert.equal(codes[0].includes("\treturn <input"), true);
+  assert.equal(codes[0].includes("SearchBarfilterText"), false);
+  assert.equal(codes[1], codes[0], "重复代码块应各自独立且完全一致");
+  assert.equal(codes.join("\n").includes("window.__cmBad"), false, "pre 中脚本不得进入安全文本");
+  assert.equal(codes[3].includes("<img src=x onerror=alert(1)>"), true, "HTML 实体应解码为纯文本");
+
+  const dir = await tempDir(t, "shiji-qa-codemirror-");
+  const vault = await openVault(dir);
+  const transport = fixtureRoutes({ "/learn/codemirror": htmlPage(CODEMIRROR_HTML) });
+  const archive = await archiveWithTransport(t, transport, { vault });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const id = crypto.randomUUID();
+  await sendMessage(env, { id, text: "代码保真 https://tutorial.qatopic.dev/learn/codemirror" });
+  const activityBody = await waitFor(env, id, links => links[0].status === "saved");
+  const snapshot = await api(env, "/api/archives/" + activityBody.links[0].snapshotId);
+  assert.equal(snapshot.status, 200);
+  const snapshotCodes = snapshot.body.blocks.filter(block => block.type === "code").map(block => block.text);
+  assert.deepEqual(snapshotCodes, codes);
+  assert.deepEqual(snapshotCodes, [
+    CODEMIRROR_CODE, CODEMIRROR_CODE, "    plain first\n\tplain second\n", CODEMIRROR_SAFE_CODE
+  ]);
+  await archive.close();
+});
+
+test("R72/R75/R79 逐条重试：指定 linkIndex 仅重试目标，非法/越界 400 不退化为全部，缺省兼容全部，其他链接不重抓", async t => {
+  const counts = new Map();
+  const bump = key => {
+    const value = (counts.get(key) || 0) + 1;
+    counts.set(key, value);
+    return value;
+  };
+  const retryArticle = title => htmlArticle({
+    title,
+    head: "<meta name=\"author\" content=\"合成作者\"><meta property=\"article:published_time\" content=\"2025-08-01T08:00:00Z\">",
+    paragraphs: [
+      `${title}的第一段正文，用于验证逐条重试只重新抓取指定链接，内容足够长用于通过正文抽取阈值检查。`,
+      `${title}的第二段正文，继续补充内容以确保正文抽取检查通过并可以独立阅读。`
+    ]
+  });
+  const transport = fixtureRoutes({
+    "/mix-a": () => htmlPage(bump("/mix-a") === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML),
+    "/mix-b": () => bump("/mix-b") === 1 ? { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("unavailable") } : htmlPage(retryArticle("B 重试成功文章")),
+    "/mix-c": () => { bump("/mix-c"); return htmlPage(SAVED_HTML); },
+    "/mix-d": () => { bump("/mix-d"); return htmlPage(UPDATES_DIRECTORY_HTML); },
+    "/legacy-a": () => htmlPage(bump("/legacy-a") === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML),
+    "/legacy-b": () => bump("/legacy-b") === 1 ? { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("unavailable") } : htmlPage(retryArticle("旧重试 B 成功"))
+  });
+  const dir = await tempDir(t, "shiji-qa-per-link-");
+  const vault = await openVault(dir);
+  const archive = await archiveWithTransport(t, transport, { vault });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const text = "逐条 https://mix.qatopic.dev/mix-a https://mix.qatopic.dev/mix-b https://mix.qatopic.dev/mix-c https://mix.qatopic.dev/mix-d";
+  const id = crypto.randomUUID();
+  await sendMessage(env, { id, text });
+  let activityBody = await waitFor(env, id, links =>
+    links[0].status === "partial" && links[1].status === "failed" &&
+    links[2].status === "saved" && links[3].status === "bookmark");
+  const [aOld, , cOld, dOld] = activityBody.links;
+  assert.equal(activityBody.links[2].snapshotId, cOld.snapshotId);
+  assert.equal("previousSnapshotId" in activityBody.links[2], false);
+  assert.equal("previousSnapshotId" in activityBody.links[3], false);
+  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 1], ["/mix-b", 1], ["/mix-c", 1], ["/mix-d", 1]]);
+
+  // 只重试 B（linkIndex 1）：A/C/D 状态与快照不变、不重抓。
+  const retryB = await api(env, `/api/messages/${id}/archive/retry`, {
+    method: "POST", json: { revision: activityBody.revision, linkIndex: 1 }
+  });
+  assert.equal(retryB.status, 200, JSON.stringify(retryB.body));
+  assert.deepEqual(retryB.body.links.map(link => link.status), ["partial", "pending", "saved", "bookmark"]);
+  assert.equal(retryB.body.links[0].snapshotId, aOld.snapshotId);
+  assert.equal(retryB.body.links[2].snapshotId, cOld.snapshotId);
+  activityBody = await waitFor(env, id, links => links[1].status === "saved");
+  const bRetrySnapshotId = activityBody.links[1].snapshotId;
+  assert.match(bRetrySnapshotId, /^[0-9a-f-]{36}$/u);
+  assert.equal(activityBody.links[0].status, "partial");
+  assert.equal(activityBody.links[0].snapshotId, aOld.snapshotId);
+  assert.equal(activityBody.links[2].snapshotId, cOld.snapshotId);
+  assert.equal(activityBody.links[3].bookmarkId, dOld.bookmarkId);
+  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 1], ["/mix-b", 2], ["/mix-c", 1], ["/mix-d", 1]]);
+
+  // 非法/越界 linkIndex 一律 400，不重试任何链接。
+  for (const bad of [-1, 1.5, "0", null, true, 99, 4]) {
+    const result = await api(env, `/api/messages/${id}/archive/retry`, {
+      method: "POST", json: { revision: activityBody.revision, linkIndex: bad }
+    });
+    assert.equal(result.status, 400, "bad linkIndex " + JSON.stringify(bad) + " => " + JSON.stringify(result.body));
+    assert.match(result.body.error, /链接位置无效/u);
+  }
+  await sleep(50);
+  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 1], ["/mix-b", 2], ["/mix-c", 1], ["/mix-d", 1]]);
+  // 指定已保存/书签链接为空操作，不重抓其他 partial。
+  for (const index of [2, 3]) {
+    const noop = await api(env, `/api/messages/${id}/archive/retry`, {
+      method: "POST", json: { revision: activityBody.revision, linkIndex: index }
+    });
+    assert.equal(noop.status, 200, JSON.stringify(noop.body));
+    assert.equal(noop.body.links[0].status, "partial");
+  }
+  await sleep(50);
+  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 1], ["/mix-b", 2], ["/mix-c", 1], ["/mix-d", 1]]);
+
+  // 只重试 A（linkIndex 0）：生成新快照，旧快照仍按原 id 读取，B/C/D 不重抓。
+  const retryA = await api(env, `/api/messages/${id}/archive/retry`, {
+    method: "POST", json: { revision: activityBody.revision, linkIndex: 0 }
+  });
+  assert.equal(retryA.status, 200, JSON.stringify(retryA.body));
+  assert.deepEqual(retryA.body.links.map(link => link.status), ["pending", "saved", "saved", "bookmark"]);
+  activityBody = await waitFor(env, id, links => links[0].status === "saved");
+  assert.notEqual(activityBody.links[0].snapshotId, aOld.snapshotId);
+  assert.equal(activityBody.links[1].snapshotId, bRetrySnapshotId);
+  assert.equal(activityBody.links[2].snapshotId, cOld.snapshotId);
+  assert.equal(activityBody.links[3].bookmarkId, dOld.bookmarkId);
+  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 2], ["/mix-b", 2], ["/mix-c", 1], ["/mix-d", 1]]);
+  assert.equal((await api(env, "/api/archives/" + aOld.snapshotId)).status, 200, "旧未存全快照仍可按原 id 读取");
+
+  // 缺省 linkIndex 保留旧语义：重试全部可重试链接。
+  const legacyId = crypto.randomUUID();
+  await sendMessage(env, { id: legacyId, text: "旧语义 https://mix.qatopic.dev/legacy-a https://mix.qatopic.dev/legacy-b" });
+  let legacyActivity = await waitFor(env, legacyId, links =>
+    links[0].status === "partial" && links[1].status === "failed");
+  const legacyRetry = await api(env, `/api/messages/${legacyId}/archive/retry`, {
+    method: "POST", json: { revision: legacyActivity.revision }
+  });
+  assert.equal(legacyRetry.status, 200, JSON.stringify(legacyRetry.body));
+  assert.deepEqual(legacyRetry.body.links.map(link => link.status), ["pending", "pending"]);
+  legacyActivity = await waitFor(env, legacyId, links => links.every(link => link.status === "saved"));
+  assert.equal(counts.get("/legacy-a"), 2);
+  assert.equal(counts.get("/legacy-b"), 2);
+  await archive.close();
+});
+
+test("R72/R75/R79 旧快照入口：失败/书签/暂不确定携带 previousSnapshot* 与旧副本，重启/权限/来源编辑校验", async t => {
+  const counts = { fail: 0, bookmark: 0, uncertain: 0 };
+  const unavailable = { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("unavailable") };
+  const transport = fixtureRoutes({
+    "/old-fail": () => ++counts.fail === 1 ? htmlPage(PARTIAL_HTML) : unavailable,
+    "/old-bookmark": () => htmlPage(++counts.bookmark === 1 ? PARTIAL_HTML : UPDATES_DIRECTORY_HTML),
+    "/old-uncertain": () => htmlPage(++counts.uncertain === 1 ? PARTIAL_HTML : AMBIGUOUS_HTML)
+  });
+  const dir = await tempDir(t, "shiji-qa-old-entry-");
+  const vault = await openVault(dir);
+  const archive = await archiveWithTransport(t, transport, { vault });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+
+  // 失败：保留旧快照信息与旧快照本身。
+  const failId = crypto.randomUUID();
+  const failRaw = "https://old.qatopic.dev/old-fail";
+  await sendMessage(env, { id: failId, text: "失败旧副本 " + failRaw });
+  let failActivity = await waitFor(env, failId, links => links[0].status === "partial");
+  const failOldId = failActivity.links[0].snapshotId;
+  const failOldSnapshot = await api(env, "/api/archives/" + failOldId);
+  const failSavedAt = failOldSnapshot.body.savedAt;
+  await api(env, `/api/messages/${failId}/archive/retry`, {
+    method: "POST", json: { revision: failActivity.revision, linkIndex: 0 }
+  });
+  failActivity = await waitFor(env, failId, links => links[0].status === "failed");
+  let link = failActivity.links[0];
+  assert.equal(link.status, "failed");
+  assert.equal(link.errorCode, "http_503");
+  assert.equal(link.previousSnapshotId, failOldId);
+  assert.equal(link.previousSnapshotTitle, "未存全的配图文章");
+  assert.equal(link.previousSnapshotState, "partial");
+  assert.equal(link.previousSnapshotSavedAt, failSavedAt);
+  assert.equal(link.previousMissingImages, 2);
+  assert.equal(link.previousImageCount, 1);
+  assert.equal("snapshotId" in link, false, "最新失败状态不得伪装为已保存正文");
+  assert.equal((await api(env, "/api/archives/" + failOldId)).status, 200);
+
+  // 书签：最新状态为 bookmark，但保留旧 partial 副本入口与字段。
+  const bookmarkId = crypto.randomUUID();
+  const bookmarkRaw = "https://old.qatopic.dev/old-bookmark";
+  await sendMessage(env, { id: bookmarkId, text: "旧副本转书签 " + bookmarkRaw });
+  let bookmarkActivity = await waitFor(env, bookmarkId, links => links[0].status === "partial");
+  const bookmarkOldId = bookmarkActivity.links[0].snapshotId;
+  const bookmarkOldSavedAt = (await api(env, "/api/archives/" + bookmarkOldId)).body.savedAt;
+  await api(env, `/api/messages/${bookmarkId}/archive/retry`, {
+    method: "POST", json: { revision: bookmarkActivity.revision, linkIndex: 0 }
+  });
+  bookmarkActivity = await waitFor(env, bookmarkId, links => links[0].status === "bookmark");
+  link = bookmarkActivity.links[0];
+  assert.equal(link.status, "bookmark");
+  assert.equal(link.title, "更新记录 - 合成站");
+  assert.match(link.bookmarkId, /^[0-9a-f-]{36}$/u);
+  assert.equal(link.previousSnapshotId, bookmarkOldId);
+  assert.equal(link.previousSnapshotTitle, "未存全的配图文章");
+  assert.equal(link.previousSnapshotState, "partial");
+  assert.equal(link.previousSnapshotSavedAt, bookmarkOldSavedAt);
+  assert.equal(link.previousMissingImages, 2);
+  assert.equal(link.previousImageCount, 1);
+  assert.equal("snapshotId" in link, false);
+  assert.equal((await api(env, "/api/archives/" + bookmarkOldId)).status, 200);
+  assert.equal((await api(env, "/api/archives/" + bookmarkOldId + "/images/0")).status, 200);
+  assert.equal((await api(env, "/api/archives/" + link.bookmarkId)).status, 404);
+
+  // 暂不确定：最新状态 uncertain，仍保留旧副本字段与入口。
+  const uncertainId = crypto.randomUUID();
+  const uncertainRaw = "https://old.qatopic.dev/old-uncertain";
+  await sendMessage(env, { id: uncertainId, text: "旧副本转不确定 " + uncertainRaw });
+  let uncertainActivity = await waitFor(env, uncertainId, links => links[0].status === "partial");
+  const uncertainOldId = uncertainActivity.links[0].snapshotId;
+  await api(env, `/api/messages/${uncertainId}/archive/retry`, {
+    method: "POST", json: { revision: uncertainActivity.revision, linkIndex: 0 }
+  });
+  uncertainActivity = await waitFor(env, uncertainId, links => links[0].status === "uncertain");
+  link = uncertainActivity.links[0];
+  assert.equal(link.errorCode, "classification_insufficient");
+  assert.equal(link.previousSnapshotId, uncertainOldId);
+  assert.equal(link.previousSnapshotState, "partial");
+  assert.equal(link.previousSnapshotTitle, "未存全的配图文章");
+  assert.equal(link.previousMissingImages, 2);
+  assert.equal(link.previousImageCount, 1);
+  assert.equal(link.canArchive, true);
+  assert.equal(link.canRejudge, true);
+  assert.equal("snapshotId" in link, false);
+  assert.equal((await api(env, "/api/archives/" + uncertainOldId)).status, 200);
+
+  // 跨账户：状态、旧快照、新书签、旧图片与重试均 404。
+  for (const route of [
+    `/api/archives/${bookmarkOldId}`,
+    `/api/archives/${bookmarkOldId}/images/0`,
+    `/api/archives/${bookmarkActivity.links[0].bookmarkId}`,
+    `/api/messages/${bookmarkId}/activity`
+  ]) {
+    assert.equal((await api(env, route, { owner: "owner-b" })).status, 404, route);
+  }
+  assert.equal((await api(env, `/api/messages/${bookmarkId}/archive/retry`, {
+    owner: "owner-b", method: "POST", json: { revision: bookmarkActivity.revision, linkIndex: 0 }
+  })).status, 404);
+
+  // 重启后旧入口与旧快照仍有效，不重新联网。
+  await archive.close();
+  const callsBeforeRestart = transport.requests.length;
+  const restarted = await openTracked(t, {
+    vault, vaultRoot: vault.rootPath(),
+    fetchArticle: async () => { throw new Error("restart must not fetch"); }
+  });
+  const env2 = { JOURNAL: vault, ARCHIVE: restarted.capability };
+  await sleep(60);
+  assert.equal(transport.requests.length, callsBeforeRestart);
+  const failAfter = await activity(env2, failId);
+  assert.equal(failAfter.body.links[0].status, "failed");
+  assert.equal(failAfter.body.links[0].previousSnapshotId, failOldId);
+  assert.equal(failAfter.body.links[0].previousSnapshotState, "partial");
+  const bookmarkAfter = await activity(env2, bookmarkId);
+  assert.equal(bookmarkAfter.body.links[0].status, "bookmark");
+  assert.equal(bookmarkAfter.body.links[0].bookmarkId, bookmarkActivity.links[0].bookmarkId);
+  assert.equal(bookmarkAfter.body.links[0].previousSnapshotId, bookmarkOldId);
+  assert.equal(bookmarkAfter.body.links[0].previousSnapshotTitle, "未存全的配图文章");
+  assert.equal(bookmarkAfter.body.links[0].previousMissingImages, 2);
+  assert.equal((await api(env2, "/api/archives/" + failOldId)).status, 200);
+  assert.equal((await api(env2, "/api/archives/" + bookmarkOldId)).status, 200);
+  assert.equal((await api(env2, "/api/archives/" + uncertainOldId)).status, 200);
+  assert.equal((await api(env2, "/api/archives/" + bookmarkOldId + "/images/0")).status, 200);
+
+  // 外部编辑原记录：旧入口消失，旧快照与图片 404，不自动重抓。
+  const bookmarkFile = path.join(dir, "records", bookmarkId + ".md");
+  const originalMarkdown = await readFile(bookmarkFile, "utf8");
+  await writeFile(bookmarkFile, originalMarkdown.replace(bookmarkRaw, bookmarkRaw + "\n外部编辑补充"), "utf8");
+  const editedActivity = await activity(env2, bookmarkId);
+  assert.equal(editedActivity.body.links[0].status, "uncertain");
+  assert.equal(editedActivity.body.links[0].errorCode, "not_classified");
+  assert.equal("previousSnapshotId" in editedActivity.body.links[0], false, "来源版本变化后旧入口应消失");
+  assert.equal((await api(env2, "/api/archives/" + bookmarkOldId)).status, 404);
+  assert.equal((await api(env2, "/api/archives/" + bookmarkOldId + "/images/0")).status, 404);
+  assert.equal(counts.bookmark, 2, "外部编辑不得自动重抓");
+  await restarted.close();
 });

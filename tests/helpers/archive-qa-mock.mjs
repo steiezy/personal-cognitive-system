@@ -152,6 +152,50 @@ export const LOGIN_HTML = `<!doctype html><html><head><meta charset="utf-8"><tit
 <body><article><p>登录页面持续正文足够长用于通过抽取阈值检查，并且包含一个真正的密码输入框。</p>
 <form><INPUT TYPE="Password" name="pw"></form></article></body></html>`;
 
+export const UPDATES_DIRECTORY_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>更新记录 - 合成站</title>
+<meta name="description" content="全部更新记录"></head><body><header><nav><a href="/">首页</a><a href="/updates/">更新</a></nav></header>
+<main><img src="/img/logo.png" alt="站点标志"><h1>全部更新</h1><div class="feed">${Array.from({ length: 6 }, (_, index) => `<div class="title"><a href="/u/${index}">更新条目 ${index}</a></div><div class="summary">这是第 ${index} 条更新的摘要说明，介绍本次发布的内容与改进细节，长度足够。</div>`).join("")}</div></main></body></html>`;
+
+export const CODEMIRROR_CODE = "function SearchBar(props) {\n    const [filterText, setFilterText] = useState(\"\");\n\n\treturn <input value={filterText} />;\n}";
+const CODE_LINES = [
+  '<div class="cm-line"><span class="tok-key">function</span> <span class="tok-name">SearchBar</span>(props) {</div>',
+  '<div class="cm-line">    const [filterText, setFilterText] = useState(&quot;&quot;);</div>',
+  '<div class="cm-line"><br></div>',
+  '<div class="cm-line">\treturn &lt;input value={filterText} /&gt;;</div>',
+  '<div class="cm-line">}</div>'
+].join("");
+const SAFE_CODE_LINES = [
+  '<div class="cm-line">const hint = &quot;&lt;img src=x onerror=alert(1)&gt;&quot;;</div>',
+  '<div class="cm-line">safe <script>window.__cmBad=1</script> text</div>'
+].join("");
+export const CODEMIRROR_SAFE_CODE = "const hint = \"<img src=x onerror=alert(1)>\";\nsafe  text";
+export const CODEMIRROR_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>CodeMirror 代码行保真</title>
+<meta property="og:type" content="article"><meta name="author" content="合成作者"><meta property="article:published_time" content="2025-07-03T08:00:00Z"></head>
+<body><article><h1>CodeMirror 代码行保真</h1>
+<p>第一段正文，介绍代码编辑器的块级行容器与高亮 token，内容足够长用于通过正文抽取阈值并继续补充内容。</p>
+<h2>第一段代码</h2>
+<pre class="code"><code class="cm-code">${CODE_LINES}</code></pre>
+<h2>重复的代码块</h2>
+<pre class="code"><code class="cm-code">${CODE_LINES}</code></pre>
+<h2>普通 pre 代码</h2>
+<pre><code>    plain first
+\tplain second
+</code></pre>
+<h2>安全文本代码</h2>
+<pre class="code"><code class="cm-code">${SAFE_CODE_LINES}</code></pre>
+<p>结尾段落继续说明练习步骤和注意事项，内容足够长用于通过正文长度检查并保持段落顺序。</p>
+</article></body></html>`;
+
+export const ARTICLE_RELATED_D6_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>关于写作的思考</title>
+<meta name="author" content="合成作者"><meta property="article:published_time" content="2025-07-01T08:00:00Z"></head>
+<body><main><article><h1>关于写作的思考</h1>
+<p>第一段正文，说明写长文的经验和观察，内容足够长用于通过正文抽取阈值并继续补充内容。</p>
+<p>第二段正文，继续讨论如何整理材料与取舍证据，确保这是一篇可以独立阅读的文章。</p>
+<p>第三段正文，补充结尾和建议，内容足够长用于通过正文长度检查。</p>
+<p>第四段正文，继续说明写作练习的方法，保证正文连续性和独立阅读体验。</p>
+<section class="related"><h2>相关阅读</h2>${Array.from({ length: 4 }, (_, index) => `<h3><a href="/related/${index}">相关文章 ${index}</a></h3><p>这是第 ${index} 篇相关文章的摘要说明，介绍主题内容与阅读要点，长度足够。</p>`).join("")}</section>
+</article></main></body></html>`;
+
 export const EVIL_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>恶意页面合成</title>
 <meta name="author" content="合成作者"><meta property="article:published_time" content="2025-06-01"></head>
 <body><article><h1>恶意页面合成</h1>

@@ -9,9 +9,9 @@ import { openVault } from "../../vault.mjs";
 import { openArchive } from "../../archive.mjs";
 import { ARCHIVE_LIMITS, fetchArticlePage, fetchImageResource } from "../../archive-fetch.mjs";
 import {
-  AMBIGUOUS_HTML, DIRECTORY_HTML, EVIL_HTML, GOOD_ONLY_HTML, HOME_HTML, LOGIN_HTML,
+  AMBIGUOUS_HTML, CODEMIRROR_HTML, DIRECTORY_HTML, EVIL_HTML, GOOD_ONLY_HTML, HOME_HTML, LOGIN_HTML,
   PARTIAL_HTML, PLAIN_ARTICLE_HTML, PNG, PROJECT_HTML, SAVED_HTML, TOOL_HTML, TUTORIAL_HTML,
-  createMockTransport, fakeArticle, htmlArticle
+  UPDATES_DIRECTORY_HTML, createMockTransport, fakeArticle, htmlArticle
 } from "./archive-qa-mock.mjs";
 
 const vaultDir = process.argv[2];
@@ -43,7 +43,28 @@ let partialCalls = 0;
 let partialQueryCalls = 0;
 let flakyAttempts = 0;
 let rejudgeCalls = 0;
+const pathCalls = new Map();
+function callCount(pathname) {
+  const count = (pathCalls.get(pathname) || 0) + 1;
+  pathCalls.set(pathname, count);
+  return count;
+}
+function unavailable() {
+  return { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("<html><body>unavailable</body></html>") };
+}
 const routes = {
+  "/updates/": page(UPDATES_DIRECTORY_HTML),
+  "/learn/codemirror": page(CODEMIRROR_HTML),
+  "/mix-a": () => page(callCount("/mix-a") === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML),
+  "/mix-b": () => callCount("/mix-b") === 1 ? unavailable() : page(articleHtml("混合重试成功文章", [
+    "混合重试成功后的第一段正文，用于验证只重试失败链接而不影响其他链接，内容足够长用于通过抽取阈值。",
+    "混合重试成功后的第二段正文，继续补充内容以通过正文抽取检查并可以独立阅读。"
+  ])),
+  "/mix-c": page(SAVED_HTML),
+  "/mix-d": page(UPDATES_DIRECTORY_HTML),
+  "/old-fail": () => callCount("/old-fail") === 1 ? page(PARTIAL_HTML) : unavailable(),
+  "/old-bookmark": () => page(callCount("/old-bookmark") === 1 ? PARTIAL_HTML : UPDATES_DIRECTORY_HTML),
+  "/old-uncertain": () => page(callCount("/old-uncertain") === 1 ? PARTIAL_HTML : AMBIGUOUS_HTML),
   "/": page(HOME_HTML),
   "/blog/": page(DIRECTORY_HTML),
   "/tools/json": page(TOOL_HTML),

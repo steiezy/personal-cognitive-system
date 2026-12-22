@@ -15,6 +15,8 @@ const png = Buffer.from(
   "base64"
 );
 const TUTORIAL_CODE = "    function demo(a, b) {\n\treturn a + b;\n    }";
+const CODEMIRROR_CODE = "function SearchBar(props) {\n    const [filterText, setFilterText] = useState(\"\");\n\n\treturn <input value={filterText} />;\n}";
+const CODEMIRROR_SAFE_CODE = "const hint = \"<img src=x onerror=alert(1)>\";\nsafe  text";
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 let browser;
@@ -583,4 +585,192 @@ test("R76/R77/R79/R80 原站断开重启双客户端读取、历史笔记手动�
   assert.ok(dataFiles.includes("journal.sqlite"));
   assert.equal(dataFiles.includes("archives"), false);
   assert.equal(sqliteSession.requests.some(url => !url.startsWith(sqlite.base)), false);
+});
+
+test("R79 结构目录非固定路径判为书签，CodeMirror 块行代码渲染保真且安全文本不执行", async t => {
+  const callsFile = await newCallsFile("fix-structure-code");
+  const vault = await newVault(t);
+  const server = await startHarness(t, vault.dir, "mock", callsFile, "fix-structure-code");
+  const { page, requests } = await openPage(t, server.base, { width: 390, height: 844, mobile: true });
+
+  const directoryRaw = "https://site.qatopic.dev/updates/";
+  const directory = await sendText(page, "目录 " + directoryRaw);
+  const directoryRow = directory.article.locator(".archive-link").first();
+  await waitRowState(directoryRow, "bookmark");
+  assert.equal(await directoryRow.locator(".archive-bookmark-title").textContent(), "更新记录 - 合成站");
+  assert.match(await directoryRow.locator(".archive-bookmark-desc").textContent(), /全部更新记录/);
+  assert.equal(await directoryRow.getByRole("button", { name: "转存正文", exact: true }).count(), 0);
+  assert.equal(await directoryRow.getByRole("link", { name: "打开本地正文" }).count(), 0);
+  let calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", directoryRaw), 1);
+  assert.equal(calls.some(call => call.kind === "image"), false, "书签目录不得保存或请求配图");
+
+  const codeRaw = "https://tutorial.qatopic.dev/learn/codemirror";
+  const code = await sendText(page, "代码 " + codeRaw);
+  const codeRow = code.article.locator(".archive-link").first();
+  await waitRowState(codeRow, "saved");
+  await codeRow.getByRole("link", { name: "打开本地正文" }).click();
+  await page.locator(".archive-snapshot-body").waitFor();
+  const codes = await page.locator(".archive-block-code code").allTextContents();
+  assert.deepEqual(codes, [
+    CODEMIRROR_CODE,
+    CODEMIRROR_CODE,
+    "    plain first\n\tplain second\n",
+    CODEMIRROR_SAFE_CODE
+  ]);
+  assert.equal(codes[0].includes("SearchBarfilterText"), false);
+  assert.equal(await page.evaluate(() => window.__cmBad), undefined);
+  assert.equal(await page.locator(".archive-snapshot-body script").count(), 0);
+  assert.equal(await page.locator(".archive-snapshot-body img").count(), 0);
+  assert.ok((await page.locator(".archive-snapshot-body").textContent()).includes("<img src=x onerror=alert(1)>"));
+  assert.equal(await page.locator(".archive-block-code").first().evaluate(el => getComputedStyle(el).whiteSpace), "pre");
+  await noHorizontalScroll(page);
+  await backToChat(page);
+  await code.article.waitFor();
+  calls = await readCalls(callsFile);
+  assert.equal(countCalls(calls, "article", codeRaw), 1);
+  assert.equal(requests.some(url => !url.startsWith(server.base)), false);
+});
+
+test("R72/R75/R79 混合消息逐条重试只发送目标 linkIndex 并只重抓目标链接", async t => {
+  const callsFile = await newCallsFile("per-link");
+  const vault = await newVault(t);
+  const server = await startHarness(t, vault.dir, "mock", callsFile, "per-link");
+  const { page, requests } = await openPage(t, server.base, { width: 390, height: 844, mobile: true });
+
+  const urls = {
+    a: "https://mix.qatopic.dev/mix-a",
+    b: "https://mix.qatopic.dev/mix-b",
+    c: "https://mix.qatopic.dev/mix-c",
+    d: "https://mix.qatopic.dev/mix-d"
+  };
+  const mixed = await sendText(page, `逐条 ${urls.a} ${urls.b} ${urls.c} ${urls.d}`);
+  const panel = mixed.article.locator(".message-archive");
+  const rowA = panel.locator(".archive-link").filter({ hasText: urls.a });
+  const rowB = panel.locator(".archive-link").filter({ hasText: urls.b });
+  const rowC = panel.locator(".archive-link").filter({ hasText: urls.c });
+  const rowD = panel.locator(".archive-link").filter({ hasText: urls.d });
+  await waitRowState(rowA, "partial", { timeout: 8000 });
+  await waitRowState(rowB, "failed", { timeout: 8000 });
+  await waitRowState(rowC, "saved", { timeout: 8000 });
+  await waitRowState(rowD, "bookmark", { timeout: 8000 });
+  const aOldHref = await rowA.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  const cOldHref = await rowC.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  const aOldState = await rowA.locator(".archive-state").textContent();
+  let calls = await readCalls(callsFile);
+  assert.deepEqual([
+    countCalls(calls, "article", urls.a),
+    countCalls(calls, "article", urls.b),
+    countCalls(calls, "article", urls.c),
+    countCalls(calls, "article", urls.d)
+  ], [1, 1, 1, 1]);
+
+  const retryPromise = page.waitForResponse(item => item.url().includes("/archive/retry"));
+  const retryRequestPromise = page.waitForRequest(item => item.url().includes("/archive/retry"));
+  await rowB.getByRole("button", { name: "重试", exact: true }).click();
+  const retryResponse = await retryPromise;
+  const retryRequest = await retryRequestPromise;
+  const retryPayload = JSON.parse(retryRequest.postData() || "{}");
+  assert.equal(retryResponse.status(), 200);
+  assert.deepEqual(Object.keys(retryPayload).sort(), ["linkIndex", "revision"]);
+  assert.equal(retryPayload.linkIndex, 1, "界面重试必须指明目标链接位置");
+  const retryBody = await retryResponse.json();
+  assert.deepEqual(retryBody.links.map(link => link.status), ["partial", "pending", "saved", "bookmark"]);
+  await waitRowState(rowB, "saved", { timeout: 8000 });
+  await waitRowState(rowA, "partial", { timeout: 2000 });
+  assert.equal(await rowA.getByRole("link", { name: "打开本地正文" }).getAttribute("href"), aOldHref);
+  assert.equal(await rowA.locator(".archive-state").textContent(), aOldState);
+  assert.equal(await rowC.getByRole("link", { name: "打开本地正文" }).getAttribute("href"), cOldHref);
+  assert.equal(await rowD.locator(".archive-bookmark-title").textContent(), "更新记录 - 合成站");
+  await sleep(80);
+  calls = await readCalls(callsFile);
+  assert.deepEqual([
+    countCalls(calls, "article", urls.a),
+    countCalls(calls, "article", urls.b),
+    countCalls(calls, "article", urls.c),
+    countCalls(calls, "article", urls.d)
+  ], [1, 2, 1, 1], "只应重抓被重试的 B，其余链接不重抓");
+
+  // 打开 B 的新正文可读，A 的旧未存全副本仍按原 id 可读。
+  await rowB.getByRole("link", { name: "打开本地正文" }).click();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "混合重试成功文章" }).waitFor();
+  await backToChat(page);
+  assert.equal((await page.request.get(server.base + "/api/archives/" + snapshotIdFromHref(aOldHref))).status(), 200);
+  assert.equal(requests.some(url => !url.startsWith(server.base)), false);
+});
+
+test("R72/R75/R79 重试失败或转为书签后界面保留旧快照说明与入口，重启后仍可打开旧副本", async t => {
+  const callsFile = await newCallsFile("old-copy");
+  const vault = await newVault(t);
+  const server = await startHarness(t, vault.dir, "mock", callsFile, "old-copy");
+  const { page, requests } = await openPage(t, server.base, { width: 390, height: 844, mobile: true });
+
+  const failRaw = "https://old.qatopic.dev/old-fail";
+  const failed = await sendText(page, "失败旧副本 " + failRaw);
+  const failRow = failed.article.locator(".archive-link").first();
+  await waitRowState(failRow, "partial", { timeout: 8000 });
+  const failOldHref = await failRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  const failOldId = snapshotIdFromHref(failOldHref);
+  await failRow.getByRole("button", { name: "重试", exact: true }).click();
+  await waitRowState(failRow, "failed", { timeout: 8000 });
+  assert.match(await failRow.locator(".archive-state").textContent(), /未保存服务器副本：网站返回错误（HTTP 503）。/);
+  assert.match(await failRow.locator(".archive-previous-note").textContent(),
+    /^上次保存的正文仍可打开（未存全） · 保存于 \d{4}/);
+  assert.equal(await failRow.getByRole("link", { name: "打开上一次副本" }).count(), 1);
+  await failRow.getByRole("link", { name: "打开上一次副本" }).click();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "未存全的配图文章" }).waitFor();
+  assert.equal(await page.locator(".archive-snapshot-warning").textContent(), "未存全，缺少 2 张配图。");
+  await backToChat(page);
+  await failed.article.waitFor();
+
+  const bookmarkRaw = "https://old.qatopic.dev/old-bookmark";
+  const bookmarked = await sendText(page, "旧副本转书签 " + bookmarkRaw);
+  const bookmarkRow = bookmarked.article.locator(".archive-link").first();
+  await waitRowState(bookmarkRow, "partial", { timeout: 8000 });
+  const bookmarkOldHref = await bookmarkRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
+  const bookmarkOldId = snapshotIdFromHref(bookmarkOldHref);
+  await bookmarkRow.getByRole("button", { name: "重试", exact: true }).click();
+  await waitRowState(bookmarkRow, "bookmark", { timeout: 8000 });
+  assert.equal(await bookmarkRow.locator(".archive-bookmark-title").textContent(), "更新记录 - 合成站");
+  assert.match(await bookmarkRow.locator(".archive-previous-note").textContent(),
+    /^上次保存的正文仍可打开（未存全） · 保存于 \d{4}/);
+  await bookmarkRow.getByRole("link", { name: "打开上一次副本" }).click();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "未存全的配图文章" }).waitFor();
+  assert.equal(await page.locator(".archive-snapshot-warning").textContent(), "未存全，缺少 2 张配图。");
+  await backToChat(page);
+  await bookmarked.article.waitFor();
+  await noHorizontalScroll(page);
+
+  // 重启服务（离线）后旧入口说明与链接仍在，旧快照可离线打开且不重新联网。
+  await stopService(server.child, "archive.qa.browser old-copy");
+  const offlineCalls = await newCallsFile("old-copy-offline");
+  const restarted = await startHarness(t, vault.dir, "offline", offlineCalls, "old-copy-offline");
+  const session = await openPage(t, restarted.base, { width: 390, height: 844, mobile: true });
+  const failArticle = articleWith(session.page, "失败旧副本 " + failRaw);
+  await failArticle.waitFor();
+  const failRow2 = failArticle.locator(".archive-link").first();
+  await waitRowState(failRow2, "failed");
+  assert.match(await failRow2.locator(".archive-previous-note").textContent(),
+    /^上次保存的正文仍可打开（未存全） · 保存于 \d{4}/);
+  await failRow2.getByRole("link", { name: "打开上一次副本" }).click();
+  await session.page.locator(".archive-snapshot-title").filter({ hasText: "未存全的配图文章" }).waitFor();
+  assert.equal(await session.page.locator(".archive-snapshot-warning").textContent(), "未存全，缺少 2 张配图。");
+  await backToChat(session.page);
+  await failArticle.waitFor();
+
+  const bookmarkArticle = articleWith(session.page, "旧副本转书签 " + bookmarkRaw);
+  await bookmarkArticle.waitFor();
+  const bookmarkRow2 = bookmarkArticle.locator(".archive-link").first();
+  await waitRowState(bookmarkRow2, "bookmark");
+  assert.equal(await bookmarkRow2.locator(".archive-bookmark-title").textContent(), "更新记录 - 合成站");
+  assert.match(await bookmarkRow2.locator(".archive-previous-note").textContent(),
+    /^上次保存的正文仍可打开（未存全） · 保存于 \d{4}/);
+  await bookmarkRow2.getByRole("link", { name: "打开上一次副本" }).click();
+  await session.page.locator(".archive-snapshot-title").filter({ hasText: "未存全的配图文章" }).waitFor();
+  assert.equal(await session.page.locator(".archive-snapshot-warning").textContent(), "未存全，缺少 2 张配图。");
+  assert.equal((await readCalls(offlineCalls)).filter(call => call.kind === "article").length, 0, "离线打开旧副本不应联网");
+  assert.equal(session.requests.some(url => !url.startsWith(restarted.base)), false);
+  assert.equal(requests.some(url => !url.startsWith(server.base)), false);
+  assert.equal(failOldId.length, 36);
+  assert.equal(bookmarkOldId.length, 36);
 });
