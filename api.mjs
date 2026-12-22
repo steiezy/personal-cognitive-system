@@ -297,7 +297,12 @@ export async function handleApi(request, env) {
       const data = await request.json().catch(() => null);
       const revision = typeof data?.revision === 'string' ? data.revision : '';
       if (!revision) throw new InvalidRequest(400, '缺少原消息版本，请刷新后再试。');
-      return await archiveAction(env, owner, 'retryFailed', { revision }, retryRoute[1]);
+      const hasLinkIndex = data !== null && typeof data === 'object' && Object.hasOwn(data, 'linkIndex');
+      if (hasLinkIndex && (!Number.isInteger(data.linkIndex) || data.linkIndex < 0)) {
+        throw new InvalidRequest(400, '链接位置无效。');
+      }
+      const payload = hasLinkIndex ? { revision, linkIndex: data.linkIndex } : { revision };
+      return await archiveAction(env, owner, 'retryFailed', payload, retryRoute[1]);
     }
     const rejudgeRoute = pathname.match(/^\/api\/messages\/([^/]+)\/archive\/rejudge$/);
     if (rejudgeRoute && request.method === 'POST') {

@@ -650,9 +650,22 @@ export async function openArchive({
     }
   }
 
-  function bookmarkEntry(base, bookmark) {
+  function previousSnapshotFields(publication, newerAttempt) {
+    if (!publication || !newerAttempt || !(publication.attempt < newerAttempt)) return {};
+    return {
+      previousSnapshotId: publication.snapshot_id,
+      previousSnapshotTitle: publication.title,
+      previousSnapshotState: publication.state,
+      previousSnapshotSavedAt: publication.published_at,
+      previousMissingImages: publication.missing_images,
+      previousImageCount: publication.image_count
+    };
+  }
+
+  function bookmarkEntry(base, bookmark, previous = {}) {
     return {
       ...base,
+      ...previous,
       status: "bookmark",
       kind: "bookmark",
       bookmarkId: bookmark.bookmark_id,
@@ -710,25 +723,25 @@ export async function openArchive({
       });
       const job = jobByIndex.get(link.linkIndex);
       if (job) {
+        const previous = previousSnapshotFields(publication, job.attempt);
         if (job.state === "pending" || job.state === "running") {
           entries.push({
-            ...base, status: job.state, jobId: job.id, attempt: job.attempt,
+            ...base, ...previous, status: job.state, jobId: job.id, attempt: job.attempt,
             canRetry: false, canArchive: false, canRejudge: false
           });
           continue;
         }
         if (job.state === "failed") {
           entries.push({
-            ...base, status: "failed", jobId: job.id, attempt: job.attempt,
+            ...base, ...previous, status: "failed", jobId: job.id, attempt: job.attempt,
             errorCode: job.error_code, reason: reasonFor(job.error_code),
-            ...(publication ? { previousSnapshotId: publication.snapshot_id } : {}),
             canRetry: true, canArchive: false, canRejudge: false
           });
           continue;
         }
         if (job.state === "uncertain") {
           entries.push({
-            ...base, status: "uncertain", jobId: job.id, attempt: job.attempt,
+            ...base, ...previous, status: "uncertain", jobId: job.id, attempt: job.attempt,
             errorCode: job.error_code || "classification_insufficient",
             reason: reasonFor(job.error_code || "classification_insufficient"),
             canRetry: false, canArchive: true, canRejudge: true
@@ -737,7 +750,7 @@ export async function openArchive({
         }
         if (job.state === "stale") {
           entries.push({
-            ...base, status: "uncertain", jobId: job.id, attempt: job.attempt,
+            ...base, ...previous, status: "uncertain", jobId: job.id, attempt: job.attempt,
             errorCode: job.error_code || "source_changed",
             reason: reasonFor(job.error_code || "source_changed"),
             canRetry: false, canArchive: true, canRejudge: true
@@ -746,7 +759,7 @@ export async function openArchive({
         }
         if (job.state === "done") {
           if (bookmark && bookmark.bookmark_id === job.snapshot_id) {
-            entries.push(bookmarkEntry(base, bookmark));
+            entries.push(bookmarkEntry(base, bookmark, previous));
             continue;
           }
           if (publication && publication.snapshot_id === job.snapshot_id) {
@@ -754,7 +767,7 @@ export async function openArchive({
             continue;
           }
           if (bookmark && (!publication || bookmark.attempt >= publication.attempt)) {
-            entries.push(bookmarkEntry(base, bookmark));
+            entries.push(bookmarkEntry(base, bookmark, previous));
             continue;
           }
           if (publication) {
@@ -764,7 +777,7 @@ export async function openArchive({
         }
       }
       if (bookmark && (!publication || bookmark.attempt >= publication.attempt)) {
-        entries.push(bookmarkEntry(base, bookmark));
+        entries.push(bookmarkEntry(base, bookmark, previousSnapshotFields(publication, bookmark.attempt)));
         continue;
       }
       if (publication) {
@@ -935,7 +948,7 @@ export async function openArchive({
       }
     },
 
-    async retryFailed({ scope, messageId, revision } = {}) {
+    async retryFailed({ scope, messageId, revision, linkIndex } = {}) {
       try {
         if (typeof scope !== "string" || !scope || typeof messageId !== "string" || !UUID.test(messageId)) {
           return { status: 404, error: "找不到这条消息。" };
@@ -949,8 +962,17 @@ export async function openArchive({
           return { status: 409, error: "原消息已更新，请刷新后再试。" };
         }
         const links = extractMessageLinks(current.row.text);
+        if (linkIndex !== undefined) {
+          if (!Number.isInteger(linkIndex) || linkIndex < 0 || linkIndex >= links.length) {
+            return { status: 400, error: "链接位置无效。" };
+          }
+          const targetLink = links[linkIndex];
+          if (!targetLink || targetLink.linkIndex !== linkIndex) {
+            return { status: 400, error: "链接位置无效。" };
+          }
+        }
         const jobs = activeStore.listJobsForRevision(scope, messageId, current.revision)
-          .filter(job => job.job_kind === JOB_KIND);
+          .filter(job => job.job_kind === JOB_KIND && (linkIndex === undefined || job.link_index === linkIndex));
         let resetCount = 0;
         for (const job of jobs) {
           const link = links.find(item => item.linkIndex === job.link_index);

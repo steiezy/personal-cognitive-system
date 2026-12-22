@@ -52,6 +52,7 @@ async function seedArchiveVault(directory) {
   ]);
   const vaultApi = await openVault(directory);
   let flakyCalls = 0;
+  let retryToHomeCalls = 0;
   const archive = await openArchive({
     vault: vaultApi,
     vaultRoot: vaultApi.rootPath(),
@@ -60,6 +61,30 @@ async function seedArchiveVault(directory) {
       if (pathname === "/flaky") {
         flakyCalls++;
         throw Object.assign(new Error("http"), { code: "http_503" });
+      }
+      if (pathname === "/retry-to-home") {
+        retryToHomeCalls++;
+        if (retryToHomeCalls === 1) {
+          return {
+            title: "旧的部分正文",
+            siteName: "合成站",
+            sourceUrl: "https://blog.qatopic.dev/retry-to-home",
+            blocks: [
+              { type: "heading", level: 1, text: "旧的部分正文" },
+              { type: "paragraph", text: "这是第一次保存的部分正文，稍后来源变成目录时仍应能从原消息打开。" },
+              { type: "image", imageIndex: 0 }
+            ],
+            images: [{ alt: "缺图", src: "https://blog.qatopic.dev/bad.png", caption: "缺图图注" }],
+            omittedImages: 0
+          };
+        }
+        return {
+          kind: "bookmark",
+          title: "重试后的目录入口",
+          description: "来源已变成目录",
+          siteName: "合成站",
+          sourceUrl: "https://blog.qatopic.dev/retry-to-home"
+        };
       }
       if (pathname === "/home") {
         return {
@@ -143,17 +168,20 @@ async function seedArchiveVault(directory) {
   const bookmarkText = "只留网址 https://blog.qatopic.dev/home";
   const uncertainText = "待判断 https://blog.qatopic.dev/unknown";
   const partialText = "未存全 https://blog.qatopic.dev/partial";
+  const retryHomeText = "旧稿重试 https://blog.qatopic.dev/retry-to-home?from=feed#frag";
   const saved = await postSeeded(savedText);
   const failed = await postSeeded(failedText);
   const bookmark = await postSeeded(bookmarkText);
   const uncertain = await postSeeded(uncertainText);
   const partial = await postSeeded(partialText);
+  const retryHome = await postSeeded(retryHomeText);
   const expected = new Map([
     [saved.message.id, "saved"],
     [failed.message.id, "failed"],
     [bookmark.message.id, "bookmark"],
     [uncertain.message.id, "uncertain"],
-    [partial.message.id, "partial"]
+    [partial.message.id, "partial"],
+    [retryHome.message.id, "partial"]
   ]);
   for (let attempt = 0; attempt < 200; attempt++) {
     let settled = true;
@@ -169,9 +197,31 @@ async function seedArchiveVault(directory) {
     assert.equal(row.activity?.links?.[0]?.status, status, "seed status " + status);
   }
   assert.equal(flakyCalls, 1);
+  const retryHomeInitial = await archive.capability.activity({ scope: "local-owner", messageId: retryHome.message.id });
+  const oldRetryHomeSnapshotId = retryHomeInitial.activity.links[0].snapshotId;
+  const retriedHome = await archive.capability.retryFailed({
+    scope: "local-owner", messageId: retryHome.message.id,
+    revision: retryHomeInitial.activity.revision, linkIndex: 0
+  });
+  assert.equal(retriedHome.status, 200, JSON.stringify(retriedHome));
+  assert.equal(retriedHome.activity.links[0].status, "pending");
+  assert.equal(retriedHome.activity.links[0].previousSnapshotId, oldRetryHomeSnapshotId);
+  let retryHomeSettled = false;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const row = await archive.capability.activity({ scope: "local-owner", messageId: retryHome.message.id });
+    const link = row.activity?.links?.[0];
+    if (link?.status === "bookmark") {
+      assert.equal(link.previousSnapshotId, oldRetryHomeSnapshotId);
+      retryHomeSettled = true;
+      break;
+    }
+    await sleep(20);
+  }
+  assert.equal(retryHomeSettled, true, "seed retry-to-home should become bookmark");
   await archive.close();
   return {
-    savedText, failedText, bookmarkText, uncertainText, partialText,
+    savedText, failedText, bookmarkText, uncertainText, partialText, retryHomeText,
+    oldRetryHomeSnapshotId,
     savedId: saved.message.id, failedId: failed.message.id,
     bookmarkId: bookmark.message.id, uncertainId: uncertain.message.id, partialId: partial.message.id
   };
@@ -299,6 +349,23 @@ test("002-A Vault 归档：书签、正文结构化副本、搜索找回、失�
   assert.equal(await bookmarkPanel.getByRole("link", { name: "打开本地正文" }).count(), 0);
   assert.equal(await bookmarkPanel.getByRole("button", { name: "转存正文", exact: true }).count(), 0);
   assert.equal(await bookmarkPanel.getByRole("button", { name: "重新判断", exact: true }).count(), 0);
+
+  // 旧副本重试后来源变成目录：最新状态为已收藏，同时仍可从原消息打开上次保存的正文。
+  const previousArticle = articleWith(page, seeded.retryHomeText);
+  await previousArticle.waitFor();
+  const previousPanel = previousArticle.locator(".message-archive");
+  await previousPanel.locator(".archive-state-bookmark").waitFor();
+  assert.equal(await previousPanel.locator(".archive-bookmark-title").textContent(), "重试后的目录入口");
+  assert.match(await previousPanel.locator(".archive-previous-note").textContent(), /上次保存的正文仍可打开（未存全）/);
+  const previousLink = previousPanel.getByRole("link", { name: "打开上一次副本" });
+  assert.equal(await previousLink.count(), 1);
+  assert.ok((await previousLink.getAttribute("href")).includes(seeded.oldRetryHomeSnapshotId));
+  await previousLink.tap();
+  await page.locator(".archive-snapshot-title").filter({ hasText: "旧的部分正文" }).waitFor();
+  assert.match(await page.locator(".archive-snapshot-warning").textContent(), /未存全，缺少 1 张配图/);
+  assert.match(await page.locator(".archive-missing-image").textContent(), /配图未存全：缺图图注/);
+  await page.getByRole("link", { name: "返回原来的记录" }).tap();
+  await page.locator("article.message.located").filter({ hasText: seeded.retryHomeText }).waitFor();
 
   // 暂不确定：保留链接与原因，可手动转存或重新判断。
   const uncertainArticle = articleWith(page, seeded.uncertainText);

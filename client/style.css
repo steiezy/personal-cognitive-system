@@ -250,6 +250,7 @@ dialog::backdrop { background:#1c281e60 }
 .archive-state { font-size:.88rem; line-height:1.55; overflow-wrap:anywhere }
 .archive-state-saved,.archive-state-partial,.archive-state-bookmark { color:var(--pine) }
 .archive-state-uncertain { color:#7a5b1e }
+.archive-previous-note { color:var(--muted); font-size:.82rem; line-height:1.5; overflow-wrap:anywhere }
 .archive-state-failed,.archive-state-error { color:var(--danger) }
 .archive-bookmark-title { font-size:.92rem; font-weight:600; color:var(--deep); overflow-wrap:anywhere }
 .archive-bookmark-desc { color:var(--muted); font-size:.84rem; line-height:1.55; overflow-wrap:anywhere }

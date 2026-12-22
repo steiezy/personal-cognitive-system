@@ -455,12 +455,18 @@ function archiveLinkRow(message, link) {
     if (link.description) row.append(node("span", "archive-bookmark-desc", link.description));
   }
   row.append(state);
+  if (link.previousSnapshotId) {
+    const previousParts = ["上次保存的正文仍可打开" + (link.previousSnapshotState === "partial" ? "（未存全）" : "")];
+    if (link.previousSnapshotSavedAt) previousParts.push("保存于 " + savedAt(link.previousSnapshotSavedAt));
+    row.append(node("span", "archive-previous-note", previousParts.join(" · ")));
+  }
   const actions = node("div", "archive-actions");
   if ((link.status === "saved" || link.status === "partial") && link.snapshotId) {
     const open = node("a", "archive-open", "打开本地正文");
     open.href = address("archive", {id: link.snapshotId, message: message.id});
     actions.append(open);
-  } else if (link.status === "failed" && link.previousSnapshotId) {
+  }
+  if (link.previousSnapshotId) {
     const open = node("a", "archive-open archive-open-previous", "打开上一次副本");
     open.href = address("archive", {id: link.previousSnapshotId, message: message.id});
     actions.append(open);
@@ -535,7 +541,7 @@ async function archiveAction(message, link, kind, button) {
   try {
     const suffix = kind === "retry" ? "/retry" : kind === "rejudge" ? "/rejudge" : "";
     const path = "/api/messages/" + message.id + "/archive" + suffix;
-    const payload = kind === "retry" ? {revision} : {revision, linkIndex: link.linkIndex};
+    const payload = {revision, linkIndex: link.linkIndex};
     const data = await request(path, {
       method: "POST",
       headers: {"content-type": "application/json", ...(draftScope && {"x-journal-draft-scope": draftScope})},

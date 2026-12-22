@@ -181,10 +181,86 @@ function extractTableBlock(table, baseUrl) {
   };
 }
 
+const PRE_LINE_BLOCKS = new Set(["DIV", "P", "LI", "TR"]);
+const PRE_SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
+
+function serializePreLine(node) {
+  let output = "";
+  const children = Array.from(node?.childNodes ?? []);
+  for (let index = 0; index < children.length; index++) {
+    const child = children[index];
+    if (child.nodeType === 3) {
+      output += child.textContent ?? "";
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const tag = elementTag(child);
+    if (PRE_SKIP_TAGS.has(tag)) continue;
+    if (tag === "BR") {
+      let trailing = true;
+      for (let next = index + 1; next < children.length; next++) {
+        const sibling = children[next];
+        if (sibling.nodeType === 3 && !String(sibling.textContent ?? "").trim()) continue;
+        trailing = false;
+        break;
+      }
+      if (!trailing) output += "\n";
+      continue;
+    }
+    output += serializePreLine(child);
+  }
+  return output;
+}
+
+function hasPreLineBlocks(node) {
+  for (const child of Array.from(node?.children ?? [])) {
+    const tag = elementTag(child);
+    if (PRE_LINE_BLOCKS.has(tag)) return true;
+    if ((tag === "CODE" || tag === "SPAN") && hasPreLineBlocks(child)) return true;
+  }
+  return false;
+}
+
+function extractStructuredPreText(pre) {
+  if (!hasPreLineBlocks(pre)) return null;
+  const lines = [];
+  function collect(node) {
+    for (const child of Array.from(node?.childNodes ?? [])) {
+      if (child.nodeType === 3) {
+        const text = String(child.textContent ?? "").replace(/\r\n?/gu, "\n");
+        if (text.trim()) lines.push(text);
+        continue;
+      }
+      if (child.nodeType !== 1) continue;
+      const tag = elementTag(child);
+      if (PRE_SKIP_TAGS.has(tag)) continue;
+      if (tag === "BR") {
+        lines.push("");
+        continue;
+      }
+      if (PRE_LINE_BLOCKS.has(tag)) {
+        lines.push(serializePreLine(child).replace(/\r\n?/gu, "\n"));
+        continue;
+      }
+      collect(child);
+    }
+  }
+  collect(pre);
+  return lines.join("\n");
+}
+
+function normalizePreBlocks(document) {
+  for (const pre of Array.from(document.querySelectorAll("pre"))) {
+    const structured = extractStructuredPreText(pre);
+    if (structured !== null) pre.textContent = structured;
+  }
+}
+
 export function extractArticle(html, { url, limits }) {
   const sourceDocument = parseHTML(String(html ?? "")).document;
   if (hasPasswordInput(sourceDocument)) throw new ExtractError("login_required");
   const rawMetadata = extractPageMetadata(sourceDocument);
+  normalizePreBlocks(sourceDocument);
   const reader = new Readability(sourceDocument, { charThreshold: 20, keepClasses: false });
   let parsed;
   try {

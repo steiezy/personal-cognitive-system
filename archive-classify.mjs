@@ -315,6 +315,46 @@ function findRepeatedGroupCount(root) {
   return best;
 }
 
+function linkCountOf(element) {
+  return Array.from(element.querySelectorAll("a")).filter(anchor => {
+    const href = attributeValue(anchor, "href");
+    return typeof href === "string" && href.trim() !== "" && !/^javascript:/iu.test(href.trim());
+  }).length;
+}
+
+function findRepeatedTitleSummaryPairs(root) {
+  let best = { count: 0, coverage: 0 };
+  function inspect(parent, depth) {
+    if (!parent || depth > 8 || SKIP_TAGS.has(elementTag(parent)) ||
+        CHROME_TAGS.has(elementTag(parent)) || isHidden(parent)) return;
+    const children = Array.from(parent.children ?? []).filter(element =>
+      !SKIP_TAGS.has(elementTag(element)) && !CHROME_TAGS.has(elementTag(element)) && !isHidden(element));
+    let pairs = 0;
+    for (let index = 0; index < children.length; index++) {
+      const child = children[index];
+      if (linkCountOf(child) !== 1) continue;
+      const len = compactLength(textContentSafe(child, { skipChrome: true }));
+      if (len < 4 || len > 400) continue;
+      const next = children[index + 1];
+      if (!next || linkCountOf(next) !== 0) continue;
+      const nextLen = compactLength(textContentSafe(next, { skipChrome: true }));
+      if (nextLen < 8 || nextLen > 600) continue;
+      pairs++;
+    }
+    if (pairs >= 2) {
+      const contentChildren = children.filter(child =>
+        compactLength(textContentSafe(child, { skipChrome: true })) > 0).length;
+      const coverage = contentChildren > 0 ? Math.min(1, (pairs * 2) / contentChildren) : 0;
+      if (pairs > best.count || (pairs === best.count && coverage > best.coverage)) {
+        best = { count: pairs, coverage };
+      }
+    }
+    for (const child of children) inspect(child, depth + 1);
+  }
+  inspect(root, 0);
+  return best;
+}
+
 function resolveUrlPath(urlString) {
   try {
     const url = new URL(urlString);
@@ -372,6 +412,7 @@ export function inspectPageSignals(document, url) {
   const rawStats = collectLinkStats(body);
   const interactive = countInteractiveControls(contentRoot);
   const repeatedGroupCount = findRepeatedGroupCount(contentRoot);
+  const repeatedPairs = findRepeatedTitleSummaryPairs(contentRoot);
   const jsonLd = metadata.jsonLdTypes;
   const jsonLdArticle = jsonLd.some(type => [
     "article", "blogposting", "techarticle", "newsarticle", "scholarlyarticle", "report", "howto", "recipe"
@@ -399,6 +440,7 @@ export function inspectPageSignals(document, url) {
     stats,
     interactive,
     repeatedGroupCount,
+    repeatedPairs,
     jsonLdArticle,
     jsonLdCollection,
     hasCode,
@@ -415,6 +457,7 @@ export function decidePageKind(signals, { extracted = null, extractionError = nu
     return { kind: "uncertain", reasonCode: extractionError?.code === "too_large" ? "too_large" : "extraction_unreliable" };
   }
   const { url, metadata, stats, interactive, repeatedGroupCount, rawStats } = signals;
+  const repeatedPairs = signals.repeatedPairs ?? { count: 0, coverage: 0 };
   const repeated = Math.max(repeatedGroupCount, stats.anchoredListItemCount >= 4 ? stats.anchoredListItemCount : 0);
   const strongEntryByLinks =
     (url.rootPath && (repeated >= 4 || (stats.linkCount >= 8 && stats.linkDensity >= 0.18) ||
@@ -440,7 +483,9 @@ export function decidePageKind(signals, { extracted = null, extractionError = nu
     stats.imageCount === 0 && stats.codeBlockCount >= 1 && stats.totalChars <= 800;
   const cardCollectionEntry = repeated >= 4 && !metadata.author && !metadata.publishedAt &&
     !signals.jsonLdArticle && metadata.ogType !== "article" && signals.articleElementCount !== 1;
-  if (strongEntryByLinks || toolEntry || homepageEntry || projectEntry || cardCollectionEntry) {
+  const repeatedPairEntry = repeatedPairs.count >= 4 && repeatedPairs.coverage >= 0.5 &&
+    !signals.jsonLdArticle && metadata.ogType !== "article" && stats.codeBlockCount === 0;
+  if (strongEntryByLinks || toolEntry || homepageEntry || projectEntry || cardCollectionEntry || repeatedPairEntry) {
     return { kind: "bookmark" };
   }
   let article = 0;

@@ -123,6 +123,7 @@ const DIRECTORY_HTML = `<!doctype html><html><head><title>文章目录 - 技术�
 const TOOL_HTML = `<!doctype html><html><head><title>JSON 格式化工具</title><meta name="description" content="在线 JSON 格式化与校验"></head>
 <body><main><h1>JSON 格式化工具</h1><p>这是一个在线 JSON 格式化与校验工具，支持格式化、压缩、转义和校验等常用操作，适合开发者在浏览器中快速处理接口返回的数据内容。</p><p>所有处理都在本地浏览器完成，不会上传你的数据。你可以粘贴任意 JSON 文本然后选择需要的操作。</p><p>如果遇到语法错误，工具会提示所在行号和原因，方便你定位问题并修正。</p><form><textarea name="input" placeholder="输入 JSON"></textarea><select name="mode"><option>格式化</option><option>压缩</option></select><button type="button">执行</button></form></main></body></html>`;
 const AMBIGUOUS_HTML = `<!doctype html><html><head><title>页面说明</title></head><body><main><h1>页面说明</h1><p>这是一段足够长的页面说明文字，用于验证信息不足时暂不确定页面性质，不会自动存成文章或书签。</p><p>第二段继续补充说明，但整体没有足够信号判断这是单篇文章还是其他页面。</p></main></body></html>`;
+const PAIR_DIRECTORY_HTML = `<!doctype html><html><head><title>更新列表 - 合成站</title><meta name="description" content="全部更新"></head><body><header><nav><a href="/">首页</a></nav></header><main><div class="entries">${Array.from({ length: 6 }, (_, i) => `<p class="entry-title"><a href="/updates/item-${i}">第 ${i + 1} 篇更新标题</a>，<span class="date">2025-06-0${i + 1}</span><br><span class="byline">合成作者</span></p>\n<p class="entry-summary">这是第 ${i + 1} 篇更新的简短摘要，说明文章主题和主要内容。</p>`).join('')}</div></main></body></html>`;
 
 function createTransport(routes, { delayMs = 0 } = {}) {
   const requests = [];
@@ -903,6 +904,7 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
     '/blog/': { body: Buffer.from(DIRECTORY_HTML) },
     '/tools/json': { body: Buffer.from(TOOL_HTML) },
     '/learn/thinking-in-react': { body: Buffer.from(richTutorialHtml()) },
+    '/updates/': { body: Buffer.from(PAIR_DIRECTORY_HTML) },
     '/unknown': { body: Buffer.from(AMBIGUOUS_HTML) },
     '/plain-post': { body: Buffer.from('<!doctype html><html><head><title>合成单篇</title></head><body><article><h1>合成单篇</h1><p>第一段合成正文，包含足够多的文字来通过正文抽取阈值，继续补充内容确保可以独立阅读。</p><p>第二段合成正文，用于核对本地副本正文在断开原站后仍然完整可读。</p></article></body></html>') }
   });
@@ -921,6 +923,12 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
   assert.equal(tool.kind, 'bookmark');
   assert.equal(tool.title, 'JSON 格式化工具');
   assert.equal(tool.description, '在线 JSON 格式化与校验');
+  const pairDirectory = await fetchArticlePage('https://site.qatopic.dev/updates/', opts);
+  assert.equal(pairDirectory.kind, 'bookmark');
+  assert.equal(pairDirectory.title, '更新列表 - 合成站');
+  assert.equal(pairDirectory.description, '全部更新');
+  assert.equal(pairDirectory.blocks, undefined);
+  assert.equal(pairDirectory.images, undefined);
 
   const article = await fetchArticlePage('https://tutorial.qatopic.dev/learn/thinking-in-react?token=secret#frag', opts);
   assert.equal(article.kind, 'article');
@@ -961,7 +969,56 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
   assert.equal(unknown.reasonCode, 'classification_insufficient');
   const plain = await fetchArticlePage('https://blog.qatopic.dev/plain-post', opts);
   assert.equal(plain.kind, 'article');
-  assert.equal(transport.requests.length, 6);
+  assert.equal(transport.requests.length, 7);
+
+  const extracted = extractArticle(
+    '<!doctype html><html><body><article><h1>代码结构</h1>' +
+    '<p>这是一篇用于验证代码块行结构与重复块保真的合成文章，正文长度足够通过抽取阈值。</p>' +
+    '<pre class="syntax"><code>' +
+    '<div class="cm-line"><span>function</span> <span>SearchBar</span>() {<br></div>' +
+    '<div class="cm-line">  <span>return</span> (<br></div>' +
+    '<div class="cm-line">    <span>&lt;div&gt;</span>{filterText}<span>&lt;/div&gt;</span><br></div>' +
+    '<div class="cm-line">  );<br></div>' +
+    '<div class="cm-line">}</div>' +
+    '</code></pre>' +
+    '<pre class="syntax"><code>' +
+    '<div class="cm-line"><span>function</span> <span>SearchBar</span>() {<br></div>' +
+    '<div class="cm-line">  <span>return</span> (<br></div>' +
+    '<div class="cm-line">    <span>&lt;div&gt;</span>{filterText}<span>&lt;/div&gt;</span><br></div>' +
+    '<div class="cm-line">  );<br></div>' +
+    '<div class="cm-line">}</div>' +
+    '</code></pre>' +
+    '<pre><code>    if (a) {\n\treturn 1;\n    }\n</code></pre>' +
+    '<pre class="syntax"><code>' +
+    '<div class="cm-line"><span>function</span> <span>Demo</span>() {<br></div>' +
+    '<div class="cm-line"><br></div>' +
+    '<div class="cm-line">  <span>const</span> value = "&lt;img src=x onerror=alert(1)&gt;";<br></div>' +
+    '<div class="cm-line">}</div>' +
+    '</code></pre>' +
+    '<p>结尾段落继续补充内容，确保文章可以独立阅读。</p></article></body></html>',
+    { url: 'https://tutorial.qatopic.dev/learn/code', limits: ARCHIVE_LIMITS }
+  );
+  const expectedSearchBar = [
+    'function SearchBar() {',
+    '  return (',
+    '    <div>{filterText}</div>',
+    '  );',
+    '}'
+  ].join('\n');
+  const expectedDemo = [
+    'function Demo() {',
+    '',
+    '  const value = "<img src=x onerror=alert(1)>";',
+    '}'
+  ].join('\n');
+  assert.deepEqual(extracted.blocks.filter(block => block.type === 'code').map(block => block.text), [
+    expectedSearchBar,
+    expectedSearchBar,
+    '    if (a) {\n\treturn 1;\n    }\n',
+    expectedDemo
+  ]);
+  assert.equal(extracted.blocks.some(block => block.text && block.text.includes('SearchBarreturn')), false);
+  assert.equal(extracted.images.length, 0);
 });
 
 test('归档书签、文章与暂不确定：各链接独立、附言不影响分类、正文结构化保留、可手动转存和重新判断', async t => {
@@ -1251,6 +1308,272 @@ test('归档恢复：缺图快照未存全可重试，新快照不覆盖旧副�
   assert.equal((await api(env, '/api/archives/' + previousSnapshotId)).status, 200);
   assert.equal(articleCalls['/partial-c'], 3);
   await archive.close();
+});
+
+test('归档重试：指定 linkIndex 只重试该链接，非法或越界索引报错且不扩大为全部，省略索引兼容全部', async t => {
+  const vaultDir = await tempDir(t, 'shiji-archive-targeted-retry-');
+  const vault = await openVault(vaultDir);
+  const articleCalls = new Map();
+  let missingImageCalls = 0;
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: async url => {
+      const pathname = new URL(url).pathname;
+      articleCalls.set(pathname, (articleCalls.get(pathname) || 0) + 1);
+      if (pathname === '/b-failed') {
+        if (articleCalls.get(pathname) === 1) throw Object.assign(new Error('http'), { code: 'http_503' });
+        return fakeArticle({ title: 'B 恢复', sourceUrl: displayUrl(url) });
+      }
+      if (pathname === '/a-partial') {
+        return fakeArticle({
+          title: 'A 正文',
+          sourceUrl: displayUrl(url),
+          images: [{ alt: '缺图', src: 'https://blog.qatopic.dev/missing.png' }],
+          blocks: [
+            { type: 'paragraph', text: 'A 链接的正文内容足够长，用于测试逐条重试与部分副本恢复。' },
+            { type: 'image', imageIndex: 0 }
+          ]
+        });
+      }
+      if (pathname === '/c-saved') return fakeArticle({ title: 'C 完整', sourceUrl: displayUrl(url) });
+      if (pathname === '/d-bookmark') {
+        return {
+          kind: 'bookmark', title: 'D 首页', description: '书签入口描述',
+          siteName: '合成站', sourceUrl: displayUrl(url)
+        };
+      }
+      throw Object.assign(new Error('missing'), { code: 'http_404' });
+    },
+    fetchImage: async url => {
+      if (url.endsWith('/missing.png')) {
+        missingImageCalls++;
+        if (missingImageCalls === 1) throw Object.assign(new Error('timeout'), { code: 'timeout' });
+        return { type: 'image/png', body: png, size: png.length, sha256: pngHash };
+      }
+      throw Object.assign(new Error('bad image'), { code: 'unsupported_format' });
+    }
+  });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const id = crypto.randomUUID();
+  await sendMessage(env, {
+    id,
+    text: 'A https://blog.qatopic.dev/a-partial?from=x#f B https://blog.qatopic.dev/b-failed C https://blog.qatopic.dev/c-saved D https://blog.qatopic.dev/d-bookmark'
+  });
+  const initial = await waitForLink(
+    env, id, link => ['partial', 'failed', 'saved', 'bookmark'].includes(link.status), 5000
+  );
+  assert.deepEqual(initial.links.map(link => link.status), ['partial', 'failed', 'saved', 'bookmark']);
+  const revision = initial.revision;
+  const oldSnapshotId = initial.links[0].snapshotId;
+  const callCounts = () => ({
+    a: articleCalls.get('/a-partial') || 0,
+    b: articleCalls.get('/b-failed') || 0,
+    c: articleCalls.get('/c-saved') || 0,
+    d: articleCalls.get('/d-bookmark') || 0
+  });
+  assert.deepEqual(callCounts(), { a: 1, b: 1, c: 1, d: 1 });
+
+  // 只重试 B：A 保持原 partial 与旧快照，C/D 不变。
+  const retriedB = await api(env, `/api/messages/${id}/archive/retry`, {
+    method: 'POST', json: { revision, linkIndex: 1 }
+  });
+  assert.equal(retriedB.status, 200, JSON.stringify(retriedB.body));
+  assert.equal(retriedB.body.links[1].status, 'pending');
+  assert.equal(retriedB.body.links[0].status, 'partial');
+  assert.equal(retriedB.body.links[0].snapshotId, oldSnapshotId);
+  assert.equal(retriedB.body.links[2].status, 'saved');
+  assert.equal(retriedB.body.links[3].status, 'bookmark');
+  let activity = await waitForLink(env, id, link => link.linkIndex !== 1 || link.status === 'saved');
+  assert.deepEqual(activity.links.map(link => link.status), ['partial', 'saved', 'saved', 'bookmark']);
+  assert.deepEqual(callCounts(), { a: 1, b: 2, c: 1, d: 1 });
+  assert.equal(activity.links[0].snapshotId, oldSnapshotId);
+  assert.equal((await api(env, '/api/archives/' + oldSnapshotId)).status, 200);
+
+  // 非法或越界索引必须报错，不能退化为重试全部链接。
+  for (const bad of [4, -1, '1', 1.5, null]) {
+    const response = await api(env, `/api/messages/${id}/archive/retry`, {
+      method: 'POST', json: { revision, linkIndex: bad }
+    });
+    assert.equal(response.status, 400, 'bad linkIndex ' + JSON.stringify(bad));
+    assert.equal(response.body.error, '链接位置无效。');
+    const direct = await archive.capability.retryFailed({
+      scope: 'local-owner', messageId: id, revision, linkIndex: bad
+    });
+    assert.equal(direct.status, 400, 'direct bad linkIndex ' + JSON.stringify(bad));
+  }
+  // 指向无需重试的完整链接或书签时只做空操作，不扩大范围。
+  for (const index of [2, 3]) {
+    const noop = await api(env, `/api/messages/${id}/archive/retry`, {
+      method: 'POST', json: { revision, linkIndex: index }
+    });
+    assert.equal(noop.status, 200, JSON.stringify(noop.body));
+    assert.deepEqual(noop.body.links.map(link => link.status), ['partial', 'saved', 'saved', 'bookmark']);
+  }
+  await sleep(30);
+  assert.deepEqual(callCounts(), { a: 1, b: 2, c: 1, d: 1 });
+  activity = await api(env, `/api/messages/${id}/activity`);
+  assert.deepEqual(activity.body.links.map(link => link.status), ['partial', 'saved', 'saved', 'bookmark']);
+  assert.equal(activity.body.links[0].snapshotId, oldSnapshotId);
+
+  // 兼容未传 linkIndex 的旧语义：重试所有可重试项，A 被重新抓取，其余保持。
+  const legacy = await api(env, `/api/messages/${id}/archive/retry`, {
+    method: 'POST', json: { revision }
+  });
+  assert.equal(legacy.status, 200, JSON.stringify(legacy.body));
+  assert.equal(legacy.body.links[0].status, 'pending');
+  assert.equal(legacy.body.links[1].status, 'saved');
+  const final = await waitForLink(env, id, link => link.status === 'saved' || link.status === 'bookmark');
+  assert.deepEqual(final.links.map(link => link.status), ['saved', 'saved', 'saved', 'bookmark']);
+  assert.deepEqual(callCounts(), { a: 2, b: 2, c: 1, d: 1 });
+  assert.notEqual(final.links[0].snapshotId, oldSnapshotId);
+  assert.equal((await api(env, '/api/archives/' + oldSnapshotId)).status, 200);
+  await archive.close();
+});
+
+test('归档重试：最新结果变为书签或暂不确定时，原消息保留旧快照入口并经重启与权限校验', async t => {
+  const vaultDir = await tempDir(t, 'shiji-archive-previous-entry-');
+  const vault = await openVault(vaultDir);
+  const calls = new Map();
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: async url => {
+      const pathname = new URL(url).pathname;
+      const count = (calls.get(pathname) || 0) + 1;
+      calls.set(pathname, count);
+      if (pathname === '/becomes-bookmark') {
+        if (count === 1) {
+          return fakeArticle({
+            title: '旧的部分正文',
+            sourceUrl: displayUrl(url),
+            images: [{ alt: '缺图', src: 'https://blog.qatopic.dev/bad.png' }],
+            blocks: [
+              { type: 'paragraph', text: '这是第一次保存的部分正文，内容足够长，用于测试来源变成目录后仍可读。' },
+              { type: 'image', imageIndex: 0 }
+            ]
+          });
+        }
+        return {
+          kind: 'bookmark', title: '现在的目录', description: '页面已变为目录入口',
+          siteName: '合成站', sourceUrl: displayUrl(url)
+        };
+      }
+      if (pathname === '/becomes-uncertain') {
+        if (count === 1) {
+          return fakeArticle({
+            title: '旧的部分正文二',
+            sourceUrl: displayUrl(url),
+            images: [{ alt: '缺图二', src: 'https://blog.qatopic.dev/bad2.png' }],
+            blocks: [
+              { type: 'paragraph', text: '这是另一条第一次保存的部分正文，足够长以通过正文检查。' },
+              { type: 'image', imageIndex: 0 }
+            ]
+          });
+        }
+        return {
+          kind: 'uncertain', reasonCode: 'classification_conflict',
+          title: '无法判断', sourceUrl: displayUrl(url)
+        };
+      }
+      throw Object.assign(new Error('missing'), { code: 'http_404' });
+    },
+    fetchImage: async () => {
+      throw Object.assign(new Error('timeout'), { code: 'timeout' });
+    }
+  });
+  const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+  const bookmarkId = crypto.randomUUID();
+  const uncertainId = crypto.randomUUID();
+  const bookmarkText = '旧稿变成目录 https://blog.qatopic.dev/becomes-bookmark?from=feed#frag';
+  const uncertainText = '旧稿变不确定 https://blog.qatopic.dev/becomes-uncertain?from=feed#frag';
+  await sendMessage(env, { id: bookmarkId, text: bookmarkText });
+  await sendMessage(env, { id: uncertainId, text: uncertainText });
+  let bookmarkActivity = await waitForLink(env, bookmarkId, link => link.status === 'partial');
+  let uncertainActivity = await waitForLink(env, uncertainId, link => link.status === 'partial');
+  const oldBookmarkSnapshot = bookmarkActivity.links[0].snapshotId;
+  const oldUncertainSnapshot = uncertainActivity.links[0].snapshotId;
+  assert.equal(bookmarkActivity.links[0].canRetry, true);
+  assert.equal(uncertainActivity.links[0].canRetry, true);
+
+  const retriedBookmark = await api(env, `/api/messages/${bookmarkId}/archive/retry`, {
+    method: 'POST', json: { revision: bookmarkActivity.revision, linkIndex: 0 }
+  });
+  assert.equal(retriedBookmark.status, 200, JSON.stringify(retriedBookmark.body));
+  assert.equal(retriedBookmark.body.links[0].status, 'pending');
+  assert.equal(retriedBookmark.body.links[0].previousSnapshotId, oldBookmarkSnapshot);
+  bookmarkActivity = await waitForLink(env, bookmarkId, link => link.status === 'bookmark');
+  const bookmarkLink = bookmarkActivity.links[0];
+  assert.equal(bookmarkLink.title, '现在的目录');
+  assert.equal(bookmarkLink.description, '页面已变为目录入口');
+  assert.equal(bookmarkLink.previousSnapshotId, oldBookmarkSnapshot);
+  assert.equal(bookmarkLink.previousSnapshotState, 'partial');
+  assert.equal(bookmarkLink.previousSnapshotTitle, '旧的部分正文');
+  assert.match(bookmarkLink.previousSnapshotSavedAt, /^\d{4}-\d{2}-\d{2}T/);
+  const oldBookmark = await api(env, '/api/archives/' + oldBookmarkSnapshot);
+  assert.equal(oldBookmark.status, 200);
+  assert.equal(oldBookmark.body.title, '旧的部分正文');
+  assert.equal(oldBookmark.body.partial, true);
+  assert.equal((await api(env, '/api/archives/' + bookmarkLink.bookmarkId)).status, 404);
+
+  const retriedUncertain = await api(env, `/api/messages/${uncertainId}/archive/retry`, {
+    method: 'POST', json: { revision: uncertainActivity.revision, linkIndex: 0 }
+  });
+  assert.equal(retriedUncertain.status, 200, JSON.stringify(retriedUncertain.body));
+  assert.equal(retriedUncertain.body.links[0].status, 'pending');
+  assert.equal(retriedUncertain.body.links[0].previousSnapshotId, oldUncertainSnapshot);
+  uncertainActivity = await waitForLink(env, uncertainId, link => link.status === 'uncertain');
+  const uncertainLink = uncertainActivity.links[0];
+  assert.equal(uncertainLink.errorCode, 'classification_conflict');
+  assert.equal(uncertainLink.canArchive, true);
+  assert.equal(uncertainLink.canRejudge, true);
+  assert.equal(uncertainLink.previousSnapshotId, oldUncertainSnapshot);
+  assert.equal(uncertainLink.previousSnapshotState, 'partial');
+  const oldUncertain = await api(env, '/api/archives/' + oldUncertainSnapshot);
+  assert.equal(oldUncertain.status, 200);
+  assert.equal(oldUncertain.body.title, '旧的部分正文二');
+  assert.equal(oldUncertain.body.partial, true);
+
+  // 重启后仍从原消息返回旧快照入口，且不重新抓取。
+  const callsBeforeRestart = JSON.stringify([...calls.entries()].sort());
+  await archive.close();
+  const restarted = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: async () => { throw new Error('restart must not fetch'); },
+    fetchImage: async () => { throw new Error('restart must not fetch'); }
+  });
+  const env2 = { JOURNAL: vault, ARCHIVE: restarted.capability };
+  await sleep(80);
+  const restartedBookmark = await api(env2, `/api/messages/${bookmarkId}/activity`);
+  assert.equal(restartedBookmark.status, 200);
+  assert.equal(restartedBookmark.body.links[0].status, 'bookmark');
+  assert.equal(restartedBookmark.body.links[0].previousSnapshotId, oldBookmarkSnapshot);
+  const restartedUncertain = await api(env2, `/api/messages/${uncertainId}/activity`);
+  assert.equal(restartedUncertain.status, 200);
+  assert.equal(restartedUncertain.body.links[0].status, 'uncertain');
+  assert.equal(restartedUncertain.body.links[0].previousSnapshotId, oldUncertainSnapshot);
+  assert.equal((await api(env2, '/api/archives/' + oldBookmarkSnapshot)).status, 200);
+  assert.equal((await api(env2, '/api/archives/' + oldUncertainSnapshot)).status, 200);
+  assert.equal(JSON.stringify([...calls.entries()].sort()), callsBeforeRestart);
+
+  // 权限隔离：其他账户无法读取状态或旧快照。
+  assert.equal((await api(env2, `/api/messages/${bookmarkId}/activity`, { owner: 'owner-b' })).status, 404);
+  assert.equal((await api(env2, '/api/archives/' + oldBookmarkSnapshot, { owner: 'owner-b' })).status, 404);
+  assert.equal((await api(env2, '/api/archives/' + oldUncertainSnapshot, { owner: 'owner-b' })).status, 404);
+
+  // 来源版本变化后旧入口与旧快照都失效，不自动重抓。
+  const filename = path.join(vaultDir, 'records', bookmarkId + '.md');
+  const original = await readFile(filename, 'utf8');
+  await writeFile(filename, original.replace(bookmarkText, bookmarkText + '\n外部编辑'), 'utf8');
+  const edited = await api(env2, `/api/messages/${bookmarkId}/activity`);
+  assert.equal(edited.status, 200);
+  assert.equal(edited.body.links[0].status, 'uncertain');
+  assert.equal(edited.body.links[0].errorCode, 'not_classified');
+  assert.equal(edited.body.links[0].previousSnapshotId, undefined);
+  assert.equal((await api(env2, '/api/archives/' + oldBookmarkSnapshot)).status, 404);
+  assert.equal(JSON.stringify([...calls.entries()].sort()), callsBeforeRestart);
+  await restarted.close();
 });
 
 test('本机服务：Vault 模式注入归档能力与私有目录，SQLite 模式不受影响，队列故障仍可记事', async t => {
