@@ -2532,3 +2532,91 @@ test("R72/R75/R79 旧快照入口：失败/书签/暂不确定携带 previousSna
   assert.equal(counts.bookmark, 2, "外部编辑不得自动重抓");
   await restarted.close();
 });
+
+test("R79 D6 修复反例：相关阅读位于多种辅助容器或强文章身份下仍保留正文", async () => {
+  const paragraphs = [
+    "第一段正文，说明写长文的经验和观察，内容足够长用于通过正文抽取阈值并继续补充内容。",
+    "第二段正文，继续讨论如何整理材料与取舍证据，确保这是一篇可以独立阅读的文章。",
+    "第三段正文，补充结尾和建议，内容足够长用于通过正文长度检查。",
+    "第四段正文，继续说明写作练习的方法，保证正文连续性和独立阅读体验。"
+  ];
+  const pairs = Array.from({ length: 4 }, (_, index) =>
+    `<h3><a href="/related/${index}">相关文章 ${index}</a></h3><p>这是第 ${index} 篇相关文章的摘要说明，介绍主题内容与阅读要点，长度足够。</p>`
+  ).join("");
+  const essay = (related, { author = true, bodyParagraphs = paragraphs } = {}) => {
+    const head = author
+      ? "<meta name=\"author\" content=\"合成作者\"><meta property=\"article:published_time\" content=\"2025-07-01T08:00:00Z\">"
+      : "";
+    return `<!doctype html><html><head><title>关于写作的思考</title>${head}</head><body><main><article><h1>关于写作的思考</h1>${bodyParagraphs.map(text => `<p>${text}</p>`).join("")}${related}</article></main></body></html>`;
+  };
+  const routes = {
+    "/posts/essay-aside": htmlPage(essay(`<aside><h2>相关阅读</h2>${pairs}</aside>`)),
+    "/posts/essay-complementary": htmlPage(essay(`<div role="complementary"><h2>相关阅读</h2>${pairs}</div>`)),
+    "/posts/essay-sidebar": htmlPage(essay(`<div class="sidebar"><h2>相关阅读</h2>${pairs}</div>`)),
+    "/posts/essay-related-posts": htmlPage(essay(`<section class="related-posts"><h2>相关阅读</h2>${pairs}</section>`)),
+    "/posts/essay-plain-no-author": htmlPage(essay(
+      `<section class="related"><h2>相关阅读</h2>${pairs}</section>`,
+      { author: false, bodyParagraphs: paragraphs.slice(0, 2) }
+    ))
+  };
+  const transport = fixtureRoutes(routes);
+  const options = { lookup: transport.lookup, request: transport.request };
+  for (const pathname of Object.keys(routes)) {
+    const result = await fetchArticlePage("https://site.qatopic.dev" + pathname, options);
+    assert.equal(result.kind, "article", pathname + " 应为 article，实际 " + result.kind);
+    assert.ok(result.blocks?.some(block => block.type === "paragraph" && block.text.includes("第一段正文")),
+      pathname + " 应保留主文章正文");
+    assert.equal(result.blocks.some(block => block.type === "heading" && block.text === "相关文章 0"), false,
+      pathname + " 不应把相关阅读条目混入主文章正文");
+  }
+  const directoryTransport = fixtureRoutes({ "/updates/": htmlPage(UPDATES_DIRECTORY_HTML) });
+  const directory = await fetchArticlePage("https://site.qatopic.dev/updates/", {
+    lookup: directoryTransport.lookup, request: directoryTransport.request
+  });
+  assert.equal(directory.kind, "bookmark", "普通目录正例仍应判为 bookmark");
+});
+
+test("R79 D6 修复反例：推荐阅读容器 recommended-posts 中的文章应保留主文章正文而非只存推荐条目", async () => {
+  const paragraphs = [
+    "第一段正文，说明写长文的经验和观察，内容足够长用于通过正文抽取阈值并继续补充内容。",
+    "第二段正文，继续讨论如何整理材料与取舍证据，确保这是一篇可以独立阅读的文章。",
+    "第三段正文，补充结尾和建议，内容足够长用于通过正文长度检查。",
+    "第四段正文，继续说明写作练习的方法，保证正文连续性和独立阅读体验。"
+  ];
+  const pairs = Array.from({ length: 4 }, (_, index) =>
+    `<h3><a href="/related/${index}">相关文章 ${index}</a></h3><p>这是第 ${index} 篇相关文章的摘要说明，介绍主题内容与阅读要点，长度足够。</p>`
+  ).join("");
+  const page = `<article><h1>关于写作的思考</h1>${paragraphs.map(text => `<p>${text}</p>`).join("")}<div class="recommended-posts"><h2>相关阅读</h2>${pairs}</div></article>`;
+  const html = `<!doctype html><html><head><title>关于写作的思考</title><meta name="author" content="合成作者"><meta property="article:published_time" content="2025-07-01T08:00:00Z"></head><body><main>${page}</main></body></html>`;
+  const transport = fixtureRoutes({ "/posts/essay-recommended": htmlPage(html) });
+  const result = await fetchArticlePage("https://site.qatopic.dev/posts/essay-recommended", {
+    lookup: transport.lookup, request: transport.request
+  });
+  assert.equal(result.kind, "article", "带 recommended-posts 推荐阅读容器的单篇文章应判为 article");
+  assert.ok(result.blocks?.some(block => block.type === "paragraph" && block.text.includes("第一段正文")),
+    "应保留主文章正文；实际块=" + JSON.stringify(result.blocks?.map(block => block.type + ":" + block.text.slice(0, 24))));
+  assert.equal(result.blocks.some(block => block.type === "heading" && block.text === "相关文章 0"), false,
+    "推荐阅读条目不应替代主文章成为正文");
+});
+
+test("R79 D6 修复反例：目录主列表使用 related 容器或带站点作者/卡片时间仍应判为书签", async () => {
+  const pairs = Array.from({ length: 6 }, (_, index) =>
+    `<h3><a href="/u/${index}">更新条目 ${index}</a></h3><p>这是第 ${index} 条更新的摘要说明，介绍本次发布的内容与改进细节，长度足够。</p>`
+  ).join("");
+  const relatedClassDirectory = `<!doctype html><html><head><title>相关阅读 - 合成站</title><meta name="description" content="相关文章目录"></head><body><main><h1>相关阅读</h1><section class="related">${pairs}</section></main></body></html>`;
+  const authorTimeDirectory = `<!doctype html><html><head><title>更新记录 - 合成站</title><meta name="description" content="全部更新记录"><meta name="author" content="合成作者"></head><body><main><h1>全部更新</h1>${pairs.replace(/<p>/g, "<p><time datetime=\"2025-07-01\">2025-07-01</time> ")}</main></body></html>`;
+  const transport = fixtureRoutes({
+    "/updates-related": htmlPage(relatedClassDirectory),
+    "/updates-author-time": htmlPage(authorTimeDirectory)
+  });
+  const options = { lookup: transport.lookup, request: transport.request };
+  const relatedResult = await fetchArticlePage("https://site.qatopic.dev/updates-related", options);
+  const authorResult = await fetchArticlePage("https://site.qatopic.dev/updates-author-time", options);
+  const actual = { relatedContainer: relatedResult.kind, authorAndCardTime: authorResult.kind };
+  assert.deepEqual(actual, { relatedContainer: "bookmark", authorAndCardTime: "bookmark" },
+    "无文章正文、无文章型 JSON-LD/og:article、无代码块，同一主容器 6 组标题+摘要对的目录应判为 bookmark，不应按文章保存列表内容；实际 " + JSON.stringify(actual));
+  for (const [name, result] of [["related", relatedResult], ["author-time", authorResult]]) {
+    assert.equal(result.blocks, undefined, name + " 书签不应抽取正文块");
+    assert.equal(result.images, undefined, name + " 书签不应保存配图");
+  }
+});
