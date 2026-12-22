@@ -2,7 +2,8 @@
 // in-memory transport so browser tests never touch the real network.
 // Usage: node tests/helpers/archive-qa-server.mjs <vaultDir> <mock|offline>
 import http from "node:http";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { Readable } from "node:stream";
 import worker from "../../dist/server/index.js";
 import { openVault } from "../../vault.mjs";
@@ -39,9 +40,33 @@ function articleHtml(title, paragraphs, extra = {}) {
   });
 }
 
+const videoDir = process.env.QA_VIDEO_DIR || "";
+function loadVideoFixture(name) {
+  if (!videoDir) return null;
+  try { return readFileSync(path.join(videoDir, name)); } catch { return null; }
+}
+const videoFixtures = {
+  av: loadVideoFixture("av.mp4"),
+  noaudio: loadVideoFixture("noaudio.mp4"),
+  truncated: loadVideoFixture("truncated.mp4"),
+  alt: loadVideoFixture("alt.mp4")
+};
+function videoResponse(name, extra = {}) {
+  const body = videoFixtures[name];
+  if (!body) {
+    return { status: 404, headers: { "content-type": "text/plain" }, body: Buffer.from("missing video fixture") };
+  }
+  return {
+    status: 200,
+    headers: { "content-type": "video/mp4", "content-length": String(body.length) },
+    body,
+    ...extra
+  };
+}
 let partialCalls = 0;
 let partialQueryCalls = 0;
 let flakyAttempts = 0;
+let flakyVideoAttempts = 0;
 let rejudgeCalls = 0;
 const pathCalls = new Map();
 function callCount(pathname) {
@@ -53,6 +78,13 @@ function unavailable() {
   return { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("<html><body>unavailable</body></html>") };
 }
 const routes = {
+  "/video/av.mp4": () => videoResponse("av"),
+  "/video/noaudio.mp4": () => videoResponse("noaudio"),
+  "/video/slow.mp4": () => videoResponse("av", { delay: 2200 }),
+  "/video/flaky.mp4": () => {
+    flakyVideoAttempts++;
+    return videoResponse(flakyVideoAttempts === 1 ? "truncated" : "alt");
+  },
   "/updates/": page(UPDATES_DIRECTORY_HTML),
   "/learn/codemirror": page(CODEMIRROR_HTML),
   "/mix-a": () => page(callCount("/mix-a") === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML),
@@ -152,6 +184,7 @@ const vault = await openVault(vaultDir);
 const archive = await openArchive({
   vault,
   vaultRoot: vault.rootPath(),
+  ffmpegPath: process.env.JOURNAL_FFMPEG || "ffmpeg",
   limits: { ...ARCHIVE_LIMITS, maxImages: 2 },
   fetchArticle: async (url, options) => {
     logCall("article", url);
