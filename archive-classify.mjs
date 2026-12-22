@@ -322,27 +322,76 @@ function linkCountOf(element) {
   }).length;
 }
 
-const AUXILIARY_SECTION_PATTERN = /(?:^|[\s_-])(?:related|recommend(?:ed|ation)?|more-articles|read-more|suggest(?:ed|ion)?|similar|share|comments?|sidebar)(?:$|[\s_-])/iu;
+const AUXILIARY_SECTION_PATTERN = /(?:^|[\s_-])(?:related|recommend(?:ed|ation)?s?|more-articles|read-more|further-reading|see-also|popular-posts|trending|suggest(?:ed|ion)?s?|similar|share|comments?|sidebar)(?:$|[\s_-])/iu;
 
-function isAuxiliarySection(element) {
+function hasAuxiliaryLabel(value) {
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (!raw) return false;
+  for (const token of raw.split(/\s+/u)) {
+    if (!token) continue;
+    if (/^[a-z0-9-]+:/u.test(token)) continue;
+    if (/(?:grid-cols|grid-rows|layout|with-sidebar|no-sidebar|has-sidebar)/u.test(token)) continue;
+    if (AUXILIARY_SECTION_PATTERN.test(token)) return true;
+  }
+  return false;
+}
+
+export function isAuxiliarySection(element) {
   const tag = elementTag(element);
+  if (tag === "ARTICLE" || tag === "MAIN" || tag === "BODY" || tag === "HTML") return false;
   if (tag === "ASIDE") return true;
   const role = String(attributeValue(element, "role") ?? "").trim().toLowerCase();
   if (role === "complementary" || role === "navigation") return true;
-  const id = String(attributeValue(element, "id") ?? "");
-  const classes = String(attributeValue(element, "class") ?? "");
-  return AUXILIARY_SECTION_PATTERN.test(id) || AUXILIARY_SECTION_PATTERN.test(classes);
+  return hasAuxiliaryLabel(attributeValue(element, "id")) ||
+    hasAuxiliaryLabel(attributeValue(element, "class"));
 }
 
-function findRepeatedTitleSummaryPairs(root) {
-  let best = { count: 0, coverage: 0 };
+function isDescendantOf(node, ancestor) {
+  for (let current = node; current; current = current.parentNode) {
+    if (current === ancestor) return true;
+  }
+  return false;
+}
+
+function createAuxiliarySkipper(root) {
+  const cache = new WeakMap();
+  function hasArticleContext(element) {
+    if (elementTag(root) === "ARTICLE") return true;
+    for (let current = element; current && current !== root; current = current.parentNode) {
+      if (elementTag(current) === "ARTICLE") return true;
+    }
+    return false;
+  }
+  function hasOutsideProse(element) {
+    let count = 0;
+    for (const paragraph of Array.from(root.querySelectorAll("p"))) {
+      if (isHidden(paragraph) || isDescendantOf(paragraph, element)) continue;
+      if (compactLength(textContentSafe(paragraph, { skipChrome: true })) < 20) continue;
+      count++;
+      if (count >= 2) return true;
+    }
+    return false;
+  }
+  return function shouldSkip(element) {
+    if (!isAuxiliarySection(element)) return false;
+    if (cache.has(element)) return cache.get(element);
+    const skip = hasArticleContext(element) || hasOutsideProse(element);
+    cache.set(element, skip);
+    return skip;
+  };
+}
+
+function analyzeTitleSummaryPairs(root) {
+  const shouldSkipAuxiliary = createAuxiliarySkipper(root);
+  let best = { count: 0, coverage: 0, paired: new Set() };
   function inspect(parent, depth) {
     if (!parent || depth > 8 || SKIP_TAGS.has(elementTag(parent)) ||
-        CHROME_TAGS.has(elementTag(parent)) || isHidden(parent) || isAuxiliarySection(parent)) return;
+        CHROME_TAGS.has(elementTag(parent)) || isHidden(parent)) return;
+    if (parent !== root && shouldSkipAuxiliary(parent)) return;
     const children = Array.from(parent.children ?? []).filter(element =>
       !SKIP_TAGS.has(elementTag(element)) && !CHROME_TAGS.has(elementTag(element)) &&
-      !isHidden(element) && !isAuxiliarySection(element));
-    let pairs = 0;
+      !isHidden(element) && !shouldSkipAuxiliary(element));
+    const pairs = [];
     for (let index = 0; index < children.length; index++) {
       const child = children[index];
       if (linkCountOf(child) !== 1) continue;
@@ -352,20 +401,44 @@ function findRepeatedTitleSummaryPairs(root) {
       if (!next || linkCountOf(next) !== 0) continue;
       const nextLen = compactLength(textContentSafe(next, { skipChrome: true }));
       if (nextLen < 8 || nextLen > 600) continue;
-      pairs++;
+      pairs.push([child, next]);
     }
-    if (pairs >= 2) {
+    if (pairs.length >= 2) {
       const contentChildren = children.filter(child =>
         compactLength(textContentSafe(child, { skipChrome: true })) > 0).length;
-      const coverage = contentChildren > 0 ? Math.min(1, (pairs * 2) / contentChildren) : 0;
-      if (pairs > best.count || (pairs === best.count && coverage > best.coverage)) {
-        best = { count: pairs, coverage };
+      const coverage = contentChildren > 0 ? Math.min(1, (pairs.length * 2) / contentChildren) : 0;
+      if (pairs.length > best.count || (pairs.length === best.count && coverage > best.coverage)) {
+        const paired = new Set();
+        for (const [title, summary] of pairs) {
+          paired.add(title);
+          paired.add(summary);
+        }
+        best = { count: pairs.length, coverage, paired };
       }
     }
     for (const child of children) inspect(child, depth + 1);
   }
   inspect(root, 0);
   return best;
+}
+
+function countPrimaryProseParagraphs(root, pairedElements) {
+  let count = 0;
+  function walk(node) {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      const tag = elementTag(node);
+      if (SKIP_TAGS.has(tag) || CHROME_TAGS.has(tag) || isHidden(node) || isAuxiliarySection(node)) return;
+      if (pairedElements?.has(node)) return;
+      if (tag === "P") {
+        if (compactLength(textContentSafe(node, { skipChrome: true })) >= 20) count++;
+        return;
+      }
+    }
+    for (const child of Array.from(node.childNodes ?? [])) walk(child);
+  }
+  walk(root);
+  return count;
 }
 
 function resolveUrlPath(urlString) {
@@ -425,7 +498,9 @@ export function inspectPageSignals(document, url) {
   const rawStats = collectLinkStats(body);
   const interactive = countInteractiveControls(contentRoot);
   const repeatedGroupCount = findRepeatedGroupCount(contentRoot);
-  const repeatedPairs = findRepeatedTitleSummaryPairs(contentRoot);
+  const pairAnalysis = analyzeTitleSummaryPairs(contentRoot);
+  const repeatedPairs = { count: pairAnalysis.count, coverage: pairAnalysis.coverage };
+  const primaryParagraphCount = countPrimaryProseParagraphs(contentRoot, pairAnalysis.paired);
   const jsonLd = metadata.jsonLdTypes;
   const jsonLdArticle = jsonLd.some(type => [
     "article", "blogposting", "techarticle", "newsarticle", "scholarlyarticle", "report", "howto", "recipe"
@@ -454,6 +529,7 @@ export function inspectPageSignals(document, url) {
     interactive,
     repeatedGroupCount,
     repeatedPairs,
+    primaryParagraphCount,
     jsonLdArticle,
     jsonLdCollection,
     hasCode,
@@ -496,9 +572,11 @@ export function decidePageKind(signals, { extracted = null, extractionError = nu
     stats.imageCount === 0 && stats.codeBlockCount >= 1 && stats.totalChars <= 800;
   const cardCollectionEntry = repeated >= 4 && !metadata.author && !metadata.publishedAt &&
     !signals.jsonLdArticle && metadata.ogType !== "article" && signals.articleElementCount !== 1;
+  const primaryParagraphCount = Number.isInteger(signals.primaryParagraphCount)
+    ? signals.primaryParagraphCount : stats.paragraphCount;
   const hasArticleIdentity = signals.jsonLdArticle || metadata.ogType === "article" ||
-    (Boolean(metadata.author) && Boolean(metadata.publishedAt) && stats.paragraphCount >= 2) ||
-    (signals.articleElementCount === 1 && stats.paragraphCount >= 2);
+    (signals.articleElementCount === 1 && primaryParagraphCount >= 1) ||
+    primaryParagraphCount >= 2;
   const repeatedPairEntry = repeatedPairs.count >= 4 && repeatedPairs.coverage >= 0.5 &&
     !hasArticleIdentity && stats.codeBlockCount === 0;
   if (strongEntryByLinks || toolEntry || homepageEntry || projectEntry || cardCollectionEntry || repeatedPairEntry) {

@@ -125,14 +125,21 @@ const TOOL_HTML = `<!doctype html><html><head><title>JSON 格式化工具</title
 const AMBIGUOUS_HTML = `<!doctype html><html><head><title>页面说明</title></head><body><main><h1>页面说明</h1><p>这是一段足够长的页面说明文字，用于验证信息不足时暂不确定页面性质，不会自动存成文章或书签。</p><p>第二段继续补充说明，但整体没有足够信号判断这是单篇文章还是其他页面。</p></main></body></html>`;
 const PAIR_DIRECTORY_HTML = `<!doctype html><html><head><title>更新列表 - 合成站</title><meta name="description" content="全部更新"></head><body><header><nav><a href="/">首页</a></nav></header><main><div class="entries">${Array.from({ length: 6 }, (_, i) => `<p class="entry-title"><a href="/updates/item-${i}">第 ${i + 1} 篇更新标题</a>，<span class="date">2025-06-0${i + 1}</span><br><span class="byline">合成作者</span></p>\n<p class="entry-summary">这是第 ${i + 1} 篇更新的简短摘要，说明文章主题和主要内容。</p>`).join('')}</div></main></body></html>`;
 
-function relatedEssayHtml({ extra = '', head = '', author = true } = {}) {
+function relatedEssayHtml({ extra = '', head = '', author = true, auxTag = 'section', auxAttrs = 'class="related"' } = {}) {
   return `<!doctype html><html><head><title>关于写作的思考</title>${head}${author ? '<meta name="author" content="合成作者"><meta property="article:published_time" content="2025-07-01T08:00:00Z">' : ''}</head><body><main><article><h1>关于写作的思考</h1>
 <p>第一段正文，说明写长文的经验和观察，内容足够长用于通过正文抽取阈值并继续补充内容。</p>
 <p>第二段正文，继续讨论如何整理材料与取舍证据，确保这是一篇可以独立阅读的文章。</p>
 <p>第三段正文，补充结尾和建议，内容足够长用于通过正文长度检查。</p>
 <p>第四段正文，继续说明写作练习的方法，保证正文连续性和独立阅读体验。</p>
-${extra}<section class="related"><h2>相关阅读</h2>${Array.from({ length: 4 }, (_, i) => `<h3><a href="/related/${i}">相关文章 ${i}</a></h3><p>这是第 ${i} 篇相关文章的摘要说明，介绍主题内容与阅读要点，长度足够。</p>`).join('')}</section>
+${extra}<${auxTag} ${auxAttrs}><h2>相关阅读</h2>${Array.from({ length: 4 }, (_, i) => `<h3><a href="/related/${i}">相关文章 ${i}</a></h3><p>这是第 ${i} 篇相关文章的摘要说明，介绍主题内容与阅读要点，长度足够。</p>`).join('')}</${auxTag}>
 </article></main></body></html>`;
+}
+
+function updatesDirectoryHtml({ wrapper = '', head = '', cardTime = false } = {}) {
+  const pairs = Array.from({ length: 6 }, (_, i) =>
+    `<h3><a href="/u/${i}">更新条目 ${i}</a></h3><p>${cardTime ? '<time datetime="2025-07-01">2025-07-01</time> ' : ''}这是第 ${i} 条更新的摘要说明，介绍本次发布的内容与改进细节，长度足够。</p>`).join('');
+  const list = wrapper ? `<${wrapper}>${pairs}</${wrapper.split(' ')[0]}>` : pairs;
+  return `<!doctype html><html><head>${head || '<title>更新记录 - 合成站</title><meta name="description" content="全部更新记录">'}</head><body><main><h1>全部更新</h1>${list}</main></body></html>`;
 }
 
 function createTransport(routes, { delayMs = 0 } = {}) {
@@ -919,6 +926,11 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
     '/posts/essay-related-code': { body: Buffer.from(relatedEssayHtml({ extra: '<pre><code>const example = 1;</code></pre>' })) },
     '/posts/essay-related-og': { body: Buffer.from(relatedEssayHtml({ head: '<meta property="og:type" content="article">' })) },
     '/posts/essay-related-plain': { body: Buffer.from(relatedEssayHtml({ author: false })) },
+    '/posts/essay-recommended': { body: Buffer.from(relatedEssayHtml({ auxTag: 'div', auxAttrs: 'class="recommended-posts"' })) },
+    '/posts/essay-recommended-id': { body: Buffer.from(relatedEssayHtml({ auxTag: 'div', auxAttrs: 'id="recommended-posts"' })) },
+    '/updates-related-dir': { body: Buffer.from(updatesDirectoryHtml({ wrapper: 'section class="related"', head: '<title>相关阅读 - 合成站</title><meta name="description" content="相关文章目录">' })) },
+    '/updates-related-id-dir': { body: Buffer.from(updatesDirectoryHtml({ wrapper: 'section id="related-posts"', head: '<title>相关阅读 - 合成站</title><meta name="description" content="相关文章目录">' })) },
+    '/updates-author-time-dir': { body: Buffer.from(updatesDirectoryHtml({ head: '<title>更新记录 - 合成站</title><meta name="description" content="全部更新记录"><meta name="author" content="合成作者">', cardTime: true })) },
     '/unknown': { body: Buffer.from(AMBIGUOUS_HTML) },
     '/plain-post': { body: Buffer.from('<!doctype html><html><head><title>合成单篇</title></head><body><article><h1>合成单篇</h1><p>第一段合成正文，包含足够多的文字来通过正文抽取阈值，继续补充内容确保可以独立阅读。</p><p>第二段合成正文，用于核对本地副本正文在断开原站后仍然完整可读。</p></article></body></html>') }
   });
@@ -943,11 +955,20 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
   assert.equal(pairDirectory.description, '全部更新');
   assert.equal(pairDirectory.blocks, undefined);
   assert.equal(pairDirectory.images, undefined);
-  for (const route of ['/posts/essay-related', '/posts/essay-related-code', '/posts/essay-related-og', '/posts/essay-related-plain']) {
+  for (const route of [
+    '/posts/essay-related', '/posts/essay-related-code', '/posts/essay-related-og',
+    '/posts/essay-related-plain', '/posts/essay-recommended', '/posts/essay-recommended-id'
+  ]) {
     const essay = await fetchArticlePage('https://site.qatopic.dev' + route, opts);
     assert.equal(essay.kind, 'article', route);
     assert.ok(essay.blocks.some(block => block.type === 'paragraph' && block.text.includes('第一段正文')), route);
     assert.equal(essay.blocks.some(block => block.type === 'heading' && block.text === '相关文章 0'), false, route);
+  }
+  for (const route of ['/updates-related-dir', '/updates-related-id-dir', '/updates-author-time-dir']) {
+    const listPage = await fetchArticlePage('https://site.qatopic.dev' + route, opts);
+    assert.equal(listPage.kind, 'bookmark', route);
+    assert.equal(listPage.blocks, undefined, route);
+    assert.equal(listPage.images, undefined, route);
   }
 
   const article = await fetchArticlePage('https://tutorial.qatopic.dev/learn/thinking-in-react?token=secret#frag', opts);
@@ -989,7 +1010,7 @@ test('页面分类：首页、长目录和工具入口为书签，og:type=websit
   assert.equal(unknown.reasonCode, 'classification_insufficient');
   const plain = await fetchArticlePage('https://blog.qatopic.dev/plain-post', opts);
   assert.equal(plain.kind, 'article');
-  assert.equal(transport.requests.length, 11);
+  assert.equal(transport.requests.length, 16);
 
   const extracted = extractArticle(
     '<!doctype html><html><body><article><h1>代码结构</h1>' +

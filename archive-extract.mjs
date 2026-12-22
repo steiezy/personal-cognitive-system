@@ -1,6 +1,8 @@
 import { parseHTML } from "linkedom";
 import { Readability } from "@mozilla/readability";
-import { attributeValue, extractPageMetadata, hasPasswordInput, normalizeText } from "./archive-classify.mjs";
+import {
+  attributeValue, extractPageMetadata, hasPasswordInput, isAuxiliarySection, normalizeText
+} from "./archive-classify.mjs";
 
 export class ExtractError extends Error {
   constructor(code) {
@@ -256,10 +258,19 @@ function normalizePreBlocks(document) {
   }
 }
 
+function removeAuxiliarySections(document) {
+  const candidates = Array.from(document.querySelectorAll("aside, [class], [id], [role]"));
+  for (const element of candidates) {
+    if (!element.parentNode || !isAuxiliarySection(element)) continue;
+    element.remove();
+  }
+}
+
 export function extractArticle(html, { url, limits }) {
   const sourceDocument = parseHTML(String(html ?? "")).document;
   if (hasPasswordInput(sourceDocument)) throw new ExtractError("login_required");
   const rawMetadata = extractPageMetadata(sourceDocument);
+  removeAuxiliarySections(sourceDocument);
   normalizePreBlocks(sourceDocument);
   const reader = new Readability(sourceDocument, { charThreshold: 20, keepClasses: false });
   let parsed;
