@@ -322,13 +322,26 @@ function linkCountOf(element) {
   }).length;
 }
 
+const AUXILIARY_SECTION_PATTERN = /(?:^|[\s_-])(?:related|recommend(?:ed|ation)?|more-articles|read-more|suggest(?:ed|ion)?|similar|share|comments?|sidebar)(?:$|[\s_-])/iu;
+
+function isAuxiliarySection(element) {
+  const tag = elementTag(element);
+  if (tag === "ASIDE") return true;
+  const role = String(attributeValue(element, "role") ?? "").trim().toLowerCase();
+  if (role === "complementary" || role === "navigation") return true;
+  const id = String(attributeValue(element, "id") ?? "");
+  const classes = String(attributeValue(element, "class") ?? "");
+  return AUXILIARY_SECTION_PATTERN.test(id) || AUXILIARY_SECTION_PATTERN.test(classes);
+}
+
 function findRepeatedTitleSummaryPairs(root) {
   let best = { count: 0, coverage: 0 };
   function inspect(parent, depth) {
     if (!parent || depth > 8 || SKIP_TAGS.has(elementTag(parent)) ||
-        CHROME_TAGS.has(elementTag(parent)) || isHidden(parent)) return;
+        CHROME_TAGS.has(elementTag(parent)) || isHidden(parent) || isAuxiliarySection(parent)) return;
     const children = Array.from(parent.children ?? []).filter(element =>
-      !SKIP_TAGS.has(elementTag(element)) && !CHROME_TAGS.has(elementTag(element)) && !isHidden(element));
+      !SKIP_TAGS.has(elementTag(element)) && !CHROME_TAGS.has(elementTag(element)) &&
+      !isHidden(element) && !isAuxiliarySection(element));
     let pairs = 0;
     for (let index = 0; index < children.length; index++) {
       const child = children[index];
@@ -483,8 +496,11 @@ export function decidePageKind(signals, { extracted = null, extractionError = nu
     stats.imageCount === 0 && stats.codeBlockCount >= 1 && stats.totalChars <= 800;
   const cardCollectionEntry = repeated >= 4 && !metadata.author && !metadata.publishedAt &&
     !signals.jsonLdArticle && metadata.ogType !== "article" && signals.articleElementCount !== 1;
+  const hasArticleIdentity = signals.jsonLdArticle || metadata.ogType === "article" ||
+    (Boolean(metadata.author) && Boolean(metadata.publishedAt) && stats.paragraphCount >= 2) ||
+    (signals.articleElementCount === 1 && stats.paragraphCount >= 2);
   const repeatedPairEntry = repeatedPairs.count >= 4 && repeatedPairs.coverage >= 0.5 &&
-    !signals.jsonLdArticle && metadata.ogType !== "article" && stats.codeBlockCount === 0;
+    !hasArticleIdentity && stats.codeBlockCount === 0;
   if (strongEntryByLinks || toolEntry || homepageEntry || projectEntry || cardCollectionEntry || repeatedPairEntry) {
     return { kind: "bookmark" };
   }
