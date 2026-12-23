@@ -326,7 +326,7 @@ export async function openArchiveStore(vaultRoot) {
     recordIntents({ scope, messageId, revision, createdAt, now, intents }) {
       return transaction(() => {
         const existing = get("SELECT scope FROM archive_messages WHERE message_id=?", messageId);
-        if (existing && existing.scope !== scope) return { ok: false, ownerConflict: true, created: 0 };
+        if (existing && existing.scope !== scope) return { ok: false, ownerConflict: true, created: 0, createdIds: [] };
         if (existing) {
           run("UPDATE archive_messages SET revision=? WHERE message_id=?", revision, messageId);
         } else {
@@ -336,17 +336,22 @@ export async function openArchiveStore(vaultRoot) {
           );
         }
         let created = 0;
+        const createdIds = [];
         for (const intent of intents) {
+          const id = randomUUID();
           const result = run(
             "INSERT OR IGNORE INTO archive_jobs " +
             "(id, scope, message_id, revision, link_index, job_kind, url, display_url, url_hash, state, attempt, created_at, updated_at) " +
             "VALUES (?,?,?,?,?,?,?,?,?,'pending',1,?,?)",
-            randomUUID(), scope, messageId, revision, intent.linkIndex, intent.jobKind,
+            id, scope, messageId, revision, intent.linkIndex, intent.jobKind,
             intent.url, intent.displayUrl, urlHash(intent.url), now, now
           );
-          if (Number(result.changes) > 0) created++;
+          if (Number(result.changes) > 0) {
+            created++;
+            createdIds.push(id);
+          }
         }
-        return { ok: true, created };
+        return { ok: true, created, createdIds };
       });
     },
 
@@ -495,13 +500,34 @@ export async function openArchiveStore(vaultRoot) {
       });
     },
 
-    claimNextJob(now) {
+    claimNextJob(now, excludeIds = []) {
       return transaction(() => {
-        const job = get("SELECT * FROM archive_jobs WHERE state='pending' ORDER BY created_at, rowid LIMIT 1");
+        const excluded = Array.isArray(excludeIds) ? excludeIds.filter(id => typeof id === "string" && id) : [];
+        const filter = excluded.length
+          ? " AND id NOT IN (" + excluded.map(() => "?").join(",") + ")"
+          : "";
+        const job = get(
+          "SELECT * FROM archive_jobs WHERE state='pending'" + filter + " ORDER BY created_at, rowid LIMIT 1",
+          ...excluded
+        );
         if (!job) return null;
         const result = run(
           "UPDATE archive_jobs SET state='running', started_at=?, updated_at=? WHERE id=? AND state='pending'",
           now, now, job.id
+        );
+        if (Number(result.changes) !== 1) return null;
+        return { ...job, state: "running", started_at: now, updated_at: now };
+      });
+    },
+
+    claimJobById(id, now) {
+      if (typeof id !== "string" || !UUID_TEXT.test(id)) return null;
+      return transaction(() => {
+        const job = get("SELECT * FROM archive_jobs WHERE id=? AND state='pending'", id);
+        if (!job) return null;
+        const result = run(
+          "UPDATE archive_jobs SET state='running', started_at=?, updated_at=? WHERE id=? AND state='pending'",
+          now, now, id
         );
         if (Number(result.changes) !== 1) return null;
         return { ...job, state: "running", started_at: now, updated_at: now };

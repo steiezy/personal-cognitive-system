@@ -15,10 +15,11 @@ import { extractArticle } from '../archive-extract.mjs';
 import { ARCHIVE_LIMITS, fetchArticlePage, fetchImageResource, fetchPublicResource } from '../archive-fetch.mjs';
 import { extractMessageLinks } from '../archive-links.mjs';
 import { displayUrl, isPublicAddress, validateUrlSyntax } from '../archive-policy.mjs';
-import { openArchive } from '../archive.mjs';
+import { openArchive, videoStorageBudget } from '../archive.mjs';
 import { openArchiveStore } from '../archive-store.mjs';
 import { isIsoBmffMp4, parseVideoProbe, parseVideoProgress } from '../archive-video.mjs';
 import { createMockTransport } from './helpers/archive-qa-mock.mjs';
+import { createVideoTransport } from './helpers/archive-qa-video.mjs';
 import { openVault } from '../vault.mjs';
 import serviceEnvModule from './helpers/service-env.cjs';
 
@@ -1994,4 +1995,157 @@ test('归档调度：慢视频未完成时新消息与后续文章任务不被�
   const failed = await waitForLink(env, slowId, link => link.status === 'failed', 3000);
   assert.equal(failed.links[0].errorCode, 'unsupported_format');
   await archive.close();
+});
+
+function fakeMp4Bytes(tag, size = 4096) {
+  const body = Buffer.alloc(Math.max(64, size), (tag.codePointAt(0) ?? 65) & 0xff);
+  const head = Buffer.alloc(24);
+  head.writeUInt32BE(20, 0);
+  head.write('ftyp', 4, 'latin1');
+  head.write('isom', 8, 'latin1');
+  head.writeUInt32BE(512, 12);
+  head.write('isommp42', 16, 'latin1');
+  head.copy(body, 0);
+  return body;
+}
+
+test('归档调度：多条慢视频占满视频通道时文章仍能保存且不重复下载', async t => {
+  const vaultDir = await tempDir(t, 'shiji-archive-video-queue-');
+  const vault = await openVault(vaultDir);
+  const videos = ['Q', 'R', 'S'].map(tag => ({ tag, path: '/slow-' + tag + '.mp4', body: fakeMp4Bytes(tag, 4096) }));
+  let releaseGate;
+  const gate = new Promise(resolve => { releaseGate = resolve; });
+  const routes = new Map(videos.map(video => [video.path, {
+    status: 200,
+    headers: { 'content-type': 'video/mp4', 'content-length': String(video.body.length) },
+    body: video.body,
+    chunkSize: 512,
+    holdAfterBytes: 512,
+    holdGate: gate
+  }]));
+  routes.set('/plain', {
+    status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from(GO_HOME_HTML)
+  });
+  const transport = createVideoTransport(options => {
+    const pathname = new URL(options.path, 'https://' + options.hostname).pathname;
+    return routes.get(pathname) ?? { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: (url, options) => fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    fetchImage: (url, options) => fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    validateVideo: async () => ({
+      container: 'mp4', videoCodec: 'h264', audioCodec: 'aac', hasAudio: true,
+      width: 320, height: 240, durationMs: 3000, frameCount: 30
+    })
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const videoMsg = crypto.randomUUID();
+    const posted = await sendMessage(env, {
+      id: videoMsg, text: '慢视频 ' + videos.map(video => 'https://media.qatopic.dev' + video.path).join(' ')
+    });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    assert.equal(posted.body.archive.queued, 3);
+    await waitForLink(env, videoMsg, link => link.status === 'running');
+    const heldDeadline = Date.now() + 3000;
+    while (Date.now() < heldDeadline) {
+      const held = transport.responses.filter(response =>
+        response.qaState.bytesSent >= 512 && !response.qaState.completed && !response.qaState.aborted).length;
+      if (held === 3) break;
+      await sleep(10);
+    }
+    assert.equal(transport.responses.filter(response => !response.qaState.completed && !response.qaState.aborted).length, 3);
+    const articleMsg = crypto.randomUUID();
+    const articlePosted = await sendMessage(env, { id: articleMsg, text: '慢视频旁边继续发文章 https://blog.qatopic.dev/plain' });
+    assert.equal(articlePosted.status, 201, JSON.stringify(articlePosted.body));
+    const articleSaved = await waitForLink(env, articleMsg, link => link.status === 'bookmark', 2500);
+    assert.equal(articleSaved.links[0].status, 'bookmark');
+    assert.equal(transport.requests.filter(request => request.path === '/plain').length, 1);
+    const stillRunning = await api(env, `/api/messages/${videoMsg}/activity`);
+    assert.ok(stillRunning.body.links.every(link => link.status === 'running' || link.status === 'pending'));
+    releaseGate();
+    const saved = await waitForLink(env, videoMsg, link => link.status === 'saved', 8000);
+    assert.equal(new Set(saved.links.map(link => link.snapshotId)).size, 3);
+    for (const video of videos) {
+      assert.equal(transport.requests.filter(request => request.path === video.path).length, 1);
+    }
+    assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+  } finally {
+    releaseGate();
+    await archive.close();
+  }
+});
+
+test('视频存储预算：未知长度流式写入不侵占磁盘预留空间并可重试', async t => {
+  const minFree = 64 * 1024 * 1024;
+  const maxArchive = 1024 * 1024 * 1024;
+  assert.deepEqual(
+    videoStorageBudget({ freeBytes: minFree + 1024, usageBytes: 0, minFreeBytes: minFree, maxArchiveBytes: maxArchive, declaredBytes: 0 }),
+    { freeSlack: 1024, archiveSlack: maxArchive, required: 0 }
+  );
+  assert.equal(
+    videoStorageBudget({ freeBytes: minFree + 1024, usageBytes: 0, minFreeBytes: minFree, maxArchiveBytes: maxArchive, declaredBytes: 16671 }),
+    null
+  );
+  assert.equal(
+    videoStorageBudget({ freeBytes: minFree, usageBytes: 0, minFreeBytes: minFree, maxArchiveBytes: maxArchive, declaredBytes: 0 }),
+    null
+  );
+  assert.equal(
+    videoStorageBudget({ freeBytes: minFree + 1024, usageBytes: 0, minFreeBytes: minFree, maxArchiveBytes: maxArchive, declaredBytes: 1024 }).freeSlack,
+    1024
+  );
+  assert.equal(
+    videoStorageBudget({ freeBytes: null, usageBytes: 20, minFreeBytes: minFree, maxArchiveBytes: 100, declaredBytes: 0 }).archiveSlack,
+    80
+  );
+  const body = fakeMp4Bytes('D', 16671);
+  for (const withLength of [true, false]) {
+    const headers = { 'content-type': 'video/mp4' };
+    if (withLength) headers['content-length'] = String(body.length);
+    const transport = createVideoTransport(options => {
+      const pathname = new URL(options.path, 'https://' + options.hostname).pathname;
+      if (pathname !== '/disk.mp4') return { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+      return { status: 200, headers, body, chunkSize: 512 };
+    });
+    const dir = await tempDir(t, withLength ? 'shiji-archive-disk-declared-' : 'shiji-archive-disk-unknown-');
+    const vault = await openVault(dir);
+    let free = minFree + 1024;
+    const archive = await openArchive({
+      vault,
+      vaultRoot: vault.rootPath(),
+      freeDiskBytes: async () => free,
+      fetchArticle: (url, options) => fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request }),
+      fetchImage: (url, options) => fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request }),
+      validateVideo: async () => ({
+        container: 'mp4', videoCodec: 'h264', audioCodec: 'aac', hasAudio: true,
+        width: 320, height: 240, durationMs: 3000, frameCount: 30
+      })
+    });
+    try {
+      const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+      const id = crypto.randomUUID();
+      const posted = await sendMessage(env, { id, text: '磁盘预留 https://media.qatopic.dev/disk.mp4' });
+      assert.equal(posted.status, 201, JSON.stringify(posted.body));
+      const failed = await waitForLink(env, id, link => link.status === 'failed', 5000);
+      assert.equal(failed.links[0].errorCode, 'storage_full');
+      assert.equal(failed.links[0].canRetry, true);
+      assert.deepEqual(await readdir(path.join(dir, 'archives', 'staging')), []);
+      assert.deepEqual(await readdir(path.join(dir, 'archives', 'snapshots')), []);
+      free = 512 * 1024 * 1024;
+      const retried = await api(env, `/api/messages/${id}/archive/retry`, {
+        method: 'POST', json: { revision: failed.revision, linkIndex: 0 }
+      });
+      assert.equal(retried.status, 200, JSON.stringify(retried.body));
+      const saved = await waitForLink(env, id, link => link.status === 'saved', 5000);
+      assert.equal(saved.links[0].kind, 'video');
+      assert.deepEqual(await readdir(path.join(dir, 'archives', 'staging')), []);
+      const snapshot = await api(env, '/api/archives/' + saved.links[0].snapshotId);
+      assert.equal(snapshot.body.video.size, body.length);
+    } finally {
+      await archive.close();
+    }
+  }
 });
