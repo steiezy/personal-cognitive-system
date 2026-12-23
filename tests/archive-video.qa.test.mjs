@@ -1138,24 +1138,34 @@ test("R72/R75/R83 同条两路慢视频暂存校验串行、重复提交与发�
   await waitFor(first.env, id, links =>
     links[0].status === "running" && links[1].status === "running");
   await waitCondition(async () => (await stageEntries(dir)).length === 1, { message: "one video staging dir" });
+  await waitCondition(async () =>
+    transport.requests.filter(options => options.path === "/slow-a.mp4").length === 1 &&
+    transport.requests.filter(options => options.path === "/slow-b.mp4").length === 1 &&
+    transport.responses.length === 2,
+  { message: "both videos recognized once" });
   await sleep(120);
   assert.equal(baseValidate.calls.length, 0, "两路视频均未取完数据前不得开始校验");
   assert.equal((await stageEntries(dir)).length, 1, "同时只能存在一个视频暂存目录");
   assert.equal(transport.requests.filter(options => options.path === "/slow-a.mp4").length, 1);
   assert.equal(transport.requests.filter(options => options.path === "/slow-b.mp4").length, 1);
+  assert.equal(transport.responses.filter(response => response.qaState.aborted).length, 1,
+    "排队的第二路视频在有限识别后应关闭响应，不占用连接");
 
   release1();
   const saved = await waitFor(first.env, id, links =>
     links[0].status === "saved" && links[1].status === "saved");
   assert.equal(maxActiveValidations, 1, "视频校验并发不得超过 1");
-  assert.equal(baseValidate.calls.length, 2);
+  assert.equal(baseValidate.calls.length, 2, "两个视频各完整下载并校验一次");
   assert.equal(saved.links[0].kind, "video");
   assert.equal(saved.links[1].kind, "video");
   assert.equal(saved.links[0].video.width, 320);
   assert.equal(saved.links[1].video.width, 160);
   assert.deepEqual(await stageEntries(dir), []);
-  assert.equal(transport.requests.filter(options => options.path === "/slow-a.mp4").length, 1);
-  assert.equal(transport.requests.filter(options => options.path === "/slow-b.mp4").length, 1);
+  // 双队列语义：一条视频空闲复用响应 1 次，另一条排队后为有限识别 1 次 + 正式取回 1 次（HTTP 合计 3 次，完整下载各 1 次）。
+  const finalSlowCounts = ["/slow-a.mp4", "/slow-b.mp4"].map(pathname =>
+    transport.requests.filter(options => options.path === pathname).length).sort((left, right) => left - right);
+  assert.deepEqual(finalSlowCounts, [1, 2]);
+  const requestsAfterVideos = transport.requests.length;
   const snapA = saved.links[0].snapshotId;
   const snapB = saved.links[1].snapshotId;
   assert.notEqual(snapA, snapB);
@@ -1165,8 +1175,7 @@ test("R72/R75/R83 同条两路慢视频暂存校验串行、重复提交与发�
   const replay = await sendMessage(first.env, { id, text });
   assert.equal(replay.status, 200);
   await sleep(80);
-  assert.equal(transport.requests.filter(options => options.path === "/slow-a.mp4").length, 1, "发布后重复提交不重新下载");
-  assert.equal(transport.requests.filter(options => options.path === "/slow-b.mp4").length, 1);
+  assert.equal(transport.requests.length, requestsAfterVideos, "发布后重复提交不重新识别或下载");
 
   await first.archive.close();
   const requestsBeforeRestart = transport.requests.length;
@@ -1815,10 +1824,13 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
     "/a.mp4": videoSpec(videoA),
     "/b.mp4": () => {
       bCalls++;
-      if (bCalls === 1) {
+      // 双队列：第 1 次为排队视频的有限识别（稍延迟确保视频队列已被其他视频占用，识别成功即关闭）；
+      // 第 2 次为首次正式取回（长度不符失败）；第 3 次为重试的识别（503 失败）；第 4 次为重试空闲复用成功。
+      if (bCalls === 1) return { ...videoSpec(videoB), delayMs: 20 };
+      if (bCalls === 2) {
         return videoSpec(videoB, { headers: { "content-length": String(videoB.body.length + 64) } });
       }
-      if (bCalls === 2) {
+      if (bCalls === 3) {
         return { status: 503, headers: { "content-type": "text/plain" }, body: Buffer.from("unavailable") };
       }
       return videoSpec(videoB);
@@ -1852,7 +1864,20 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
   assert.equal(articleSaved.status, "saved");
   assert.equal(articleHref, undefined);
   const countPath = pathname => transport.requests.filter(options => options.path === pathname).length;
-  assert.deepEqual([countPath("/a.mp4"), countPath("/b.mp4"), countPath("/c.mp4"), countPath("/saved")], [1, 1, 1, 1]);
+  // 双队列识别/取回分开计数：A/C 三路视频中一条空闲复用 1 次、一条排队识别+取回 2 次；B 为识别 1 次 + 正式取回 1 次；文章与配图各完整处理 1 次。
+  const initialCounts = {
+    a: countPath("/a.mp4"), b: countPath("/b.mp4"), c: countPath("/c.mp4"),
+    saved: countPath("/saved"), image: countPath("/img/real.png")
+  };
+  assert.equal(initialCounts.b, 2, "B 排队视频：有限识别 1 次 + 正式取回 1 次");
+  assert.equal(initialCounts.saved, 1, "空闲文章响应复用 1 次");
+  assert.equal(initialCounts.image, 1, "文章配图只取一次");
+  assert.ok(initialCounts.a >= 1 && initialCounts.a <= 2 && initialCounts.c >= 1 && initialCounts.c <= 2);
+  assert.equal(initialCounts.a + initialCounts.c, 3, "A/C 两条视频：一条空闲复用 1 次 + 一条排队识别/取回 2 次");
+  const otherCounts = () => ({
+    a: countPath("/a.mp4"), c: countPath("/c.mp4"), saved: countPath("/saved"), image: countPath("/img/real.png")
+  });
+  const baselineCounts = otherCounts();
 
   // 第一次单条重试（失败）：只抓 B，其他链接快照不变且仍可读取。
   const retry1 = await apiJson(env, `/api/messages/${id}/archive/retry`, {
@@ -1868,7 +1893,8 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
   assert.equal(state.links[0].snapshotId, aSnap);
   assert.equal(state.links[2].snapshotId, cSnap);
   assert.equal(state.links[3].snapshotId, articleSnap);
-  assert.deepEqual([countPath("/a.mp4"), countPath("/b.mp4"), countPath("/c.mp4"), countPath("/saved")], [1, 2, 1, 1]);
+  assert.equal(countPath("/b.mp4"), 3, "失败重试仅新增 B 的一次识别请求（503），不重新取回完整文件");
+  assert.deepEqual(otherCounts(), baselineCounts, "其他链接计数与快照不变");
   const aStill = await apiRaw(env, "/api/archives/" + aSnap + "/video");
   assert.equal(aStill.status, 200);
   assert.deepEqual(aStill.body, videoA.body);
@@ -1901,8 +1927,8 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
     assert.equal(noop.body.links[1].status, "failed");
   }
   await sleep(60);
-  assert.deepEqual([countPath("/a.mp4"), countPath("/b.mp4"), countPath("/c.mp4"), countPath("/saved")], [1, 2, 1, 1],
-    "非法重试或对已保存链接操作不得触发抓取");
+  assert.equal(countPath("/b.mp4"), 3);
+  assert.deepEqual(otherCounts(), baselineCounts, "非法重试或对已保存链接操作不得触发抓取");
 
   // 第二次单条重试（成功）：只抓 B，生成新快照；A/C/文章快照 ID 不变。
   const retry2 = await apiJson(env, `/api/messages/${id}/archive/retry`, {
@@ -1918,7 +1944,8 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
   assert.equal(state.links[0].snapshotId, aSnap);
   assert.equal(state.links[2].snapshotId, cSnap);
   assert.equal(state.links[3].snapshotId, articleSnap);
-  assert.deepEqual([countPath("/a.mp4"), countPath("/b.mp4"), countPath("/c.mp4"), countPath("/saved")], [1, 3, 1, 1]);
+  assert.equal(countPath("/b.mp4"), 4, "成功重试：空闲视频队列复用识别响应 1 次完成（总 4 次：识别1+取回1+失败识别1+成功识别1）");
+  assert.deepEqual(otherCounts(), baselineCounts, "A/C/文章/配图未被重抓");
   const bNew = await apiRaw(env, "/api/archives/" + state.links[1].snapshotId + "/video");
   assert.equal(bNew.status, 200);
   assert.deepEqual(bNew.body, videoB.body);
@@ -1928,7 +1955,8 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
   });
   assert.equal(noopRetry.status, 200);
   await sleep(60);
-  assert.deepEqual([countPath("/a.mp4"), countPath("/b.mp4"), countPath("/c.mp4"), countPath("/saved")], [1, 3, 1, 1]);
+  assert.equal(countPath("/b.mp4"), 4);
+  assert.deepEqual(otherCounts(), baselineCounts);
   assert.deepEqual(await stageEntries(dir), []);
   await archive.close();
 });
@@ -2371,8 +2399,8 @@ test("R76/R80 备份复制到新目录断源可读视频范围与首包图文；
 // ---------------------------------------------------------------------------
 // PR #20 复核修复 1 / R72、R83：慢视频队列不挤占文章，等待连接有界，取消/超时/重启恢复
 // ---------------------------------------------------------------------------
-test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等待连接有界、积压不重复下载，关闭与超时可恢复", async t => {
-  // 1) 同条 3 条慢视频（1 活动 + 2 等待）暂停时，单发文章保存成功；放行后各视频只请求/发布一次。
+test("R72/R83 PR20 双队列回归：三条/五条慢视频排队时文章保存，单活动连接、有限识别+正式取回、关闭与超时恢复", async t => {
+  // 1) 同条 3 条慢视频：仅活动视频保留 1 条连接，其余排队视频识别后关闭响应；单发文章在视频仍暂停时保存。
   {
     const videos = [
       syntheticVideo("Q", { size: 2048 }),
@@ -2382,12 +2410,10 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
     let release;
     const gate = new Promise(resolve => { release = resolve; });
     let openVideos = 0;
-    let maxOpenVideos = 0;
     const guarded = video => {
       const spec = videoSpec(video, { chunkSize: 512, holdAfterBytes: 512, holdGate: gate });
       return () => {
         openVideos++;
-        maxOpenVideos = Math.max(maxOpenVideos, openVideos);
         return {
           ...spec,
           onDone: () => { openVideos--; },
@@ -2402,7 +2428,7 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
       "/plain": htmlSpec(SAVED_HTML),
       "/img/real.png": PNG_SPEC
     });
-    const dir = await tempDir(t, "shiji-qa-r3-queue-3-");
+    const dir = await tempDir(t, "shiji-qa-r4-queue-3-");
     const baseValidate = makeFixtureValidator({ q: videos[0], r: videos[1], s: videos[2] });
     let activeValidations = 0;
     let maxActiveValidations = 0;
@@ -2422,13 +2448,20 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
     assert.equal(posted.status, 201, JSON.stringify(posted.body));
     assert.equal(posted.body.archive.queued, 3);
     await waitCondition(async () =>
-      transport.responses.filter(response => response.qaState.bytesSent >= 512).length === 3,
-    { message: "three slow videos first chunk" });
+      ["/q1.mp4", "/q2.mp4", "/q3.mp4"].every(pathname =>
+        transport.requests.filter(options => options.path === pathname).length === 1),
+    { message: "three slow videos recognized once" });
     await waitFor(opened.env, videoId, links =>
       links.length === 3 && links.every(link => link.status === "running"), { timeout: 3000 });
-    assert.equal(openVideos, 3, "默认应有 1 活动 + 2 等待共 3 条视频连接");
-    assert.equal((await stageEntries(dir)).length, 1, "只有活动视频写暂存，两条等待视频不落盘");
+    await waitCondition(async () => (await stageEntries(dir)).length === 1 && openVideos === 1,
+      { message: "single active video connection and staging" });
+    await sleep(100);
+    assert.equal(openVideos, 1, "默认仅 1 条活动视频保留连接；排队视频识别响应已关闭");
+    assert.equal(transport.responses.filter(response => response.qaState.aborted).length, 2,
+      "两条排队视频的有限识别响应应关闭，不挂在连接上");
+    assert.equal((await stageEntries(dir)).length, 1, "只有活动视频写暂存，排队视频不落盘");
     assert.equal((await snapshotEntries(dir)).length, 0);
+    assert.equal(baseValidate.calls.length, 0, "视频未放行前不得开始完整校验");
 
     const articleId = randomUUID();
     const articleStarted = Date.now();
@@ -2436,63 +2469,56 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
       id: articleId, text: "排队期间的文章 https://blog.qatopic.dev/plain"
     });
     assert.equal(articlePosted.status, 201, JSON.stringify(articlePosted.body));
-    assert.ok(Date.now() - articleStarted < 1500, "等待视频满时文章回执不应阻塞");
+    assert.ok(Date.now() - articleStarted < 1500, "排队视频不阻塞文章回执");
     const articleSaved = await waitFor(opened.env, articleId, links => links[0].status === "saved", { timeout: 3000 });
     assert.equal(articleSaved.links[0].title, "本地保存文章");
     const stillHeld = await activity(opened.env, videoId);
     assert.deepEqual(stillHeld.body.links.map(link => link.status), ["running", "running", "running"],
-      "文章保存时三条慢视频都必须仍处于 held/running");
+      "文章保存时三条慢视频仍处于运行/排队暂停状态");
     assert.equal((await snapshotEntries(dir)).length, 1, "视频放行前仅应有文章快照");
-    const articleMeta = await apiJson(opened.env, "/api/archives/" + articleSaved.links[0].snapshotId);
-    assert.equal(articleMeta.status, 200);
-    assert.ok(articleMeta.body.blocks.some(block => block.type === "paragraph"));
     const articleImage = await apiRaw(opened.env, "/api/archives/" + articleSaved.links[0].snapshotId + "/images/0");
     assert.equal(articleImage.status, 200);
     assert.deepEqual(articleImage.body, PNG);
+    for (const pathname of ["/q1.mp4", "/q2.mp4", "/q3.mp4"]) {
+      assert.equal(transport.requests.filter(options => options.path === pathname).length, 1,
+        pathname + " 等候期间不得发起正式取回或反复请求");
+    }
     assert.equal(transport.requests.filter(options => options.path === "/plain").length, 1);
 
     release();
     const saved = await waitFor(opened.env, videoId, links => links.every(link => link.status === "saved"), { timeout: 10000 });
-    assert.equal(maxOpenVideos, 3, "等待中的视频连接数不得超过 maxConcurrentJobs - maxConcurrentVideos");
     assert.equal(openVideos, 0, "全部视频完成后连接/响应应释放");
-    assert.equal(maxActiveValidations, 1, "视频校验并发仍为 1");
-    assert.equal(baseValidate.calls.length, 3);
+    assert.equal(maxActiveValidations, 1, "视频完整下载/校验并发仍为 1");
+    assert.equal(baseValidate.calls.length, 3, "每个视频完整下载并校验仅一次");
+    const counts = ["/q1.mp4", "/q2.mp4", "/q3.mp4"]
+      .map(pathname => transport.requests.filter(options => options.path === pathname).length)
+      .sort((left, right) => left - right);
+    assert.deepEqual(counts, [1, 2, 2], "一条空闲复用 1 次，两条排队为有限识别+正式取回各 2 次");
     const snapshotIds = saved.links.map(link => link.snapshotId);
     assert.equal(new Set(snapshotIds).size, 3);
     for (let index = 0; index < videos.length; index++) {
-      const pathname = `/q${index + 1}.mp4`;
-      assert.equal(transport.requests.filter(options => options.path === pathname).length, 1,
-        pathname + " 只应请求一次、只下载一次");
       assert.equal(saved.links[index].kind, "video");
       assert.equal(saved.links[index].video.size, videos[index].body.length);
-      const stored = await readFile(path.join(
+      assert.deepEqual(await readFile(path.join(
         dir, "archives", "snapshots", snapshotIds[index], videos[index].sha256 + ".mp4"
-      ));
-      assert.deepEqual(stored, videos[index].body, pathname + " 保存字节一致");
+      )), videos[index].body);
     }
     assert.equal((await snapshotEntries(dir)).length, 4);
     assert.deepEqual(await stageEntries(dir), []);
     await opened.archive.close();
   }
 
-  // 2) 同条 5 条慢视频：只允许活动 1 + 等待 2 条连接，积压 2 条保持 pending 且不发请求；
-  //    新入队视频在满额时被中止回 pending，不占连接，容量释放后各只发布一次。
+  // 2) 同条 5 条慢视频：仅 1 条活动连接，其余 4 条识别后排队关闭响应；释放后各完整下载/发布一次。
   {
     const videos = Array.from({ length: 5 }, (_, index) =>
       syntheticVideo(String.fromCharCode(84 + index), { size: 1536 + index * 256 }));
-    const fresh = syntheticVideo("Z", { size: 2304 });
     let release;
     const gate = new Promise(resolve => { release = resolve; });
     let openVideos = 0;
-    let maxOpenVideos = 0;
-    let maxOpenBeforeFresh = 0;
-    const guarded = (video, hold = true) => {
-      const spec = hold
-        ? videoSpec(video, { chunkSize: 512, holdAfterBytes: 512, holdGate: gate })
-        : videoSpec(video);
+    const guarded = video => {
+      const spec = videoSpec(video, { chunkSize: 512, holdAfterBytes: 512, holdGate: gate });
       return () => {
         openVideos++;
-        maxOpenVideos = Math.max(maxOpenVideos, openVideos);
         return {
           ...spec,
           onDone: () => { openVideos--; },
@@ -2502,12 +2528,9 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
     };
     const routes = {};
     videos.forEach((video, index) => { routes[`/b${index + 1}.mp4`] = guarded(video); });
-    routes["/fresh.mp4"] = guarded(fresh, false);
     const transport = transportRoutes(routes);
-    const dir = await tempDir(t, "shiji-qa-r3-queue-5-");
-    const baseValidate = makeFixtureValidator(
-      Object.fromEntries([...videos, fresh].map(video => [video.tag, video]))
-    );
+    const dir = await tempDir(t, "shiji-qa-r4-queue-5-");
+    const baseValidate = makeFixtureValidator(Object.fromEntries(videos.map(video => [video.tag, video])));
     const opened = await openVideoArchive(t, { dir, transport, validateVideo: baseValidate });
     const backlogId = randomUUID();
     const backlogText = "积压五视频 " + videos.map((_, index) =>
@@ -2516,65 +2539,46 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
     assert.equal(posted.status, 201, JSON.stringify(posted.body));
     assert.equal(posted.body.archive.queued, 5);
     await waitCondition(async () =>
-      transport.responses.filter(response => response.qaState.bytesSent >= 512).length === 3,
-    { message: "five-video backlog first three connections" });
+      videos.every((_, index) =>
+        transport.requests.filter(options => options.path === `/b${index + 1}.mp4`).length === 1) &&
+      transport.responses.length === 5,
+    { message: "five slow videos recognized once" });
     await waitFor(opened.env, backlogId, links =>
-      links[0].status === "running" && links[1].status === "running" && links[2].status === "running" &&
-      links[3].status === "pending" && links[4].status === "pending", { timeout: 3000 });
-    maxOpenBeforeFresh = maxOpenVideos;
-    assert.equal(maxOpenBeforeFresh, 3, "历史积压视频不占用连接，连接上限 1 活动 + 2 等待");
-    assert.equal(openVideos, 3);
+      links.length === 5 && links.every(link => link.status === "running"), { timeout: 3000 });
+    await waitCondition(async () => (await stageEntries(dir)).length === 1 && openVideos === 1,
+      { message: "five-video backlog single active connection" });
+    await sleep(100);
+    assert.equal(openVideos, 1, "五条积压仅保留 1 条活动视频连接");
+    assert.equal(transport.responses.filter(response => response.qaState.aborted).length, 4,
+      "四条排队视频的识别响应已关闭");
     assert.equal((await stageEntries(dir)).length, 1);
-    for (let index = 3; index < 5; index++) {
-      assert.equal(transport.requests.filter(options => options.path === `/b${index + 1}.mp4`).length, 0,
-        `积压视频 b${index + 1} 在容量释放前不得发起网络请求`);
-    }
-
-    const freshId = randomUUID();
-    await sendMessage(opened.env, { id: freshId, text: "满额新视频 https://media.qatopic.dev/fresh.mp4" });
-    await waitCondition(async () =>
-      transport.requests.filter(options => options.path === "/fresh.mp4").length === 1,
-    { message: "fresh video probe request" });
-    await waitCondition(() => {
-      const db = readDb(dir);
-      try {
-        const row = db.prepare("SELECT state, attempt, snapshot_id FROM archive_jobs WHERE message_id=?").get(freshId);
-        return row?.state === "pending" && row.attempt === 1 && row.snapshot_id === null;
-      } finally { db.close(); }
-    }, { message: "fresh video deferred back to pending" });
-    await sleep(80);
-    assert.equal(openVideos, 3, "满额新视频探测被中止后不得残留连接");
-    assert.equal((await stageEntries(dir)).length, 1, "满额新视频不得创建第二暂存目录");
     assert.equal((await snapshotEntries(dir)).length, 0);
-    assert.equal(transport.requests.filter(options => options.path === "/fresh.mp4").length, 1);
+    for (let index = 0; index < 5; index++) {
+      assert.equal(transport.requests.filter(options => options.path === `/b${index + 1}.mp4`).length, 1,
+        `积压视频 b${index + 1} 等候期间只允许 1 次有限识别请求`);
+    }
 
     release();
     const backlogSaved = await waitFor(opened.env, backlogId, links =>
       links.every(link => link.status === "saved"), { timeout: 12000 });
-    const freshSaved = await waitFor(opened.env, freshId, links => links[0].status === "saved", { timeout: 12000 });
+    assert.equal(baseValidate.calls.length, 5, "五个视频各完整下载并校验一次");
+    const finalCounts = videos.map((_, index) =>
+      transport.requests.filter(options => options.path === `/b${index + 1}.mp4`).length)
+      .sort((left, right) => left - right);
+    assert.deepEqual(finalCounts, [1, 2, 2, 2, 2], "一条空闲复用 1 次，四条排队识别+取回各 2 次");
     for (let index = 0; index < videos.length; index++) {
-      const pathname = `/b${index + 1}.mp4`;
-      assert.equal(transport.requests.filter(options => options.path === pathname).length, 1,
-        pathname + " 积压释放后只应请求/下载一次");
       assert.equal(backlogSaved.links[index].kind, "video");
       assert.deepEqual(await readFile(path.join(
         dir, "archives", "snapshots", backlogSaved.links[index].snapshotId, videos[index].sha256 + ".mp4"
       )), videos[index].body);
     }
-    assert.equal(freshSaved.links[0].kind, "video");
-    assert.equal(freshSaved.links[0].video.size, fresh.body.length);
-    assert.equal(transport.requests.filter(options => options.path === "/fresh.mp4").length, 2,
-      "满额新视频首次探测中止，容量释放后重新排队下载一次");
-    assert.deepEqual(await readFile(path.join(
-      dir, "archives", "snapshots", freshSaved.links[0].snapshotId, fresh.sha256 + ".mp4"
-    )), fresh.body);
-    assert.equal((await snapshotEntries(dir)).length, 6);
+    assert.equal((await snapshotEntries(dir)).length, 5);
     assert.deepEqual(await stageEntries(dir), []);
     assert.equal(openVideos, 0);
     await opened.archive.close();
   }
 
-  // 3) 3 条慢视频（1 活动 + 2 等待）关闭：响应全部中止、暂存清理、全部回到 pending；重启后全部保存一次。
+  // 3) 3 条慢视频（1 活动 + 2 排队）关闭：活动响应中止、排队标识清理并回 pending、暂存清理；重启全部保存一次且已发布副本重启不重下。
   {
     const videos = [
       syntheticVideo("A", { size: 2048 }),
@@ -2600,25 +2604,25 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
       "/c2.mp4": guarded(videos[1]),
       "/c3.mp4": guarded(videos[2])
     });
-    const dir = await tempDir(t, "shiji-qa-r3-close-queue-");
+    const dir = await tempDir(t, "shiji-qa-r4-close-queue-");
     const first = await openVideoArchive(t, {
       dir, transport, validateVideo: makeFixtureValidator({ a: videos[0], b: videos[1], c: videos[2] })
     });
     const id = randomUUID();
-    await sendMessage(first.env, {
-      id,
-      text: "关闭三视频 https://media.qatopic.dev/c1.mp4 https://media.qatopic.dev/c2.mp4 https://media.qatopic.dev/c3.mp4"
-    });
+    const text = "关闭三视频 https://media.qatopic.dev/c1.mp4 https://media.qatopic.dev/c2.mp4 https://media.qatopic.dev/c3.mp4";
+    await sendMessage(first.env, { id, text });
     await waitCondition(async () =>
-      transport.responses.filter(response => response.qaState.bytesSent >= 512).length === 3,
-    { message: "close case three slow first chunks" });
+      ["/c1.mp4", "/c2.mp4", "/c3.mp4"].every(pathname =>
+        transport.requests.filter(options => options.path === pathname).length === 1) &&
+      (await stageEntries(dir)).length === 1 && openVideos === 1,
+    { message: "close case three videos recognized and one active" });
     await waitFor(first.env, id, links => links.length === 3 && links.every(link => link.status === "running"));
     await first.archive.close();
     release();
-    assert.equal(openVideos, 0, "关闭时活动与等待中的视频响应都应中止/关闭");
+    assert.equal(openVideos, 0, "关闭时活动视频连接应中止/关闭");
     assert.equal(transport.responses.length, 3);
     for (const response of transport.responses) {
-      assert.equal(response.qaState.aborted, true, "关闭后各视频响应必须被中止");
+      assert.equal(response.qaState.aborted, true, "活动与已关闭的排队识别响应均为中止状态");
       assert.equal(response.qaState.completed, false);
     }
     assert.deepEqual(await stageEntries(dir), [], "关闭后暂存半成品必须清理");
@@ -2649,18 +2653,41 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
     const saved = await waitFor(restarted.env, id, links => links.every(link => link.status === "saved"), { timeout: 8000 });
     assert.deepEqual(await stageEntries(dir), []);
     assert.equal((await snapshotEntries(dir)).length, 3);
+    const restartedCounts = ["/c1.mp4", "/c2.mp4", "/c3.mp4"]
+      .map(pathname => transport2.requests.filter(options => options.path === pathname).length)
+      .sort((left, right) => left - right);
+    assert.deepEqual(restartedCounts, [1, 2, 2], "重启后一条空闲复用 1 次、两条排队识别+取回各 2 次");
     for (let index = 0; index < videos.length; index++) {
-      const pathname = `/c${index + 1}.mp4`;
-      assert.equal(transport2.requests.filter(options => options.path === pathname).length, 1,
-        pathname + " 重启后只下载一次");
       assert.deepEqual(await readFile(path.join(
         dir, "archives", "snapshots", saved.links[index].snapshotId, videos[index].sha256 + ".mp4"
       )), videos[index].body);
     }
+    const replay = await sendMessage(restarted.env, { id, text });
+    assert.equal(replay.status, 200);
+    await sleep(60);
+    assert.equal(transport2.requests.length, 5, "发布后重复提交不重新下载或识别");
     await restarted.archive.close();
+
+    const transport3 = transportRoutes({
+      "/c1.mp4": () => videoSpec(videos[0]),
+      "/c2.mp4": () => videoSpec(videos[1]),
+      "/c3.mp4": () => videoSpec(videos[2])
+    });
+    const reopened = await openVideoArchive(t, {
+      dir, transport: transport3,
+      validateVideo: makeFixtureValidator({ a: videos[0], b: videos[1], c: videos[2] })
+    });
+    await sleep(100);
+    assert.equal(transport3.requests.length, 0, "已发布副本重启后不得重新下载/识别");
+    const after = await activity(reopened.env, id);
+    assert.deepEqual(after.body.links.map(link => link.snapshotId), saved.links.map(link => link.snapshotId));
+    const full = await apiRaw(reopened.env, "/api/archives/" + saved.links[0].snapshotId + "/video");
+    assert.equal(full.status, 200);
+    assert.deepEqual(full.body, videos[0].body);
+    await reopened.archive.close();
   }
 
-  // 4) 等待视频槽位的 parked 任务仍受 videoJobTimeoutMs 计时：2 条等待 + 1 条活动均超时失败、清理暂存。
+  // 4) 活动与排队视频均受 videoJobTimeoutMs 计时：3 条均超时失败、清理暂存、无快照。
   {
     const videos = [
       syntheticVideo("D", { size: 2048 }),
@@ -2673,7 +2700,7 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
       "/t2.mp4": () => videoSpec(videos[1], { chunkSize: 512, holdAfterBytes: 512, holdGate: never }),
       "/t3.mp4": () => videoSpec(videos[2], { chunkSize: 512, holdAfterBytes: 512, holdGate: never })
     });
-    const dir = await tempDir(t, "shiji-qa-r3-parked-timeout-");
+    const dir = await tempDir(t, "shiji-qa-r4-parked-timeout-");
     const opened = await openVideoArchive(t, {
       dir, transport,
       validateVideo: makeFixtureValidator({ d: videos[0], e: videos[1], f: videos[2] }),
@@ -2695,7 +2722,7 @@ test("R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等�
     assert.equal((await snapshotEntries(dir)).length, 0);
     assert.equal(transport.responses.length, 3);
     for (const response of transport.responses) {
-      assert.equal(response.qaState.aborted, true, "超时后所有活动与等待响应都应中止");
+      assert.equal(response.qaState.aborted, true, "超时后活动与排队识别响应均应中止");
     }
     {
       const db = readDb(dir);
@@ -2836,4 +2863,964 @@ test("R78/R80 PR20 修复：64 MiB 预留 + 1024 B 可用空间下 16,671 B 视�
   assert.equal(oldMeta.status, 200);
   assert.equal(oldMeta.body.video.size, oldVideo.body.length);
   await opened.archive.close();
+});
+
+// ---------------------------------------------------------------------------
+// PR #20 第二轮复核：双队列识别与独立网页/视频队列
+// ---------------------------------------------------------------------------
+test("第二轮复核：三条慢视频后接文章的三种时序与反向暂停文章时视频保存", async t => {
+  // 1) 同条混发：3 条慢视频 + 文章同一消息，文章在视频仍暂停时保存。
+  {
+    const videos = [
+      syntheticVideo("Q", { size: 2048 }),
+      syntheticVideo("R", { size: 2560 }),
+      syntheticVideo("S", { size: 3072 })
+    ];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let openVideos = 0;
+    const guarded = video => {
+      const spec = videoSpec(video, { chunkSize: 512, holdAfterBytes: 512, holdGate: gate });
+      return () => {
+        openVideos++;
+        return {
+          ...spec,
+          onDone: () => { openVideos--; },
+          onAbort: () => { openVideos--; }
+        };
+      };
+    };
+    const transport = transportRoutes({
+      "/m1.mp4": guarded(videos[0]),
+      "/m2.mp4": guarded(videos[1]),
+      "/m3.mp4": guarded(videos[2]),
+      "/plain": htmlSpec(SAVED_HTML),
+      "/img/real.png": PNG_SPEC
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-timing-mixed-");
+    const baseValidate = makeFixtureValidator({ q: videos[0], r: videos[1], s: videos[2] });
+    let activeValidations = 0;
+    let maxActiveValidations = 0;
+    const validateVideo = async (filePath, options) => {
+      activeValidations++;
+      maxActiveValidations = Math.max(maxActiveValidations, activeValidations);
+      try { return await baseValidate(filePath, options); } finally { activeValidations--; }
+    };
+    const opened = await openVideoArchive(t, { dir, transport, validateVideo });
+    const id = randomUUID();
+    const text = "同条混发 https://media.qatopic.dev/m1.mp4 https://media.qatopic.dev/m2.mp4 https://media.qatopic.dev/m3.mp4 https://blog.qatopic.dev/plain";
+    const posted = await sendMessage(opened.env, { id, text });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    assert.equal(posted.body.archive.queued, 4);
+    const settled = await waitFor(opened.env, id, links =>
+      links.length === 4 && links[3].status === "saved" &&
+      links.slice(0, 3).every(link => link.status === "running"), { timeout: 4000 });
+    assert.equal(settled.links[3].title, "本地保存文章");
+    assert.equal(settled.links[3].imageCount, 1);
+    await waitCondition(async () => (await stageEntries(dir)).length === 1 && openVideos === 1 &&
+      ["/m1.mp4", "/m2.mp4", "/m3.mp4"].every(pathname =>
+        transport.requests.filter(options => options.path === pathname).length === 1),
+    { timeout: 8000, message: "mixed videos recognized once and single active connection" });
+    await sleep(80);
+    assert.equal(openVideos, 1, "文章保存后视频仍只有 1 条活动连接");
+    assert.equal((await snapshotEntries(dir)).length, 1, "视频放行前只有文章快照");
+    const articleImage = await apiRaw(opened.env, "/api/archives/" + settled.links[3].snapshotId + "/images/0");
+    assert.equal(articleImage.status, 200);
+    assert.deepEqual(articleImage.body, PNG);
+    for (const pathname of ["/m1.mp4", "/m2.mp4", "/m3.mp4"]) {
+      assert.equal(transport.requests.filter(options => options.path === pathname).length, 1);
+    }
+    release();
+    const saved = await waitFor(opened.env, id, links => links.every(link => link.status === "saved"), { timeout: 10000 });
+    assert.equal(openVideos, 0);
+    assert.equal(maxActiveValidations, 1);
+    assert.equal(baseValidate.calls.length, 3);
+    const counts = ["/m1.mp4", "/m2.mp4", "/m3.mp4"].map(pathname =>
+      transport.requests.filter(options => options.path === pathname).length).sort((a, b) => a - b);
+    assert.deepEqual(counts, [1, 2, 2], "空闲复用 1 次，排队两条各有限识别+正式取回 2 次");
+    for (let index = 0; index < 3; index++) {
+      assert.deepEqual(await readFile(path.join(
+        dir, "archives", "snapshots", saved.links[index].snapshotId, videos[index].sha256 + ".mp4"
+      )), videos[index].body);
+    }
+    assert.equal((await snapshotEntries(dir)).length, 4);
+    assert.deepEqual(await stageEntries(dir), []);
+    await opened.archive.close();
+  }
+
+  // 2) 视频响应头返回前另发文章：3 条视频识别占满并发 3 时文章先排队；放行响应头且视频暂停首块后文章保存。
+  {
+    const videos = [
+      syntheticVideo("A", { size: 2048 }),
+      syntheticVideo("B", { size: 2560 }),
+      syntheticVideo("C", { size: 3072 })
+    ];
+    let releaseHeaders;
+    const headerGate = new Promise(resolve => { releaseHeaders = resolve; });
+    let releaseVideo;
+    const videoGate = new Promise(resolve => { releaseVideo = resolve; });
+    let openVideos = 0;
+    const guarded = video => {
+      const spec = videoSpec(video, {
+        chunkSize: 512, holdAfterBytes: 512, holdGate: videoGate, responseGate: headerGate
+      });
+      return () => {
+        openVideos++;
+        return {
+          ...spec,
+          onDone: () => { openVideos--; },
+          onAbort: () => { openVideos--; }
+        };
+      };
+    };
+    const transport = transportRoutes({
+      "/h1.mp4": guarded(videos[0]),
+      "/h2.mp4": guarded(videos[1]),
+      "/h3.mp4": guarded(videos[2]),
+      "/plain": htmlSpec(SAVED_HTML),
+      "/img/real.png": PNG_SPEC
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-timing-headers-");
+    const baseValidate = makeFixtureValidator({ a: videos[0], b: videos[1], c: videos[2] });
+    const opened = await openVideoArchive(t, { dir, transport, validateVideo: baseValidate });
+    const videoId = randomUUID();
+    await sendMessage(opened.env, {
+      id: videoId,
+      text: "响应头前视频 https://media.qatopic.dev/h1.mp4 https://media.qatopic.dev/h2.mp4 https://media.qatopic.dev/h3.mp4"
+    });
+    await waitCondition(async () =>
+      transport.requests.length === 3 && transport.responses.length === 0,
+    { message: "three video recognition requests waiting for response headers" });
+    const articleId = randomUUID();
+    const articlePosted = await sendMessage(opened.env, {
+      id: articleId, text: "响应头前另发文章 https://blog.qatopic.dev/plain"
+    });
+    assert.equal(articlePosted.status, 201, JSON.stringify(articlePosted.body));
+    await sleep(100);
+    const waiting = await activity(opened.env, articleId);
+    assert.equal(waiting.status, 200);
+    assert.equal(waiting.body.links[0].status, "pending",
+      "3 条视频响应头未返回占满识别并发时，新文章任务先排队且不误报保存");
+    assert.equal(transport.requests.filter(options => options.path === "/plain").length, 0);
+    assert.equal((await snapshotEntries(dir)).length, 0);
+    assert.deepEqual(await stageEntries(dir), []);
+
+    releaseHeaders();
+    const articleSaved = await waitFor(opened.env, articleId, links => links[0].status === "saved", { timeout: 4000 });
+    assert.equal(articleSaved.links[0].title, "本地保存文章");
+    const videosHeld = await activity(opened.env, videoId);
+    assert.deepEqual(videosHeld.body.links.map(link => link.status), ["running", "running", "running"],
+      "文章保存时三条视频仍暂停在首块前");
+    await waitCondition(async () => (await stageEntries(dir)).length === 1 && openVideos === 1 &&
+      ["/h1.mp4", "/h2.mp4", "/h3.mp4"].every(pathname =>
+        transport.requests.filter(options => options.path === pathname).length === 1),
+    { timeout: 8000, message: "header-release videos paused with single active connection" });
+    await sleep(80);
+    assert.equal(openVideos, 1, "响应头返回后仅 1 条活动视频连接，其余识别响应关闭");
+    assert.equal(transport.requests.filter(options => options.path === "/h1.mp4").length, 1);
+    assert.equal(transport.requests.filter(options => options.path === "/h2.mp4").length, 1);
+    assert.equal(transport.requests.filter(options => options.path === "/h3.mp4").length, 1);
+    assert.equal((await snapshotEntries(dir)).length, 1);
+
+    releaseVideo();
+    const saved = await waitFor(opened.env, videoId, links => links.every(link => link.status === "saved"), { timeout: 10000 });
+    assert.equal(baseValidate.calls.length, 3);
+    const counts = ["/h1.mp4", "/h2.mp4", "/h3.mp4"].map(pathname =>
+      transport.requests.filter(options => options.path === pathname).length).sort((a, b) => a - b);
+    assert.deepEqual(counts, [1, 2, 2]);
+    for (let index = 0; index < 3; index++) {
+      assert.deepEqual(await readFile(path.join(
+        dir, "archives", "snapshots", saved.links[index].snapshotId, videos[index].sha256 + ".mp4"
+      )), videos[index].body);
+    }
+    assert.equal((await snapshotEntries(dir)).length, 4);
+    assert.deepEqual(await stageEntries(dir), []);
+    await opened.archive.close();
+  }
+
+  // 3) 首块暂停后另发文章：视频已在首块暂停，再发文章，文章先保存。
+  {
+    const videos = [
+      syntheticVideo("D", { size: 2048 }),
+      syntheticVideo("E", { size: 2560 }),
+      syntheticVideo("F", { size: 3072 })
+    ];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let openVideos = 0;
+    const guarded = video => {
+      const spec = videoSpec(video, { chunkSize: 512, holdAfterBytes: 512, holdGate: gate });
+      return () => {
+        openVideos++;
+        return {
+          ...spec,
+          onDone: () => { openVideos--; },
+          onAbort: () => { openVideos--; }
+        };
+      };
+    };
+    const transport = transportRoutes({
+      "/p1.mp4": guarded(videos[0]),
+      "/p2.mp4": guarded(videos[1]),
+      "/p3.mp4": guarded(videos[2]),
+      "/plain": htmlSpec(SAVED_HTML),
+      "/img/real.png": PNG_SPEC
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-timing-paused-");
+    const baseValidate = makeFixtureValidator({ d: videos[0], e: videos[1], f: videos[2] });
+    const opened = await openVideoArchive(t, { dir, transport, validateVideo: baseValidate });
+    const videoId = randomUUID();
+    await sendMessage(opened.env, {
+      id: videoId,
+      text: "首块暂停视频 https://media.qatopic.dev/p1.mp4 https://media.qatopic.dev/p2.mp4 https://media.qatopic.dev/p3.mp4"
+    });
+    await waitCondition(async () => (await stageEntries(dir)).length === 1 && openVideos === 1 &&
+      ["/p1.mp4", "/p2.mp4", "/p3.mp4"].every(pathname =>
+        transport.requests.filter(options => options.path === pathname).length === 1),
+    { timeout: 8000, message: "paused videos recognized and held at first chunk" });
+    await sleep(80);
+    const heldActivity = await waitFor(opened.env, videoId, links =>
+      links.length === 3 && links.every(link => link.status === "running"), { timeout: 3000 });
+    assert.equal(heldActivity.links.length, 3);
+    assert.equal((await snapshotEntries(dir)).length, 0);
+
+    const articleId = randomUUID();
+    await sendMessage(opened.env, { id: articleId, text: "首块暂停后文章 https://blog.qatopic.dev/plain" });
+    const articleSaved = await waitFor(opened.env, articleId, links => links[0].status === "saved", { timeout: 3000 });
+    assert.equal(articleSaved.links[0].title, "本地保存文章");
+    assert.deepEqual((await activity(opened.env, videoId)).body.links.map(link => link.status),
+      ["running", "running", "running"]);
+    assert.equal((await snapshotEntries(dir)).length, 1);
+    for (const pathname of ["/p1.mp4", "/p2.mp4", "/p3.mp4"]) {
+      assert.equal(transport.requests.filter(options => options.path === pathname).length, 1);
+    }
+    release();
+    const saved = await waitFor(opened.env, videoId, links => links.every(link => link.status === "saved"), { timeout: 10000 });
+    assert.equal(baseValidate.calls.length, 3);
+    const counts = ["/p1.mp4", "/p2.mp4", "/p3.mp4"].map(pathname =>
+      transport.requests.filter(options => options.path === pathname).length).sort((a, b) => a - b);
+    assert.deepEqual(counts, [1, 2, 2]);
+    for (let index = 0; index < 3; index++) {
+      assert.deepEqual(await readFile(path.join(
+        dir, "archives", "snapshots", saved.links[index].snapshotId, videos[index].sha256 + ".mp4"
+      )), videos[index].body);
+    }
+    assert.equal((await snapshotEntries(dir)).length, 4);
+    assert.deepEqual(await stageEntries(dir), []);
+    await opened.archive.close();
+  }
+
+  // 4) 反向：文章正文暂停时，视频独立队列仍能完整保存。
+  {
+    const video = syntheticVideo("G", { size: 2048 });
+    let releaseArticle;
+    const articleGate = new Promise(resolve => { releaseArticle = resolve; });
+    const articleSpec = { ...htmlSpec(SAVED_HTML), holdBefore: articleGate };
+    const transport = transportRoutes({
+      "/paused-article": () => articleSpec,
+      "/img/real.png": PNG_SPEC,
+      "/video-fast.mp4": () => videoSpec(video)
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-reverse-");
+    const baseValidate = makeFixtureValidator({ g: video });
+    const opened = await openVideoArchive(t, { dir, transport, validateVideo: baseValidate });
+    const articleId = randomUUID();
+    await sendMessage(opened.env, { id: articleId, text: "暂停文章 https://blog.qatopic.dev/paused-article" });
+    await waitCondition(async () =>
+      transport.requests.filter(options => options.path === "/paused-article").length === 1 &&
+      transport.responses.length === 1,
+    { timeout: 8000, message: "paused article response opened" });
+    await sleep(80);
+    const articleWaiting = await activity(opened.env, articleId);
+    assert.equal(articleWaiting.body.links[0].status, "running");
+    assert.equal((await snapshotEntries(dir)).length, 0);
+
+    const videoId = randomUUID();
+    await sendMessage(opened.env, { id: videoId, text: "反向视频 https://media.qatopic.dev/video-fast.mp4" });
+    const videoSaved = await waitFor(opened.env, videoId, links => links[0].status === "saved", { timeout: 3000 });
+    assert.equal(videoSaved.links[0].kind, "video");
+    assert.equal((await activity(opened.env, articleId)).body.links[0].status, "running",
+      "视频保存时文章仍因正文暂停而未完成");
+    assert.equal((await snapshotEntries(dir)).length, 1, "仅视频快照发布");
+    assert.deepEqual(await readFile(path.join(
+      dir, "archives", "snapshots", videoSaved.links[0].snapshotId, video.sha256 + ".mp4"
+    )), video.body);
+    assert.equal(baseValidate.calls.length, 1);
+    assert.equal(transport.requests.filter(options => options.path === "/video-fast.mp4").length, 1,
+      "视频空闲队列直接复用识别响应，共 1 次请求");
+    assert.equal(transport.requests.filter(options => options.path === "/paused-article").length, 1);
+    assert.deepEqual(await stageEntries(dir), []);
+
+    releaseArticle();
+    const articleSaved = await waitFor(opened.env, articleId, links => links[0].status === "saved", { timeout: 4000 });
+    assert.equal(articleSaved.links[0].title, "本地保存文章");
+    assert.equal(articleSaved.links[0].imageCount, 1);
+    assert.equal((await snapshotEntries(dir)).length, 2);
+    assert.equal(transport.requests.filter(options => options.path === "/paused-article").length, 1);
+    assert.equal(transport.requests.filter(options => options.path === "/img/real.png").length, 1);
+    await opened.archive.close();
+  }
+});
+
+test("第二轮复核：多文章多视频双向并行且各类完整下载峰值 1、FIFO 单类放行；五条慢视频后跟文章；无后缀视频与 .mp4 网页", async t => {
+  // 1) 多篇文章 + 多个视频：先暂停首篇文章和首个视频，两类同时活动；再发其余文章/视频排队。只放行一类时该类按 FIFO 继续，另一类保持暂停。
+  {
+    const videos = [
+      syntheticVideo("H", { size: 2048 }),
+      syntheticVideo("I", { size: 2560 })
+    ];
+    let releaseArticle;
+    const articleGate = new Promise(resolve => { releaseArticle = resolve; });
+    let releaseVideo;
+    const videoGate = new Promise(resolve => { releaseVideo = resolve; });
+    let openHeld = 0;
+    const track = spec => () => {
+      openHeld++;
+      return {
+        ...spec,
+        onDone: () => { openHeld--; },
+        onAbort: () => { openHeld--; }
+      };
+    };
+    const transport = transportRoutes({
+      "/a1": track({ ...htmlSpec(SAVED_HTML), holdBefore: articleGate }),
+      "/a2": track(htmlSpec(SAVED_HTML)),
+      "/v1.mp4": track(videoSpec(videos[0], { chunkSize: 512, holdAfterBytes: 512, holdGate: videoGate })),
+      "/v2.mp4": track(videoSpec(videos[1])),
+      "/img/real.png": PNG_SPEC
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-parallel-");
+    const baseValidate = makeFixtureValidator({ h: videos[0], i: videos[1] });
+    let activeValidations = 0;
+    let maxActiveValidations = 0;
+    const validateVideo = async (filePath, options) => {
+      activeValidations++;
+      maxActiveValidations = Math.max(maxActiveValidations, activeValidations);
+      try { return await baseValidate(filePath, options); } finally { activeValidations--; }
+    };
+    const opened = await openVideoArchive(t, { dir, transport, validateVideo });
+    const countPath = pathname => transport.requests.filter(options => options.path === pathname).length;
+    const a1Id = randomUUID();
+    await sendMessage(opened.env, { id: a1Id, text: "暂停首篇文章 https://blog.qatopic.dev/a1" });
+    await waitCondition(async () => countPath("/a1") === 1 && openHeld === 1,
+      { timeout: 8000, message: "first article active and paused" });
+    await sleep(60);
+    const v1Id = randomUUID();
+    await sendMessage(opened.env, { id: v1Id, text: "暂停首个视频 https://media.qatopic.dev/v1.mp4" });
+    await waitCondition(async () =>
+      countPath("/v1.mp4") === 1 && openHeld === 2 && (await stageEntries(dir)).length === 1,
+    { timeout: 8000, message: "first video active while article paused" });
+    await sleep(60);
+    const a2Id = randomUUID();
+    await sendMessage(opened.env, { id: a2Id, text: "排队文章 https://blog.qatopic.dev/a2" });
+    await waitCondition(async () =>
+      countPath("/a2") === 1 && (await activity(opened.env, a2Id)).body?.links?.[0]?.status === "running",
+    { timeout: 8000, message: "second article recognized and queued behind held article" });
+    await sleep(60);
+    const v2Id = randomUUID();
+    await sendMessage(opened.env, { id: v2Id, text: "排队视频 https://media.qatopic.dev/v2.mp4" });
+    await waitCondition(async () =>
+      countPath("/v2.mp4") === 1 && (await activity(opened.env, v2Id)).body?.links?.[0]?.status === "running",
+    { timeout: 8000, message: "second video recognized and queued behind held video" });
+    await sleep(100);
+    assert.equal(openHeld, 2, "只应保留一篇活动文章正文连接和一个活动视频连接");
+    assert.equal((await stageEntries(dir)).length, 1, "仅活动视频写暂存");
+    assert.equal((await snapshotEntries(dir)).length, 0);
+    assert.deepEqual([countPath("/a1"), countPath("/a2"), countPath("/v1.mp4"), countPath("/v2.mp4")], [1, 1, 1, 1],
+      "两类同时活动、其余排队：等候期间每个排队项只完成一次有限识别，不反复请求或正式取回");
+    assert.equal((await activity(opened.env, a1Id)).body.links[0].status, "running");
+    assert.equal((await activity(opened.env, v1Id)).body.links[0].status, "running");
+
+    // 只放行文章类：文章 1 完成、文章 2 按 FIFO 正式取回完成；视频 1/2 保持暂停/排队。
+    releaseArticle();
+    const a1Saved = await waitFor(opened.env, a1Id, links => links[0].status === "saved", { timeout: 4000 });
+    const a2Saved = await waitFor(opened.env, a2Id, links => links[0].status === "saved", { timeout: 4000 });
+    assert.equal(a1Saved.links[0].title, "本地保存文章");
+    assert.equal(a2Saved.links[0].title, "本地保存文章");
+    assert.equal(countPath("/a1"), 1, "文章 1 空闲复用识别响应 1 次");
+    assert.equal(countPath("/a2"), 2, "文章 2 排队后为识别 1 次 + 正式取回 1 次");
+    assert.equal(countPath("/v1.mp4"), 1);
+    assert.equal(countPath("/v2.mp4"), 1, "视频未放行时第二条视频不得正式取回");
+    assert.equal((await activity(opened.env, v1Id)).body.links[0].status, "running");
+    assert.equal((await activity(opened.env, v2Id)).body.links[0].status, "running");
+    assert.equal((await snapshotEntries(dir)).length, 2, "仅两篇文章发布快照");
+    assert.equal((await stageEntries(dir)).length, 1, "视频 1 仍停在自己的暂存");
+    assert.equal(openHeld, 1, "仅活动视频连接保持打开");
+
+    // 放行视频类：视频 1 完成、视频 2 正式取回完成，两视频各完整下载一次。
+    releaseVideo();
+    const v1Saved = await waitFor(opened.env, v1Id, links => links[0].status === "saved", { timeout: 6000 });
+    const v2Saved = await waitFor(opened.env, v2Id, links => links[0].status === "saved", { timeout: 6000 });
+    assert.equal(countPath("/v1.mp4"), 1, "视频 1 空闲复用识别响应 1 次");
+    assert.equal(countPath("/v2.mp4"), 2, "视频 2 排队后识别 1 次 + 正式取回 1 次");
+    assert.equal(maxActiveValidations, 1, "视频完整下载/校验峰值 1");
+    assert.equal(baseValidate.calls.length, 2, "每个视频完整下载一次");
+    assert.deepEqual(await readFile(path.join(
+      dir, "archives", "snapshots", v1Saved.links[0].snapshotId, videos[0].sha256 + ".mp4"
+    )), videos[0].body);
+    assert.deepEqual(await readFile(path.join(
+      dir, "archives", "snapshots", v2Saved.links[0].snapshotId, videos[1].sha256 + ".mp4"
+    )), videos[1].body);
+    assert.equal((await snapshotEntries(dir)).length, 4);
+    assert.deepEqual(await stageEntries(dir), []);
+    assert.equal(openHeld, 0);
+    await opened.archive.close();
+  }
+
+  // 2) 五条慢视频同一消息后跟文章：文章完成；每条视频仅 1 次识别 + 最多 1 次正式取回、完整下载/发布各 1 次。
+  {
+    const videos = Array.from({ length: 5 }, (_, index) =>
+      syntheticVideo(String.fromCharCode(74 + index), { size: 1536 + index * 256 }));
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let openVideos = 0;
+    const guarded = video => {
+      const spec = videoSpec(video, { chunkSize: 512, holdAfterBytes: 512, holdGate: gate });
+      return () => {
+        openVideos++;
+        return {
+          ...spec,
+          onDone: () => { openVideos--; },
+          onAbort: () => { openVideos--; }
+        };
+      };
+    };
+    const routes = {};
+    videos.forEach((video, index) => { routes[`/five${index + 1}.mp4`] = guarded(video); });
+    routes["/five-article"] = htmlSpec(SAVED_HTML);
+    routes["/img/real.png"] = PNG_SPEC;
+    const transport = transportRoutes(routes);
+    const dir = await tempDir(t, "shiji-qa-r4-five-");
+    const baseValidate = makeFixtureValidator(Object.fromEntries(videos.map(video => [video.tag, video])));
+    let activeValidations = 0;
+    let maxActiveValidations = 0;
+    const validateVideo = async (filePath, options) => {
+      activeValidations++;
+      maxActiveValidations = Math.max(maxActiveValidations, activeValidations);
+      try { return await baseValidate(filePath, options); } finally { activeValidations--; }
+    };
+    const opened = await openVideoArchive(t, { dir, transport, validateVideo });
+    const id = randomUUID();
+    const text = "五条慢视频后跟文章 " + videos.map((_, index) =>
+      `https://media.qatopic.dev/five${index + 1}.mp4`).join(" ") + " https://blog.qatopic.dev/five-article";
+    const posted = await sendMessage(opened.env, { id, text });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    assert.equal(posted.body.archive.queued, 6);
+    const articleSaved = await waitFor(opened.env, id, links =>
+      links.length === 6 && links[5].status === "saved" &&
+      links.slice(0, 5).every(link => link.status === "running"), { timeout: 5000 });
+    assert.equal(articleSaved.links[5].title, "本地保存文章");
+    await waitCondition(async () =>
+      videos.every((_, index) =>
+        transport.requests.filter(options => options.path === `/five${index + 1}.mp4`).length === 1) &&
+      openVideos === 1 && (await stageEntries(dir)).length === 1,
+    { timeout: 8000, message: "five videos recognized once and one active held" });
+    await sleep(100);
+    for (let index = 0; index < 5; index++) {
+      assert.equal(transport.requests.filter(options => options.path === `/five${index + 1}.mp4`).length, 1,
+        `five${index + 1}.mp4 等候期间不得反复请求或正式取回`);
+    }
+    assert.equal(openVideos, 1);
+    assert.equal((await snapshotEntries(dir)).length, 1, "文章先保存，视频尚未发布");
+    assert.equal(transport.requests.filter(options => options.path === "/five-article").length, 1);
+
+    release();
+    const saved = await waitFor(opened.env, id, links => links.every(link => link.status === "saved"), { timeout: 12000 });
+    assert.equal(maxActiveValidations, 1);
+    assert.equal(baseValidate.calls.length, 5, "五个视频各完整下载一次");
+    const counts = videos.map((_, index) =>
+      transport.requests.filter(options => options.path === `/five${index + 1}.mp4`).length)
+      .sort((left, right) => left - right);
+    assert.deepEqual(counts, [1, 2, 2, 2, 2], "一条空闲复用 1 次，四条排队识别+取回各 2 次");
+    for (let index = 0; index < 5; index++) {
+      assert.deepEqual(await readFile(path.join(
+        dir, "archives", "snapshots", saved.links[index].snapshotId, videos[index].sha256 + ".mp4"
+      )), videos[index].body);
+    }
+    assert.equal((await snapshotEntries(dir)).length, 6);
+    assert.deepEqual(await stageEntries(dir), []);
+    assert.equal(openVideos, 0);
+    await opened.archive.close();
+  }
+
+  // 3) 无后缀视频与路径以 .mp4 结尾的 HTML 网页：按响应类型/文件头识别，后缀不参与分类。
+  {
+    const video = syntheticVideo("O", { size: 1792, width: 160, height: 120, durationMs: 1000 });
+    const transport = transportRoutes({
+      "/stream": () => ({
+        status: 200, headers: { "content-type": "application/octet-stream" }, body: video.body
+      }),
+      "/fake.mp4": () => htmlSpec(TUTORIAL_HTML),
+      "/home.mp4": () => htmlSpec(HOME_HTML),
+      "/img/real.png": PNG_SPEC
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-suffix-");
+    const baseValidate = makeFixtureValidator({ o: video });
+    const opened = await openVideoArchive(t, { dir, transport, validateVideo: baseValidate });
+    const videoId = randomUUID();
+    await sendMessage(opened.env, { id: videoId, text: "无后缀视频 https://media.qatopic.dev/stream" });
+    const videoSaved = await waitFor(opened.env, videoId, links => links[0].status === "saved");
+    assert.equal(videoSaved.links[0].kind, "video");
+    assert.equal(videoSaved.links[0].title, "stream");
+    assert.equal(transport.requests.filter(options => options.path === "/stream").length, 1,
+      "无后缀视频空闲复用识别响应，仅 1 次请求");
+    assert.deepEqual(await readFile(path.join(
+      dir, "archives", "snapshots", videoSaved.links[0].snapshotId, video.sha256 + ".mp4"
+    )), video.body);
+
+    const articleId = randomUUID();
+    await sendMessage(opened.env, { id: articleId, text: "伪装 mp4 网页 https://blog.qatopic.dev/fake.mp4" });
+    const articleSaved = await waitFor(opened.env, articleId, links => links[0].status === "saved");
+    assert.notEqual(articleSaved.links[0].kind, "video");
+    const articleMeta = await apiJson(opened.env, "/api/archives/" + articleSaved.links[0].snapshotId);
+    assert.equal(articleMeta.status, 200);
+    assert.ok(articleMeta.body.blocks.some(block => block.type === "heading"));
+    const articleFiles = await readdir(path.join(dir, "archives", "snapshots", articleSaved.links[0].snapshotId));
+    assert.equal(articleFiles.some(name => name.endsWith(".mp4")), false);
+    assert.equal(transport.requests.filter(options => options.path === "/fake.mp4").length, 1);
+    assert.equal(transport.requests.filter(options => options.path === "/img/real.png").length, 1);
+
+    const bookmarkId = randomUUID();
+    await sendMessage(opened.env, { id: bookmarkId, text: "伪装 mp4 首页 https://site.qatopic.dev/home.mp4" });
+    const bookmarkSaved = await waitFor(opened.env, bookmarkId, links => links[0].status === "bookmark");
+    assert.equal(bookmarkSaved.links[0].title, "QA 合成站");
+    assert.equal(transport.requests.filter(options => options.path === "/home.mp4").length, 1);
+    assert.equal(transport.requests.some(options => options.path === "/img/logo.png"), false);
+    assert.equal(baseValidate.calls.length, 1, "仅无后缀视频进入完整校验");
+    assert.equal((await snapshotEntries(dir)).length, 2);
+    assert.deepEqual(await stageEntries(dir), []);
+    await opened.archive.close();
+  }
+});
+
+test("第二轮复核：等候改写不发布不取回、关闭重启重建双队列、识别超时只影响该链接、取回类型变化有限重分流与 type_changed", async t => {
+  // 1) 等候中的视频/网页被外部改写：不发起正式取回、不发布旧内容、不遗留暂存。
+  {
+    const blocker = syntheticVideo("P", { size: 2048 });
+    const queued = syntheticVideo("Q", { size: 2560 });
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let openVideos = 0;
+    const held = () => {
+      openVideos++;
+      return {
+        ...videoSpec(blocker, { chunkSize: 512, holdAfterBytes: 512, holdGate: gate }),
+        onDone: () => { openVideos--; },
+        onAbort: () => { openVideos--; }
+      };
+    };
+    const transport = transportRoutes({
+      "/block.mp4": held,
+      "/queued-v.mp4": () => videoSpec(queued)
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-rewrite-video-");
+    const opened = await openVideoArchive(t, {
+      dir, transport, validateVideo: makeFixtureValidator({ p: blocker, q: queued })
+    });
+    const blockerId = randomUUID();
+    const blockerUrl = "https://media.qatopic.dev/block.mp4";
+    await sendMessage(opened.env, { id: blockerId, text: "阻塞视频 " + blockerUrl });
+    await waitCondition(async () =>
+      transport.requests.filter(options => options.path === "/block.mp4").length === 1 &&
+      (await stageEntries(dir)).length === 1 && openVideos === 1,
+    { timeout: 8000, message: "video blocker active" });
+    const queuedId = randomUUID();
+    const queuedUrl = "https://media.qatopic.dev/queued-v.mp4";
+    await sendMessage(opened.env, { id: queuedId, text: "等候视频 " + queuedUrl });
+    await waitCondition(async () =>
+      transport.requests.filter(options => options.path === "/queued-v.mp4").length === 1 &&
+      (await activity(opened.env, queuedId)).body?.links?.[0]?.status === "running",
+    { timeout: 8000, message: "queued video recognized while active busy" });
+    await sleep(80);
+    assert.equal(transport.requests.filter(options => options.path === "/queued-v.mp4").length, 1,
+      "排队视频等候期间只做一次有限识别，不正式取回");
+    assert.equal((await stageEntries(dir)).length, 1, "排队视频不写暂存");
+    const queuedRecord = path.join(dir, "records", queuedId + ".md");
+    const originalQueued = await readFile(queuedRecord, "utf8");
+    await writeFile(queuedRecord, originalQueued.replace(queuedUrl, queuedUrl + "\n外部改写，排队结果应作废"), "utf8");
+    release();
+    await waitFor(opened.env, blockerId, links => links[0].status === "saved", { timeout: 5000 });
+    await waitCondition(() => {
+      const db = readDb(dir);
+      try {
+        const row = db.prepare("SELECT state, error_code FROM archive_jobs WHERE message_id=?").get(queuedId);
+        return row?.state === "stale" && row.error_code === "source_changed";
+      } finally { db.close(); }
+    }, { message: "queued video marked stale after source rewrite" });
+    assert.equal(transport.requests.filter(options => options.path === "/queued-v.mp4").length, 1,
+      "改写来源后的排队任务不得正式取回");
+    const queuedAfter = await activity(opened.env, queuedId);
+    assert.equal(queuedAfter.body.links[0].status, "uncertain");
+    assert.equal(queuedAfter.body.links[0].errorCode, "not_classified");
+    assert.equal("snapshotId" in queuedAfter.body.links[0], false);
+    assert.equal((await snapshotEntries(dir)).length, 1, "只发布阻塞视频快照");
+    assert.deepEqual(await stageEntries(dir), []);
+    assert.equal(openVideos, 0);
+    await opened.archive.close();
+  }
+  {
+    let blockerGateResolve;
+    const blockerGate = new Promise(resolve => { blockerGateResolve = resolve; });
+    const blockerHtml = { ...htmlSpec(SAVED_HTML), holdBefore: blockerGate };
+    const transport = transportRoutes({
+      "/hold-web": () => blockerHtml,
+      "/queued-web": () => htmlSpec(TUTORIAL_HTML),
+      "/img/real.png": PNG_SPEC
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-rewrite-web-");
+    const opened = await openVideoArchive(t, { dir, transport });
+    const blockerId = randomUUID();
+    const blockerUrl = "https://blog.qatopic.dev/hold-web";
+    await sendMessage(opened.env, { id: blockerId, text: "阻塞网页 " + blockerUrl });
+    await waitCondition(async () =>
+      transport.requests.filter(options => options.path === "/hold-web").length === 1 &&
+      transport.responses.length === 1,
+    { timeout: 8000, message: "web blocker active" });
+    await sleep(60);
+    const queuedId = randomUUID();
+    const queuedUrl = "https://tutorial.qatopic.dev/queued-web";
+    await sendMessage(opened.env, { id: queuedId, text: "等候网页 " + queuedUrl });
+    await waitCondition(async () =>
+      transport.requests.filter(options => options.path === "/queued-web").length === 1 &&
+      (await activity(opened.env, queuedId)).body?.links?.[0]?.status === "running",
+    { timeout: 8000, message: "queued web recognized while active busy" });
+    await sleep(80);
+    const queuedRecord = path.join(dir, "records", queuedId + ".md");
+    const originalQueued = await readFile(queuedRecord, "utf8");
+    await writeFile(queuedRecord, originalQueued.replace(queuedUrl, queuedUrl + "\n外部改写，排队结果应作废"), "utf8");
+    blockerGateResolve();
+    await waitFor(opened.env, blockerId, links => links[0].status === "saved", { timeout: 5000 });
+    await waitCondition(() => {
+      const db = readDb(dir);
+      try {
+        const row = db.prepare("SELECT state, error_code FROM archive_jobs WHERE message_id=?").get(queuedId);
+        return row?.state === "stale" && row.error_code === "source_changed";
+      } finally { db.close(); }
+    }, { message: "queued web marked stale after source rewrite" });
+    assert.equal(transport.requests.filter(options => options.path === "/queued-web").length, 1,
+      "改写来源后的排队网页不得正式取回");
+    assert.equal(transport.requests.filter(options => options.path === "/img/real.png").length, 1,
+      "仅阻塞文章取图一次，作废网页不取图");
+    assert.equal((await snapshotEntries(dir)).length, 1);
+    assert.equal((await activity(opened.env, queuedId)).body.links[0].status, "uncertain");
+    assert.deepEqual(await stageEntries(dir), []);
+    await opened.archive.close();
+  }
+
+  // 2) 等候中的文章与视频关闭：活动任务与排队标识全部回 pending、释放连接与暂存；重启重建双队列并全部保存，已发布副本重启不重下。
+  {
+    let articlesHoldResolve;
+    const articlesHoldGate = new Promise(resolve => { articlesHoldResolve = resolve; });
+    let videoHoldResolve;
+    const videoHoldGate = new Promise(resolve => { videoHoldResolve = resolve; });
+    const video1 = syntheticVideo("T", { size: 2048 });
+    const video2 = syntheticVideo("U", { size: 2560 });
+    let openHeld = 0;
+    const track = spec => () => {
+      openHeld++;
+      return {
+        ...spec,
+        onDone: () => { openHeld--; },
+        onAbort: () => { openHeld--; }
+      };
+    };
+    const transport = transportRoutes({
+      // 两条同类都使用同一暂停闸门：无论识别/入队先后，活动的一篇/一个视频均暂停，避免第二个先完成造成测试竞态。
+      "/ca1": track({ ...htmlSpec(SAVED_HTML), holdBefore: articlesHoldGate }),
+      "/ca2": track({ ...htmlSpec(SAVED_HTML), holdBefore: articlesHoldGate }),
+      "/cv1.mp4": track(videoSpec(video1, { chunkSize: 512, holdAfterBytes: 512, holdGate: videoHoldGate })),
+      "/cv2.mp4": track(videoSpec(video2, { chunkSize: 512, holdAfterBytes: 512, holdGate: videoHoldGate })),
+      "/img/real.png": PNG_SPEC
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-close-both-");
+    const first = await openVideoArchive(t, {
+      dir, transport, validateVideo: makeFixtureValidator({ t: video1, u: video2 })
+    });
+    const id = randomUUID();
+    await sendMessage(first.env, {
+      id,
+      text: "关闭双队列 https://blog.qatopic.dev/ca1 https://blog.qatopic.dev/ca2 https://media.qatopic.dev/cv1.mp4 https://media.qatopic.dev/cv2.mp4"
+    });
+    const baseActivities = () => activity(first.env, id);
+    await waitCondition(async () => {
+      const current = await baseActivities();
+      return current.status === 200 &&
+        current.body.links.length === 4 &&
+        current.body.links.every(link => link.status === "running") &&
+        ["/ca1", "/ca2", "/cv1.mp4", "/cv2.mp4"].every(pathname =>
+          transport.requests.filter(options => options.path === pathname).length === 1) &&
+        openHeld === 2;
+    }, { timeout: 8000, message: "both queues active and queued before close" });
+    await first.archive.close();
+    articlesHoldResolve();
+    videoHoldResolve();
+    assert.equal(openHeld, 0, "关闭后活动文章与视频响应均中止/释放");
+    assert.deepEqual(await stageEntries(dir), [], "关闭后视频暂存清理");
+    assert.equal((await snapshotEntries(dir)).length, 0);
+    {
+      const db = readDb(dir);
+      try {
+        const rows = db.prepare("SELECT state, attempt, snapshot_id, error_code FROM archive_jobs WHERE message_id=? ORDER BY link_index").all(id);
+        assert.equal(rows.length, 4);
+        for (const row of rows) {
+          assert.equal(row.state, "pending");
+          assert.equal(row.attempt, 1);
+          assert.equal(row.snapshot_id, null);
+          assert.equal(row.error_code, null);
+        }
+      } finally { db.close(); }
+    }
+
+    const transport2 = transportRoutes({
+      "/ca1": () => htmlSpec(SAVED_HTML),
+      "/ca2": () => htmlSpec(SAVED_HTML),
+      "/cv1.mp4": () => videoSpec(video1),
+      "/cv2.mp4": () => videoSpec(video2),
+      "/img/real.png": PNG_SPEC
+    });
+    const restarted = await openVideoArchive(t, {
+      dir, transport: transport2, validateVideo: makeFixtureValidator({ t: video1, u: video2 })
+    });
+    const saved = await waitFor(restarted.env, id, links => links.every(link => link.status === "saved"), { timeout: 8000 });
+    assert.equal(saved.links[2].kind, "video");
+    assert.equal(saved.links[3].kind, "video");
+    const restartedCounts = ["/ca1", "/ca2", "/cv1.mp4", "/cv2.mp4"].map(pathname =>
+      transport2.requests.filter(options => options.path === pathname).length);
+    for (const count of restartedCounts) assert.ok(count >= 1 && count <= 2, "每个排队项最多识别+取回各一次: " + count);
+    assert.equal(restartedCounts.reduce((sum, count) => sum + count, 0), 6,
+      "重启后 4 项中 2 项空闲复用（各1次），2 项排队识别+取回（各2次），合计 6 次");
+    assert.deepEqual(await readFile(path.join(
+      dir, "archives", "snapshots", saved.links[2].snapshotId, video1.sha256 + ".mp4"
+    )), video1.body);
+    assert.deepEqual(await readFile(path.join(
+      dir, "archives", "snapshots", saved.links[3].snapshotId, video2.sha256 + ".mp4"
+    )), video2.body);
+    assert.equal((await snapshotEntries(dir)).length, 4);
+    assert.deepEqual(await stageEntries(dir), []);
+    await restarted.archive.close();
+
+    const transport3 = transportRoutes({
+      "/ca1": () => htmlSpec(SAVED_HTML),
+      "/ca2": () => htmlSpec(SAVED_HTML),
+      "/cv1.mp4": () => videoSpec(video1),
+      "/cv2.mp4": () => videoSpec(video2),
+      "/img/real.png": PNG_SPEC
+    });
+    const reopened = await openVideoArchive(t, {
+      dir, transport: transport3, validateVideo: makeFixtureValidator({ t: video1, u: video2 })
+    });
+    await sleep(100);
+    assert.equal(transport3.requests.length, 0, "已发布副本重启后不重新识别或下载");
+    assert.equal((await activity(reopened.env, id)).body.links.every(link => link.status === "saved"), true);
+    await reopened.archive.close();
+  }
+
+  // 3) 识别超时只影响该链接：一条响应头迟迟不返回链接 timeout，同条与后续文章继续保存。
+  {
+    const transport = transportRoutes({
+      "/hang": () => ({ ...htmlSpec(HOME_HTML), delayMs: 600 }),
+      "/plain": () => htmlSpec(SAVED_HTML),
+      "/img/real.png": PNG_SPEC,
+      "/later": () => htmlSpec(HOME_HTML)
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-recognize-timeout-");
+    const opened = await openVideoArchive(t, {
+      dir, transport, limits: { ...ARCHIVE_LIMITS, requestTimeoutMs: 250, jobTimeoutMs: 1500 }
+    });
+    const id = randomUUID();
+    await sendMessage(opened.env, {
+      id,
+      text: "识别超时 https://media.qatopic.dev/hang https://blog.qatopic.dev/plain"
+    });
+    const plainSaved = await waitFor(opened.env, id, links =>
+      links[0].status !== "saved" && links[1].status === "saved", { timeout: 1200 });
+    assert.equal(plainSaved.links[1].title, "本地保存文章");
+    const laterId = randomUUID();
+    await sendMessage(opened.env, { id: laterId, text: "超时后新链接 https://site.qatopic.dev/later" });
+    const laterSaved = await waitFor(opened.env, laterId, links => links[0].status === "bookmark", { timeout: 3000 });
+    assert.equal(laterSaved.links[0].title, "QA 合成站");
+    const settled = await waitFor(opened.env, id, links =>
+      links[0].status === "failed" && links[1].status === "saved", { timeout: 3000 });
+    assert.equal(settled.links[0].errorCode, "timeout");
+    assert.equal(settled.links[0].reason, "网站响应超时。");
+    assert.equal(settled.links[0].canRetry, true);
+    assert.equal("snapshotId" in settled.links[0], false);
+    const laterStill = await activity(opened.env, laterId);
+    assert.equal(laterStill.body.links[0].status, "bookmark");
+    assert.equal(transport.requests.filter(options => options.path === "/hang").length, 1);
+    assert.equal(transport.requests.filter(options => options.path === "/plain").length, 1);
+    assert.equal(transport.requests.filter(options => options.path === "/img/real.png").length, 1);
+    assert.equal(transport.requests.filter(options => options.path === "/later").length, 1);
+    assert.equal((await snapshotEntries(dir)).length, 1);
+    assert.deepEqual(await stageEntries(dir), []);
+    await opened.archive.close();
+  }
+
+  // 4) 正式取回时类型变化：视频→网页成功有限重分流，不发布旧视频、不丢任务、不泄漏名额/暂存；后续链接继续。
+  {
+    const blocker = syntheticVideo("J", { size: 2048 });
+    const flipVideo = syntheticVideo("K", { size: 2048 });
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let openVideos = 0;
+    const held = () => {
+      openVideos++;
+      return {
+        ...videoSpec(blocker, { chunkSize: 512, holdAfterBytes: 512, holdGate: gate }),
+        onDone: () => { openVideos--; },
+        onAbort: () => { openVideos--; }
+      };
+    };
+    let flipCalls = 0;
+    const transport = transportRoutes({
+      "/blocker.mp4": held,
+      "/flip-once.mp4": () => {
+        flipCalls++;
+        return flipCalls === 1 ? videoSpec(flipVideo) : htmlSpec(SAVED_HTML);
+      },
+      "/img/real.png": PNG_SPEC,
+      "/after": () => htmlSpec(HOME_HTML)
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-reroute-once-");
+    const baseValidate = makeFixtureValidator({ j: blocker, k: flipVideo });
+    const opened = await openVideoArchive(t, { dir, transport, validateVideo: baseValidate });
+    const blockerId = randomUUID();
+    await sendMessage(opened.env, { id: blockerId, text: "阻塞视频 https://media.qatopic.dev/blocker.mp4" });
+    await waitCondition(async () =>
+      transport.requests.filter(options => options.path === "/blocker.mp4").length === 1 &&
+      (await stageEntries(dir)).length === 1 && openVideos === 1,
+    { timeout: 8000, message: "reroute blocker active" });
+    const flipId = randomUUID();
+    await sendMessage(opened.env, { id: flipId, text: "类型变化 https://media.qatopic.dev/flip-once.mp4" });
+    await waitCondition(async () =>
+      transport.requests.filter(options => options.path === "/flip-once.mp4").length === 1 &&
+      (await activity(opened.env, flipId)).body?.links?.[0]?.status === "running",
+    { timeout: 8000, message: "flip target recognized as queued video" });
+    await sleep(60);
+    release();
+    await waitFor(opened.env, blockerId, links => links[0].status === "saved", { timeout: 5000 });
+    const flipSaved = await waitFor(opened.env, flipId, links => links[0].status === "saved", { timeout: 5000 });
+    assert.notEqual(flipSaved.links[0].kind, "video");
+    const flipMeta = await apiJson(opened.env, "/api/archives/" + flipSaved.links[0].snapshotId);
+    assert.equal(flipMeta.status, 200);
+    assert.ok(flipMeta.body.blocks.some(block => block.type === "heading"),
+      "应重分流为文章并保存网页正文");
+    const flipFiles = await readdir(path.join(dir, "archives", "snapshots", flipSaved.links[0].snapshotId));
+    assert.equal(flipFiles.some(name => name.endsWith(".mp4")), false, "不得发布旧视频文件");
+    assert.equal(flipCalls, 2, "识别 1 次视频 + 正式取回 1 次网页，重分流复用该响应不再请求");
+    assert.equal(transport.requests.filter(options => options.path === "/flip-once.mp4").length, 2);
+    assert.equal(baseValidate.calls.length, 1, "仅阻塞视频进入完整校验，重分流网页不校验视频");
+    assert.deepEqual(await readFile(path.join(
+      dir, "archives", "snapshots", flipSaved.links[0].snapshotId, PNG_HASH + ".png"
+    )), PNG);
+    assert.equal((await snapshotEntries(dir)).length, 2);
+    assert.deepEqual(await stageEntries(dir), []);
+
+    const afterId = randomUUID();
+    await sendMessage(opened.env, { id: afterId, text: "分流后继续 https://site.qatopic.dev/after" });
+    const afterSaved = await waitFor(opened.env, afterId, links => links[0].status === "bookmark");
+    assert.equal(afterSaved.links[0].title, "QA 合成站");
+    assert.equal(transport.requests.filter(options => options.path === "/after").length, 1);
+    await opened.archive.close();
+  }
+
+  // 5) 类型反复变化超过 2 次：type_changed 失败，不发布、不丢其他任务、不泄漏名额或暂存，后续链接继续。
+  {
+    let webBlockerResolve;
+    const webBlockerGate = new Promise(resolve => { webBlockerResolve = resolve; });
+    let video1Resolve;
+    const video1Gate = new Promise(resolve => { video1Resolve = resolve; });
+    let video2Resolve;
+    const video2Gate = new Promise(resolve => { video2Resolve = resolve; });
+    const webBlocker = { ...htmlSpec(SAVED_HTML), holdBefore: webBlockerGate };
+    const videoBlocker1 = syntheticVideo("L", { size: 2048 });
+    const videoBlocker2 = syntheticVideo("M", { size: 2048 });
+    const flipVideo = syntheticVideo("N", { size: 2048 });
+    const afterVideo = syntheticVideo("O", { size: 1536 });
+    let flipCalls = 0;
+    const transport = transportRoutes({
+      "/w-hold": () => webBlocker,
+      "/v-hold.mp4": () => videoSpec(videoBlocker1, { chunkSize: 512, holdAfterBytes: 512, holdGate: video1Gate }),
+      "/v2-hold.mp4": () => videoSpec(videoBlocker2, { chunkSize: 512, holdAfterBytes: 512, holdGate: video2Gate }),
+      "/flip-many.mp4": () => {
+        flipCalls++;
+        return flipCalls % 2 === 1 ? videoSpec(flipVideo) : htmlSpec(SAVED_HTML);
+      },
+      "/after-bookmark": () => htmlSpec(HOME_HTML),
+      "/after-video.mp4": () => videoSpec(afterVideo),
+      "/img/real.png": PNG_SPEC
+    });
+    const dir = await tempDir(t, "shiji-qa-r4-reroute-many-");
+    const baseValidate = makeFixtureValidator({
+      l: videoBlocker1, m: videoBlocker2, n: flipVideo, o: afterVideo
+    });
+    const opened = await openVideoArchive(t, { dir, transport, validateVideo: baseValidate });
+    const countPath = pathname => transport.requests.filter(options => options.path === pathname).length;
+
+    const webId = randomUUID();
+    await sendMessage(opened.env, { id: webId, text: "阻塞文章 https://blog.qatopic.dev/w-hold" });
+    await waitCondition(async () =>
+      countPath("/w-hold") === 1 && transport.responses.length === 1,
+    { timeout: 8000, message: "web blocker active for reroute limit" });
+    await sleep(60);
+    const video1Id = randomUUID();
+    await sendMessage(opened.env, { id: video1Id, text: "阻塞视频1 https://media.qatopic.dev/v-hold.mp4" });
+    await waitCondition(async () =>
+      countPath("/v-hold.mp4") === 1 && (await stageEntries(dir)).length === 1,
+    { timeout: 8000, message: "video blocker 1 active for reroute limit" });
+    await sleep(60);
+    const flipId = randomUUID();
+    await sendMessage(opened.env, { id: flipId, text: "反复变化 https://media.qatopic.dev/flip-many.mp4" });
+    await waitCondition(async () =>
+      countPath("/flip-many.mp4") === 1 &&
+      (await activity(opened.env, flipId)).body?.links?.[0]?.status === "running",
+    { timeout: 8000, message: "flip-many queued in video queue" });
+
+    video1Resolve();
+    await waitFor(opened.env, video1Id, links => links[0].status === "saved", { timeout: 5000 });
+    await waitCondition(async () => countPath("/flip-many.mp4") === 2,
+      { timeout: 8000, message: "flip-many formal video fetch 1 returns web queued behind web blocker" });
+    const flipWaitingWeb = await activity(opened.env, flipId);
+    assert.equal(flipWaitingWeb.body.links[0].status, "running", "类型变化后任务仍在队列中，不丢任务");
+
+    const video2Id = randomUUID();
+    await sendMessage(opened.env, { id: video2Id, text: "阻塞视频2 https://media.qatopic.dev/v2-hold.mp4" });
+    await waitCondition(async () =>
+      countPath("/v2-hold.mp4") === 1 && (await activity(opened.env, video2Id)).body?.links?.[0]?.status === "running",
+    { timeout: 8000, message: "video blocker 2 active while flip waits web queue" });
+    await sleep(60);
+
+    webBlockerResolve();
+    await waitFor(opened.env, webId, links => links[0].status === "saved", { timeout: 5000 });
+    await waitCondition(async () => countPath("/flip-many.mp4") === 3,
+      { timeout: 8000, message: "flip-many formal web fetch returns video queued behind video blocker 2" });
+    const flipWaitingVideo = await activity(opened.env, flipId);
+    assert.equal(flipWaitingVideo.body.links[0].status, "running", "第二次类型变化后任务仍保留并排队");
+
+    video2Resolve();
+    await waitFor(opened.env, video2Id, links => links[0].status === "saved", { timeout: 5000 });
+    const flipFailed = await waitFor(opened.env, flipId, links => links[0].status === "failed", { timeout: 5000 });
+    assert.equal(flipFailed.links[0].errorCode, "type_changed");
+    assert.equal(flipFailed.links[0].reason, "链接返回的内容类型反复变化，未保存服务器副本。");
+    assert.equal(flipFailed.links[0].canRetry, true);
+    assert.equal("snapshotId" in flipFailed.links[0], false);
+    assert.equal(flipCalls, 4, "识别 1 次 + 三次正式取回（video/web/video）后超过 2 次重分流上限");
+    assert.equal(countPath("/flip-many.mp4"), 4);
+    assert.equal(baseValidate.calls.length, 2, "仅两个阻塞视频进入完整校验");
+    assert.equal((await snapshotEntries(dir)).length, 3, "仅阻塞文章与两个视频发布快照");
+    assert.deepEqual(await stageEntries(dir), [], "type_changed 失败后台清理暂存，不遗留半成品");
+
+    const afterId = randomUUID();
+    await sendMessage(opened.env, { id: afterId, text: "失败后网页继续 https://site.qatopic.dev/after-bookmark" });
+    const afterBookmark = await waitFor(opened.env, afterId, links => links[0].status === "bookmark");
+    assert.equal(afterBookmark.links[0].title, "QA 合成站");
+    const afterVideoId = randomUUID();
+    await sendMessage(opened.env, { id: afterVideoId, text: "失败后视频继续 https://media.qatopic.dev/after-video.mp4" });
+    const afterVideoSaved = await waitFor(opened.env, afterVideoId, links => links[0].status === "saved", { timeout: 5000 });
+    assert.equal(afterVideoSaved.links[0].kind, "video");
+    assert.equal(baseValidate.calls.length, 3, "后续链接名额未被 type_changed 任务泄漏");
+    assert.equal((await snapshotEntries(dir)).length, 4);
+    assert.deepEqual(await stageEntries(dir), []);
+    await opened.archive.close();
+  }
 });

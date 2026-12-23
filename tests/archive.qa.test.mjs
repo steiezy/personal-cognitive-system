@@ -916,7 +916,8 @@ test("R79 页面分类与附言无关：书签/文章/暂不确定按页面判�
     .filter(options => !options.path.startsWith("/img/")).length -
     transport.requests.slice(0, requestsBeforeVariants).filter(options => !options.path.startsWith("/img/")).length;
   const variantImageRequests = transport.requests.filter(options => options.path === "/img/real.png").length - imageBeforeVariants;
-  assert.equal(variantPageRequests, variants.length * 2, "每条消息仅各取一份链接 HTML");
+  // 双队列语义：空闲链接识别后直接交接同一响应（1 次请求）；因网页队列忙而排队的链接为有限识别 1 次 + 正式取回 1 次（至多 2 次），不算重复下载。
+  assert.equal(variantPageRequests, variants.length * 3, "每条消息两条链接：1 条空闲复用 + 1 条有限识别后正式取回（3 次 HTTP，合计每条链接完整处理一次）");
   assert.equal(variantImageRequests, variants.length, "每篇文章各取一次配图，书签不取配图");
   assert.equal(transport.requests.some(options => options.path === "/img/logo.png"), false, "书签不得请求页面图片");
   const snapshotDirs = await readdir(path.join(vaultDir, "archives", "snapshots"));
@@ -984,7 +985,8 @@ test("R79 页面分类与附言无关：书签/文章/暂不确定按页面判�
   assert.equal(rejudge.body.links[0].status, "pending");
   rejudgeActivity = await waitFor(env, rejudgeId, links => links[0].status === "saved");
   assert.equal(rejudgeActivity.links[0].title, "合成教程：从零开始");
-  assert.deepEqual(forceFlags.filter(flag => flag.path === "/unknown-rejudge").map(flag => flag.forceArticle), [false, false]);
+  assert.deepEqual(forceFlags.filter(flag => flag.path === "/unknown-rejudge").map(flag => flag.forceArticle), [false, false, false, false],
+    "双队列下自动识别+页面处理与重新判断后的识别+页面处理均不强制转存");
 
   const manualId = crypto.randomUUID();
   await sendMessage(env, { id: manualId, text: "只保存，不分析 https://note.qatopic.dev/unknown-manual" });
@@ -998,7 +1000,8 @@ test("R79 页面分类与附言无关：书签/文章/暂不确定按页面判�
   const manualSnapshot = await api(env, "/api/archives/" + manualActivity.links[0].snapshotId);
   assert.equal(manualSnapshot.status, 200);
   assert.ok(manualSnapshot.body.blocks.some(block => block.type === "paragraph" && block.text.includes("信息不足")));
-  assert.deepEqual(forceFlags.filter(flag => flag.path === "/unknown-manual").map(flag => flag.forceArticle), [false, true]);
+  assert.deepEqual(forceFlags.filter(flag => flag.path === "/unknown-manual").map(flag => flag.forceArticle), [false, false, true, true],
+    "自动识别阶段不强制，手动转存后的识别与处理均携带强制标记");
   // 已保存/无法判定之外的旧版本或无效链接位置被拒绝。
   const staleRevision = await api(env, `/api/messages/${manualId}/archive/rejudge`, {
     method: "POST", json: { revision: "not-the-revision", linkIndex: 0 }
@@ -1021,7 +1024,7 @@ test("R79 页面分类与附言无关：书签/文章/暂不确定按页面判�
   assert.equal(manualLogin.status, 200);
   loginActivity = await waitFor(env, loginId, links => links[0].status === "failed");
   assert.equal(loginActivity.links[0].errorCode, "login_required");
-  assert.deepEqual(forceFlags.filter(flag => flag.path === "/login").map(flag => flag.forceArticle), [false, true]);
+  assert.deepEqual(forceFlags.filter(flag => flag.path === "/login").map(flag => flag.forceArticle), [false, false, true, true]);
 
   // 历史笔记（无提交标记）：不自动抓取，状态暂不确定；手动重新判断按同样页面分类规则处理。
   const historyId = crypto.randomUUID();
@@ -1776,8 +1779,14 @@ test("R72/R75/R79 提交标记恢复：保存与派发之间中断按页面分�
   const ambiguousActivity = await waitFor(env, ambiguousId, links => links[0].status === "uncertain");
   assert.equal(ambiguousActivity.links[0].errorCode, "classification_insufficient");
   await sleep(60);
-  const requestPaths = transport.requests.map(options => options.path).sort();
-  assert.deepEqual(requestPaths, ["/", "/img/real.png", "/learn/guide?token=secret", "/unknown"]);
+  // 双队列语义：3 条链接中 1 条空闲复用响应（1 次请求），另 2 条排队后各为有限识别 1 次 + 正式取回 1 次（各 2 次）；配图只完整取回 1 次，不把有限识别算作重复下载。
+  const pageCount = pathname => transport.requests.filter(options => options.path === pathname).length;
+  const pageCounts = [
+    pageCount("/"), pageCount("/learn/guide?token=secret"), pageCount("/unknown")
+  ].sort((left, right) => left - right);
+  assert.deepEqual(pageCounts, [1, 2, 2], "三条链接：一条空闲复用 1 次，两条排队各识别+取回 2 次");
+  assert.equal(transport.requests.length, 6);
+  assert.equal(pageCount("/img/real.png"), 1);
   assert.equal(transport.requests.some(options => options.path === "/img/logo.png"), false, "书签不得请求配图");
   const mismatchActivity = await activity(env, mismatchId);
   assert.equal(mismatchActivity.body.links[0].status, "uncertain");
@@ -1855,17 +1864,21 @@ test("R72/R75 归档恢复：无提交标记时 200 等权重试仍按页面分�
     links[0].status === "bookmark" && links[1].status === "saved");
   const savedSnapshotId = settled.links[1].snapshotId;
   assert.equal(settled.links[1].title, "合成教程：从零开始");
-  assert.equal(transport.requests.filter(options => options.path === "/").length, 1);
-  assert.equal(transport.requests.filter(options => options.path.startsWith("/learn/guide")).length, 1);
-  assert.equal(transport.requests.filter(options => options.path === "/img/real.png").length, 1);
+  // 双队列语义：两条链接中 1 条空闲复用响应（1 次请求），另 1 条有限识别后正式取回（2 次请求）；合计 3 次页面请求，不把识别算作重复下载。
+  const homeRequestsAfterReplay = transport.requests.filter(options => options.path === "/").length;
+  const guideRequestsAfterReplay = transport.requests.filter(options => options.path.startsWith("/learn/guide")).length;
+  assert.ok(homeRequestsAfterReplay >= 1 && homeRequestsAfterReplay <= 2, "首页请求应至多识别+取回各一次: " + homeRequestsAfterReplay);
+  assert.ok(guideRequestsAfterReplay >= 1 && guideRequestsAfterReplay <= 2, "文章请求应至多识别+取回各一次: " + guideRequestsAfterReplay);
+  assert.equal(homeRequestsAfterReplay + guideRequestsAfterReplay, 3, "两条链接合计 3 次（空闲复用 1 + 有限识别/正式取回 2）");
+  assert.equal(transport.requests.filter(options => options.path === "/img/real.png").length, 1, "配图只完整取回一次");
   assert.equal(transport.requests.some(options => options.path === "/img/logo.png"), false);
   // 再次等权重试不重复建任务或抓取，快照不变；冲突正文 409 不改变任务。
   const replayAgain = await sendMessage(env, { id, text });
   assert.equal(replayAgain.status, 200);
   assert.equal(replayAgain.body.archive?.queued, 0);
   await sleep(80);
-  assert.equal(transport.requests.filter(options => options.path === "/").length, 1);
-  assert.equal(transport.requests.filter(options => options.path.startsWith("/learn/guide")).length, 1);
+  assert.equal(transport.requests.filter(options => options.path === "/").length, homeRequestsAfterReplay);
+  assert.equal(transport.requests.filter(options => options.path.startsWith("/learn/guide")).length, guideRequestsAfterReplay);
   assert.equal(transport.requests.filter(options => options.path === "/img/real.png").length, 1);
   const conflict = await sendMessage(env, { id, text: text + "改写" });
   assert.equal(conflict.status, 409);
@@ -2304,13 +2317,27 @@ test("R72/R75/R79 逐条重试：指定 linkIndex 仅重试目标，非法/越�
       `${title}的第二段正文，继续补充内容以确保正文抽取检查通过并可以独立阅读。`
     ]
   });
+  // 双队列下识别与正式取回可能各发一次请求；由测试在重试前显式切换响应，避免按请求次数误把识别当正式次数。
+  let aGood = false;
+  let bGood = false;
+  let legacyGood = false;
   const transport = fixtureRoutes({
-    "/mix-a": () => htmlPage(bump("/mix-a") === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML),
-    "/mix-b": () => bump("/mix-b") === 1 ? { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("unavailable") } : htmlPage(retryArticle("B 重试成功文章")),
+    "/mix-a": () => { bump("/mix-a"); return htmlPage(aGood ? GOOD_ONLY_HTML : PARTIAL_HTML); },
+    "/mix-b": () => {
+      bump("/mix-b");
+      return bGood
+        ? htmlPage(retryArticle("B 重试成功文章"))
+        : { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("unavailable") };
+    },
     "/mix-c": () => { bump("/mix-c"); return htmlPage(SAVED_HTML); },
     "/mix-d": () => { bump("/mix-d"); return htmlPage(UPDATES_DIRECTORY_HTML); },
-    "/legacy-a": () => htmlPage(bump("/legacy-a") === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML),
-    "/legacy-b": () => bump("/legacy-b") === 1 ? { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("unavailable") } : htmlPage(retryArticle("旧重试 B 成功"))
+    "/legacy-a": () => { bump("/legacy-a"); return htmlPage(legacyGood ? GOOD_ONLY_HTML : PARTIAL_HTML); },
+    "/legacy-b": () => {
+      bump("/legacy-b");
+      return legacyGood
+        ? htmlPage(retryArticle("旧重试 B 成功"))
+        : { status: 503, headers: { "content-type": "text/html; charset=utf-8" }, body: Buffer.from("unavailable") };
+    }
   });
   const dir = await tempDir(t, "shiji-qa-per-link-");
   const vault = await openVault(dir);
@@ -2326,9 +2353,16 @@ test("R72/R75/R79 逐条重试：指定 linkIndex 仅重试目标，非法/越�
   assert.equal(activityBody.links[2].snapshotId, cOld.snapshotId);
   assert.equal("previousSnapshotId" in activityBody.links[2], false);
   assert.equal("previousSnapshotId" in activityBody.links[3], false);
-  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 1], ["/mix-b", 1], ["/mix-c", 1], ["/mix-d", 1]]);
+  // 双队列语义：每个链接至多有限识别 1 次 + 正式取回 1 次（HTTP 1~2 次）；/mix-b 识别即 503 失败为 1 次，不算重复下载。
+  const initialCounts = Object.fromEntries(counts);
+  assert.equal(initialCounts["/mix-b"], 1, "B 识别即 503 失败只请求 1 次");
+  for (const pathname of ["/mix-a", "/mix-c", "/mix-d"]) {
+    assert.ok(initialCounts[pathname] >= 1 && initialCounts[pathname] <= 2,
+      `${pathname} 应至多一次识别+一次正式取回，实际 ${initialCounts[pathname]}`);
+  }
 
   // 只重试 B（linkIndex 1）：A/C/D 状态与快照不变、不重抓。
+  bGood = true;
   const retryB = await api(env, `/api/messages/${id}/archive/retry`, {
     method: "POST", json: { revision: activityBody.revision, linkIndex: 1 }
   });
@@ -2343,7 +2377,12 @@ test("R72/R75/R79 逐条重试：指定 linkIndex 仅重试目标，非法/越�
   assert.equal(activityBody.links[0].snapshotId, aOld.snapshotId);
   assert.equal(activityBody.links[2].snapshotId, cOld.snapshotId);
   assert.equal(activityBody.links[3].bookmarkId, dOld.bookmarkId);
-  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 1], ["/mix-b", 2], ["/mix-c", 1], ["/mix-d", 1]]);
+  // B 重试时网页队列空闲，识别后复用同一响应完成（仅 B 新增 1 次 HTTP）；其他链接计数不变。
+  const afterB = Object.fromEntries(counts);
+  assert.equal(afterB["/mix-b"], initialCounts["/mix-b"] + 1);
+  for (const pathname of ["/mix-a", "/mix-c", "/mix-d"]) {
+    assert.equal(afterB[pathname], initialCounts[pathname], pathname + " 不应因重试 B 重抓");
+  }
 
   // 非法/越界 linkIndex 一律 400，不重试任何链接。
   for (const bad of [-1, 1.5, "0", null, true, 99, 4]) {
@@ -2354,7 +2393,7 @@ test("R72/R75/R79 逐条重试：指定 linkIndex 仅重试目标，非法/越�
     assert.match(result.body.error, /链接位置无效/u);
   }
   await sleep(50);
-  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 1], ["/mix-b", 2], ["/mix-c", 1], ["/mix-d", 1]]);
+  assert.deepEqual(Object.fromEntries(counts), afterB);
   // 指定已保存/书签链接为空操作，不重抓其他 partial。
   for (const index of [2, 3]) {
     const noop = await api(env, `/api/messages/${id}/archive/retry`, {
@@ -2364,9 +2403,10 @@ test("R72/R75/R79 逐条重试：指定 linkIndex 仅重试目标，非法/越�
     assert.equal(noop.body.links[0].status, "partial");
   }
   await sleep(50);
-  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 1], ["/mix-b", 2], ["/mix-c", 1], ["/mix-d", 1]]);
+  assert.deepEqual(Object.fromEntries(counts), afterB);
 
   // 只重试 A（linkIndex 0）：生成新快照，旧快照仍按原 id 读取，B/C/D 不重抓。
+  aGood = true;
   const retryA = await api(env, `/api/messages/${id}/archive/retry`, {
     method: "POST", json: { revision: activityBody.revision, linkIndex: 0 }
   });
@@ -2377,7 +2417,12 @@ test("R72/R75/R79 逐条重试：指定 linkIndex 仅重试目标，非法/越�
   assert.equal(activityBody.links[1].snapshotId, bRetrySnapshotId);
   assert.equal(activityBody.links[2].snapshotId, cOld.snapshotId);
   assert.equal(activityBody.links[3].bookmarkId, dOld.bookmarkId);
-  assert.deepEqual([...counts.entries()].sort(), [["/mix-a", 2], ["/mix-b", 2], ["/mix-c", 1], ["/mix-d", 1]]);
+  // A 重试网页队列空闲，复用识别响应完成（仅 A 新增 1 次 HTTP）；B/C/D 不重抓。
+  const afterA = Object.fromEntries(counts);
+  assert.equal(afterA["/mix-a"], afterB["/mix-a"] + 1);
+  for (const pathname of ["/mix-b", "/mix-c", "/mix-d"]) {
+    assert.equal(afterA[pathname], afterB[pathname], pathname + " 不应因重试 A 重抓");
+  }
   assert.equal((await api(env, "/api/archives/" + aOld.snapshotId)).status, 200, "旧未存全快照仍可按原 id 读取");
 
   // 缺省 linkIndex 保留旧语义：重试全部可重试链接。
@@ -2385,14 +2430,21 @@ test("R72/R75/R79 逐条重试：指定 linkIndex 仅重试目标，非法/越�
   await sendMessage(env, { id: legacyId, text: "旧语义 https://mix.qatopic.dev/legacy-a https://mix.qatopic.dev/legacy-b" });
   let legacyActivity = await waitFor(env, legacyId, links =>
     links[0].status === "partial" && links[1].status === "failed");
+  const legacyBeforeA = counts.get("/legacy-a") ?? 0;
+  const legacyBeforeB = counts.get("/legacy-b") ?? 0;
+  legacyGood = true;
   const legacyRetry = await api(env, `/api/messages/${legacyId}/archive/retry`, {
     method: "POST", json: { revision: legacyActivity.revision }
   });
   assert.equal(legacyRetry.status, 200, JSON.stringify(legacyRetry.body));
   assert.deepEqual(legacyRetry.body.links.map(link => link.status), ["pending", "pending"]);
   legacyActivity = await waitFor(env, legacyId, links => links.every(link => link.status === "saved"));
-  assert.equal(counts.get("/legacy-a"), 2);
-  assert.equal(counts.get("/legacy-b"), 2);
+  // 缺省重试两条同时入队：一条空闲复用识别响应（新增 1 次 HTTP），另一条排队后为有限识别+正式取回（新增 2 次，不算重复下载）。
+  const legacyDeltas = [
+    counts.get("/legacy-a") - legacyBeforeA,
+    counts.get("/legacy-b") - legacyBeforeB
+  ].sort((left, right) => left - right);
+  assert.deepEqual(legacyDeltas, [1, 2], "重试两条链接：一条空闲复用新增 1 次、一条排队识别+取回新增 2 次");
   await archive.close();
 });
 

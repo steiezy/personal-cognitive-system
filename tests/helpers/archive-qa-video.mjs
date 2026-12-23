@@ -258,12 +258,15 @@ export function createVideoTransport(handler, { lookup: lookupOverride, hostReco
     let destroyed = false;
     let response = null;
     let startTimer = null;
+    let releaseResponseGate = null;
+    const responseGateAbort = new Promise(resolve => { releaseResponseGate = resolve; });
     req.destroy = () => {
       destroyed = true;
       if (startTimer) {
         clearTimeout(startTimer);
         startTimer = null;
       }
+      releaseResponseGate?.();
       response?._qaCancel?.();
     };
     req.end = () => {
@@ -281,6 +284,10 @@ export function createVideoTransport(handler, { lookup: lookupOverride, hostReco
         if (spec?.error) {
           req.emit("error", spec.error);
           return;
+        }
+        if (spec?.responseGate) {
+          await Promise.race([Promise.resolve(spec.responseGate), responseGateAbort]);
+          if (destroyed) return;
         }
         const deliver = () => {
           if (destroyed) return;

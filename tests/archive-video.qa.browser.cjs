@@ -342,9 +342,11 @@ if (ffmpegPath) {
     assert.equal(/token=|secret|#frag/u.test(avManifestRaw + noAudioManifestRaw), false);
     assert.deepEqual(await readFile(path.join(vault.dir, "archives", "snapshots", avSnapshotId, fixtures.av.sha256 + ".mp4")), fixtures.av.body);
     assert.deepEqual(await readFile(path.join(vault.dir, "archives", "snapshots", noAudioSnapshotId, fixtures.noaudio.sha256 + ".mp4")), fixtures.noaudio.body);
+    // 双队列下每次抓取经历识别与交接/正式取回两个阶段日志（空闲复用同一 HTTP 响应，发布次数各 1）。两次消息串行，视频队列空闲，故各 2 个阶段。
     let calls = await readCalls(callsFile);
-    assert.equal(countCalls(calls, "article", avUrl), 1);
-    assert.equal(countCalls(calls, "article", noAudioUrl), 1);
+    assert.equal(countCalls(calls, "article", avUrl), 2);
+    assert.equal(countCalls(calls, "article", noAudioUrl), 2);
+    assert.equal((await readdir(path.join(vault.dir, "archives", "staging"))).length, 0);
 
     // 原站断开并重启服务，使用全新浏览器会话从搜索进入原消息并播放。
     await stopService(mock.child, "archive-video.qa.browser playback-mock");
@@ -469,10 +471,12 @@ if (ffmpegPath) {
     await waitRowState(videoRow, "saved", { timeout: 12000 });
     assert.equal(await videoRow.locator(".archive-video-meta").textContent(), "320×240 · 00:03 · 含原声");
     assert.equal(await bookmarkRow.locator(".archive-state").textContent(), "已收藏");
+    // 阶段日志各 2 次（识别 + 交接/正式取回）；每条链接只发布 1 次（视频快照/文章快照/书签各 1）。
     let calls = await readCalls(callsFile);
-    assert.equal(countCalls(calls, "article", slowVideoUrl), 1);
-    assert.equal(countCalls(calls, "article", articleUrl), 1);
-    assert.equal(countCalls(calls, "article", bookmarkUrl), 1);
+    assert.equal(countCalls(calls, "article", slowVideoUrl), 2);
+    assert.equal(countCalls(calls, "article", articleUrl), 2);
+    assert.equal(countCalls(calls, "article", bookmarkUrl), 2);
+    assert.equal((await readdir(path.join(vault.dir, "archives", "staging"))).length, 0);
 
     // 失败视频：原因明确、不显示播放入口、原话和链接保留。
     const flakyUrl = "https://media.qatopic.dev/video/flaky.mp4";
@@ -487,7 +491,7 @@ if (ffmpegPath) {
     assert.equal(await flaky.article.locator(".message-text").textContent(), flakyText);
     assert.equal(await flaky.article.getByRole("link", { name: flakyUrl, exact: true }).getAttribute("href"), flakyUrl);
     calls = await readCalls(callsFile);
-    assert.equal(countCalls(calls, "article", flakyUrl), 1);
+    assert.equal(countCalls(calls, "article", flakyUrl), 2);
     const slowHrefBefore = await videoRow.getByRole("link", { name: "播放服务器副本" }).getAttribute("href");
 
     // 界面单条重试：只提交 revision/linkIndex，只重抓失败链接，其他行不变。
@@ -501,10 +505,10 @@ if (ffmpegPath) {
     assert.equal(retryPayload.linkIndex, 0);
     await waitRowState(flakyRow, "saved", { timeout: 12000 });
     calls = await readCalls(callsFile);
-    assert.equal(countCalls(calls, "article", flakyUrl), 2);
-    assert.equal(countCalls(calls, "article", slowVideoUrl), 1);
-    assert.equal(countCalls(calls, "article", articleUrl), 1);
-    assert.equal(countCalls(calls, "article", bookmarkUrl), 1);
+    assert.equal(countCalls(calls, "article", flakyUrl), 4, "重试仅目标新增一次识别+交接阶段（原 2 + 重试 2）");
+    assert.equal(countCalls(calls, "article", slowVideoUrl), 2);
+    assert.equal(countCalls(calls, "article", articleUrl), 2);
+    assert.equal(countCalls(calls, "article", bookmarkUrl), 2);
     assert.equal(await flakyRow.locator(".archive-video-meta").textContent(), "160×120 · 00:01 · 含原声");
     assert.equal(await videoRow.getByRole("link", { name: "播放服务器副本" }).getAttribute("href"), slowHrefBefore);
     const flakyHref = await flakyRow.getByRole("link", { name: "播放服务器副本" }).getAttribute("href");
