@@ -93,3 +93,52 @@
 - 未测/真机单列：未操作真实手机，真机跨设备播放、拖动、音频外放/耳机与弱网切换（H01 与第二包真机验收）未跑，390×844 模拟视口不能代签；真实公网视频站点/HLS/DASH/平台解析/转码、线上部署、GitHub Actions 真实运行与分支保护未执行；3 个 Linux R32 与 POSIX `chmod`/ACL 未在本机运行；真实 Vault/正式库未访问。无 FFmpeg 运行器上真实校验用例按设计不注册以保持 `# skipped 0`（确定性用例仍运行）。
 - 观察：**O-V1 已解释关闭**：开发确认首轮打包摘要差异仅来自全新检出 CRLF 与开发工作树 LF 新写文件的行尾字节，非产品差异；本轮从 `ef64b96` 干净 detached 检出独立打包得到上述新摘要并通过 `verify:release`。**O-V2 保留非阻断**：整体视频任务超时错误码为 `timeout`，校验工具内部超时为 `video_timeout`，两者均失败不发布。
 - 下一步：推送 `qa/002-archive` 并向 `main` 提草稿 PR，交送测方/Codex 审查与核对 GitHub Actions；未合并、未发布、未部署。
+
+## PR #20 复核修复复测 · 产品 4f2b3e5（2026-12-23，PASS）
+
+结论：**PASS（本机；GitHub Actions 待核）**。PR #20 复核提出的两项反例（三条慢视频排队时文章保存与等待连接有界；未知/已知长度不侵占磁盘预留）修复通过，独立新增两项回归并复测第二包全部验收项与全量回归通过。
+
+### 版本、接入与差异
+
+- 产品 SHA：`4f2b3e50bb68e07ba16316902417e9088a538400`（分支 `claude/002-archive`，父 `cc22ba148f1267a8ae95202b414772def15611e8`，其父为 QA 上一轮回执 `957b5e6aeb8333765d65539401123052acbd0eef`；工作区干净）。相对父 `cc22ba1` 仅改 `archive.mjs`、`archive-store.mjs`、`tests/archive.test.mjs`（+381/-53）；未改 ARCH/CI/权限/依赖/打包/客户端/API 约定；工单更新在 `cc22ba1`（新增「PR #20 复核修复」两项及平台选档说明，后者留到合并后，不在本轮范围）。
+- 修复核对：`archive.mjs` 用 `createVideoGate`（活动上限 1、等待上限 `maxConcurrentJobs - maxConcurrentVideos`=2）替代原信号量；等待视频进入 parked 且不计入通用任务槽（`parkedVideoJobs`），`freshJobs`/`deferredJobs` 与 `claimJobById` 让容量满后新入队请求优先尝试、历史积压留在 pending；新入队视频在等待满时以 `video_wait_full` 中止响应、回同 attempt `pending` 并被 defer，不残留暂存/连接；parked 任务仍受 `videoJobTimeoutMs` 与关闭中止；`videoStorageBudget` 统一计算 `freeSlack` / `archiveSlack`，声明长度先比余量、流式写入按累计 `written + chunk` 对比同一份余量，失败清理暂存且不覆盖旧副本；`openArchive` 支持可选 `freeDiskBytes` 注入。
+- QA 同一分支 `qa/002-archive`：因产品分支已包含上一轮回执，QA 直接干净快进 `957b5e6→4f2b3e5`（保留既有测试与回执，无合并提交）；新增独立两项回归到 `tests/archive-video.qa.test.mjs`（+473/-2），单独提交测试 SHA `5b74345e02dec515ef611a689e356c4f911bc676`；本回执单独提交 `tests/README.md` 与 `tests/evidence-002-archive-video.md`。
+- 工作台三份原文本轮逐个重新打开核对：`F:/AI Workplace/projects/pcs/README.md`、`F:/AI Workplace/coordination.md`、`F:/AI Workplace/development.md`。环境沿用并实测：Windows 11，Node `v26.13.1`，npm `12.2.3`，Edge `158.0.4370.61`（Playwright `1.65.1`，`msedge`），FFmpeg `9.0.2-essentials_build-www.gyan.dev`（`JOURNAL_FFMPEG`）；仅临时 Vault/数据目录与合成视频，未访问正式库/真实 Vault，未联网真实公网站点，未安装软件、未改全局配置、未部署。
+
+### 独立新增两项回归
+
+1. **`R72/R83 PR20 修复：三条慢视频占满通道时文章仍保存，等待连接有界、积压不重复下载，关闭与超时可恢复`**（`tests/archive-video.qa.test.mjs`）通过（1.03 s）：
+   - 同条 3 条不同 MP4 直链（均在首个 512 字节后暂停）：默认通道下稳定为 1 活动 + 2 等待共 3 条视频连接；仅活动视频有 1 个暂存目录，等待视频不落盘；此时单发文章立即 201 落盘并在慢视频仍全部 `running` 时 `saved`（正文快照与 PNG 配图可读）；放行后 3 条视频各自只请求 1 次、各发布 1 个快照且保存字节与原件一致，校验并发最大 1，暂存清空。
+   - 同条 5 条慢视频积压：仅建立 3 条视频连接（1 活动 + 2 等待，连接峰值=3）；第 4/5 条活动状态保持 `pending` 且网络请求为 0，不占用连接；满额时新发视频首次探测被中止并回到 `pending`（同 attempt 1、无暂存、无快照、不残留连接），释放后 5 条积压各请求 1 次、满额视频经重新排队共 2 次请求，6 条视频全部各发布 1 个快照且字节正确、连接/暂存归零。
+   - 3 条慢视频（1 活动 + 2 等待）暂停中关闭：3 个响应全部 `aborted`（未完成），暂存清空、快照 0，数据库 3 个任务全部 `pending`（attempt 1、无 snapshot/error）；重启后全部保存一次、字节正确。
+   - 等待视频超时：`videoJobTimeoutMs=250` 下 1 活动 + 2 等待三路均 `failed`、`errorCode=timeout`、原因“网站响应超时。”、响应全部中止、暂存清空、无快照。
+2. **`R78/R80 PR20 修复：64 MiB 预留 + 1024 B 可用空间下 16,671 B 视频带/不带 Content-Length 均在写前报 storage_full，清理暂存保留旧副本，恢复空间后精确预算重试成功`**（`tests/archive-video.qa.test.mjs`）通过（0.26 s）：
+   - 先保存旧视频副本；通过 `openArchive({ freeDiskBytes })` 模拟可用空间 = 默认 64 MiB 预留（`ARCHIVE_LIMITS.minFreeDiskBytes` 断言）+ 1,024 B，同一份 16,671 B 合成 MP4 按 512 B 分块：带 `Content-Length` 在暂存打开前直接 `storage_full`（无任何暂存残留）；不带 `Content-Length` 流式写入在侵占预留前 `storage_full`，暂存文件与目录清理、无快照；两者原因“存储空间不足，暂时无法保存视频。”，`canRetry=true`，原消息保留可搜，旧视频完整/后缀 Range 仍可读且字节一致。
+   - 恢复空间为恰好 64 MiB + 16,671 B（验证累计写入只对比同一份余量、不重复计入也不重复扣减），对两条失败消息分别 `archive/retry` 均成功保存 1 个新快照且字节逐字节一致（各 URL 共 2 次请求：失败 1 + 重试 1）；旧副本保持原 ID/原字节；暂存清空、总快照 3。
+
+### 真实 FFmpeg 用例执行结果（区分本机与 CI）
+
+- **本机（配置 `JOURNAL_FFMPEG` 为 FFmpeg 9.0.2）**：真实 FFmpeg 用例全部实际执行并通过。
+  - QA `tests/archive-video.qa.test.mjs` **17/17 通过**（9.64 s），其中真实 FFmpeg/真实媒体用例 3 项：「R78 本地 FFmpeg 校验：音画/无音轨成功，封面/纯音频/编码/截断/超限/超时/工具缺失失败，路径安全」「R78 真实 FFmpeg 归档：音画与无音轨保存成功且可独立解码，截断/非H264/MP3音轨/封面/纯音频/过长/校验超时失败不发布，单条重试转成功」「R76/R79 真实 local.mjs HTTP：视频 200/HEAD/206/416 字节与响应头，客户端断开后释放句柄并继续服务」；其余 14 项为确定性注入/合成样例（含新增两项与工具缺失 `video_tool_unavailable`）。
+  - 全量浏览器 **59/59 通过**（66.77 s），其中 QA 视频浏览器 4 项全部执行（3 项真实 FFmpeg/真实播放：音画与无音轨保存+断源重启全新 Edge 搜索进入实际解码拖动+零回源、混发慢视频/文章/书签与失败重试播放、`4f2b3e5` 交付包解包断源播放+首包图文；1 项始终运行 SQLite 404 用例）。
+- **CI / 无 FFmpeg 模拟（本机取消 `JOURNAL_FFMPEG` 且 PATH 无 `ffmpeg`）**：真实媒体用例按设计不注册（不产生 skip），确定性用例仍运行通过：QA API **14/14 通过**（6.51 s，0 跳过；缺少 3 项真实 FFmpeg 用例），QA 浏览器 **1/1 通过**（2.36 s，0 跳过；缺少 3 项真实媒体浏览器用例）；工具缺失场景由确定性 `video_tool_unavailable` 用例覆盖，但无 FFmpeg 运行器不覆盖真实 FFmpeg 解码/编码矩阵与真实播放媒体校验。实际 GitHub Actions 尚未运行/待核，预计 Linux 无 FFmpeg 任务 API 265 项、浏览器 56 项（含 3 个 Linux R32），不得以本机总数代替 CI 记录。
+
+### 复测执行结果与范围
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | 退出 0（QA 工作树与 `4f2b3e5` 干净 detached 工作树均通过） |
+| `npm run verify:quick` / `npm run lint` | 退出 0（R42–R44、R45–R52/R63 通过） |
+| 独立 `tests/archive-video.qa.test.mjs`（本机 FFmpeg） | **17/17 通过**，9.64 s；含新增两项 PR #20 回归、D9 复现及上一轮 15 项全部保持通过 |
+| 独立 `tests/archive.test.mjs`（开发用例） | **18/18 通过**，5.31 s（含开发新增两条：多条慢视频排队时文章保存、未知长度磁盘预算） |
+| `npm test` 全量 API（本机 FFmpeg） | 268 项：**265 通过 / 0 失败 / 3 Linux R32 跳过**，126.67 s |
+| `npm run test:browser` 全量浏览器（本机 FFmpeg） | **59/59 通过 / 0 失败 / 0 跳过**，66.77 s（交付包用例使用 `4f2b3e5` 解包目录） |
+| 产品 `4f2b3e5` 干净 detached 工作树 `pack:release` | 通过：`files=1374`，`packageSha256=6023efd60cf1ef1ab1a335abd08e6846370729db8b0d4d19297daaf116d5e6cf`，`manifestSha256=2df458c1b6cd6c6cb8dd625ef077dfa12218159b4220ed185695a6f0123d8187`，`revision=4f2b3e50bb68e07ba16316902417e9088a538400` |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)`；解包 1374 文件含 `archive-video.mjs`/`RELEASE-MANIFEST.json`、无媒体与本机工具路径 |
+
+日志：`C:/Users/Lenovo/AppData/Local/Temp/opencode/qa-002-video-r3-api-own.log`、`qa-002-video-r3-api-noffmpeg.log`、`qa-002-video-r3-browser-noffmpeg.log`、`qa-002-video-r3-dev-archive.log`、`qa-002-video-r3-full-api.log`、`qa-002-video-r3-full-browser.log`、`qa-002-video-r3-quick.log`、`qa-002-video-r3-lint.log`、`qa-002-video-r3-npmci.log`、`qa-002-video-r3-testsci.log`、`qa-002-video-r3-release/pack.log`、`qa-002-video-r3-release/verify-release.log`。
+
+- 第二包其余复核保持通过：R78 真实音画/无音轨保存与独立解码、断源重启全新 Edge 搜索进入实际拖动、零回源；真实 `local.mjs` HTTP 200/HEAD/206/416 与断开释放句柄；R76/R79 元数据与隔离/异常 404 不泄露、无后缀/通用类型/HTML `.mp4` 首包/伪装与跳转非公网/附言变体/旧清单与旧状态库迁移；R72/R75/R83 D9 回归、混发/重复提交/中断恢复/迟到 stale/旧 attempt/历史笔记/单条重试/旧副本；R78 失败与工具缺失不误报、单条重试、备份恢复与交付包解包断源播放及首包图文；001、草稿、搜索、非 Vault、第一包文章书签与质量/架构/隔离/发布用例全量通过。
+- 未测/真机单列（不变）：真实手机跨设备播放/拖动/音频外放/耳机与弱网、H01 与第二包真机验收未操作，390×844 模拟视口不能代签；真实公网视频站点/HLS/DASH/多档选档/平台解析/转码、线上部署、真实 GitHub Actions 与分支保护未执行；3 个 Linux R32 与 POSIX `chmod`/ACL 未在本机运行；真实 Vault/正式库未访问。平台选档按工单留到 PR #20 合入后，不在本轮范围。
+- 观察（非阻断）：**O-V1 已关闭**（行尾差异解释；本轮 `4f2b3e5` 干净 detached 打包摘要如上）；**O-V2 保留**（整体任务超时 `timeout` / 校验工具超时 `video_timeout`）。**O-R3-1**：若重启前数据库已留下 3 条 pending 慢视频与 1 条同样未开始的 pending 文章（运行中新增文章场景不受影响），重启后初始 claim 仍先领取 3 条视频并形成 1 活动 + 2 等待，历史 pending 文章会等视频容量释放后才处理（探针：3 条 held 视频 + 预置 pending 文章，300 ms 后文章仍 `pending`，释放后文章与 3 视频全部保存）；本轮两项验收与“关闭后重启视频全部恢复”均通过，若要求重启后历史 pending 文章也优先于满额视频队列，建议后续单独评估。
+- 下一步：更新原草稿 PR #20 的正文与验证摘要（保持 Draft，不新建 PR、不转 ready、不合并、不部署），回传产品/测试/回执 SHA 与限制；交送测方/Codex 复核并核对 GitHub Actions。
