@@ -1205,10 +1205,13 @@ test('归档书签、文章与暂不确定：各链接独立、附言不影响�
     assert.equal(/token=secret|javascript:|user:pass/iu.test(manifestText), false);
     messageIds.push({ id, activity });
   }
-  assert.equal(transport.requests.filter(options => options.path.startsWith('/mixed-home')).length, 4);
-  assert.equal(transport.requests.filter(options => options.path.startsWith('/mixed-post')).length, 4);
+  const homeTotal = transport.requests.filter(options => options.path.startsWith('/mixed-home')).length;
+  const postTotal = transport.requests.filter(options => options.path.startsWith('/mixed-post')).length;
+  assert.ok(homeTotal >= messageIds.length && homeTotal <= messageIds.length * 2, '网页忙时排队项至多一次识别和一次正式取回');
+  assert.ok(postTotal >= messageIds.length && postTotal <= messageIds.length * 2, '网页忙时排队项至多一次识别和一次正式取回');
+  assert.ok(homeTotal + postTotal >= messageIds.length * 2 && homeTotal + postTotal <= messageIds.length * 3);
   assert.equal(imageRequests.length, 4, '每篇文章各取一次配图，书签不取配图');
-  assert.equal(homeRequests.length, 4);
+  assert.equal(homeRequests.length, homeTotal);
   const snapshotDirs = await readdir(path.join(vaultDir, 'archives', 'snapshots'));
   assert.equal(snapshotDirs.length, 4);
   for (const { activity } of messageIds) {
@@ -1229,7 +1232,9 @@ test('归档书签、文章与暂不确定：各链接独立、附言不影响�
   })).status, 200);
   await sleep(40);
   assert.equal(transport.requests.length + imageRequests.length, callsBefore, '书签重试或手动操作不得重新联网');
-  assert.equal(forceFlags.filter(flag => flag.path === '/mixed-home').length, 4);
+  const homeFlags = forceFlags.filter(flag => flag.path === '/mixed-home');
+  assert.ok(homeFlags.length >= 4 && homeFlags.length <= 8);
+  assert.ok(homeFlags.every(flag => flag.forceArticle === false));
 
   // 暂不确定：保留链接和原因，可重新判断；重新判断沿用普通分类，不强制转存。
   const rejudgeId = crypto.randomUUID();
@@ -1249,7 +1254,9 @@ test('归档书签、文章与暂不确定：各链接独立、附言不影响�
   assert.equal(rejudge.body.links[0].status, 'pending');
   rejudgeActivity = await settle(rejudgeId, link => link.status === 'saved');
   assert.equal(rejudgeActivity.links[0].title, '重新判断后的文章');
-  assert.deepEqual(forceFlags.filter(flag => flag.path === '/unknown-rejudge').map(flag => flag.forceArticle), [false, false]);
+  const rejudgeFlags = forceFlags.filter(flag => flag.path === '/unknown-rejudge').map(flag => flag.forceArticle);
+  assert.equal(rejudgeFlags.length, 4);
+  assert.ok(rejudgeFlags.every(value => value === false));
 
   // 暂不确定：手动转存强制按正文保存，仍沿用登录与访问限制。
   const manualId = crypto.randomUUID();
@@ -1264,7 +1271,7 @@ test('归档书签、文章与暂不确定：各链接独立、附言不影响�
   assert.equal(manualActivity.links[0].title, '页面说明');
   const manualSnapshot = await api(env, '/api/archives/' + manualActivity.links[0].snapshotId);
   assert.equal(manualSnapshot.body.blocks.some(block => block.type === 'paragraph' && block.text.includes('信息不足')), true);
-  assert.deepEqual(forceFlags.filter(flag => flag.path === '/unknown-manual').map(flag => flag.forceArticle), [false, true]);
+  assert.deepEqual(forceFlags.filter(flag => flag.path === '/unknown-manual').map(flag => flag.forceArticle), [false, false, true, true]);
 
   const loginId = crypto.randomUUID();
   await sendMessage(env, { id: loginId, text: '登录页面 https://login.qatopic.dev/login-page' });
@@ -1278,7 +1285,7 @@ test('归档书签、文章与暂不确定：各链接独立、附言不影响�
   assert.equal(manualLogin.status, 200);
   loginActivity = await settle(loginId, link => link.status === 'failed');
   assert.equal(loginActivity.links[0].errorCode, 'login_required');
-  assert.deepEqual(forceFlags.filter(flag => flag.path === '/login-page').map(flag => flag.forceArticle), [false, true]);
+  assert.deepEqual(forceFlags.filter(flag => flag.path === '/login-page').map(flag => flag.forceArticle), [false, false, true, true]);
   await archive.close();
 });
 
@@ -2015,13 +2022,15 @@ test('归档调度：多条慢视频占满视频通道时文章仍能保存且�
   const videos = ['Q', 'R', 'S'].map(tag => ({ tag, path: '/slow-' + tag + '.mp4', body: fakeMp4Bytes(tag, 4096) }));
   let releaseGate;
   const gate = new Promise(resolve => { releaseGate = resolve; });
+  const completed = new Map();
   const routes = new Map(videos.map(video => [video.path, {
     status: 200,
     headers: { 'content-type': 'video/mp4', 'content-length': String(video.body.length) },
     body: video.body,
     chunkSize: 512,
     holdAfterBytes: 512,
-    holdGate: gate
+    holdGate: gate,
+    onDone: () => completed.set(video.path, (completed.get(video.path) || 0) + 1)
   }]));
   routes.set('/plain', {
     status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from(GO_HOME_HTML)
@@ -2049,14 +2058,16 @@ test('归档调度：多条慢视频占满视频通道时文章仍能保存且�
     assert.equal(posted.status, 201, JSON.stringify(posted.body));
     assert.equal(posted.body.archive.queued, 3);
     await waitForLink(env, videoMsg, link => link.status === 'running');
+    const activeHeld = () => transport.responses.filter(response =>
+      response.qaState.bytesSent >= 512 && !response.qaState.completed && !response.qaState.aborted).length;
+    const abortedResponses = () => transport.responses.filter(response => response.qaState.aborted).length;
     const heldDeadline = Date.now() + 3000;
     while (Date.now() < heldDeadline) {
-      const held = transport.responses.filter(response =>
-        response.qaState.bytesSent >= 512 && !response.qaState.completed && !response.qaState.aborted).length;
-      if (held === 3) break;
+      if (activeHeld() === 1 && abortedResponses() >= 2) break;
       await sleep(10);
     }
-    assert.equal(transport.responses.filter(response => !response.qaState.completed && !response.qaState.aborted).length, 3);
+    assert.equal(activeHeld(), 1, '视频下载占一个名额，只保留当前视频连接');
+    assert.ok(abortedResponses() >= 2, '排队视频只做有限识别并释放连接');
     const articleMsg = crypto.randomUUID();
     const articlePosted = await sendMessage(env, { id: articleMsg, text: '慢视频旁边继续发文章 https://blog.qatopic.dev/plain' });
     assert.equal(articlePosted.status, 201, JSON.stringify(articlePosted.body));
@@ -2069,11 +2080,183 @@ test('归档调度：多条慢视频占满视频通道时文章仍能保存且�
     const saved = await waitForLink(env, videoMsg, link => link.status === 'saved', 8000);
     assert.equal(new Set(saved.links.map(link => link.snapshotId)).size, 3);
     for (const video of videos) {
-      assert.equal(transport.requests.filter(request => request.path === video.path).length, 1);
+      const attempts = transport.requests.filter(request => request.path === video.path).length;
+      assert.ok(attempts >= 1 && attempts <= 2, '排队视频最多一次有限识别和一次正式取回');
+      assert.equal(completed.get(video.path), 1, '每个视频只完整下载一次');
     }
     assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
   } finally {
     releaseGate();
+    await archive.close();
+  }
+});
+
+test('归档调度：同条三条慢视频后的文章在视频放行前保存', async t => {
+  const vaultDir = await tempDir(t, 'shiji-archive-video-mixed-queue-');
+  const vault = await openVault(vaultDir);
+  const videos = ['Q', 'R', 'S'].map(tag => ({ tag, path: '/mixed-' + tag + '.mp4', body: fakeMp4Bytes(tag, 4096) }));
+  let releaseGate;
+  const gate = new Promise(resolve => { releaseGate = resolve; });
+  const completed = new Map();
+  const routes = new Map(videos.map(video => [video.path, {
+    status: 200,
+    headers: { 'content-type': 'video/mp4', 'content-length': String(video.body.length) },
+    body: video.body,
+    chunkSize: 512,
+    holdAfterBytes: 512,
+    holdGate: gate,
+    onDone: () => completed.set(video.path, (completed.get(video.path) || 0) + 1)
+  }]));
+  routes.set('/mixed-post', {
+    status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from(richTutorialHtml())
+  });
+  routes.set('/real.png', { status: 200, headers: { 'content-type': 'image/png' }, body: png });
+  const transport = createVideoTransport(options => {
+    const pathname = new URL(options.path, 'https://' + options.hostname).pathname;
+    return routes.get(pathname) ?? { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: (url, options) => fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    fetchImage: (url, options) => fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    validateVideo: async () => ({
+      container: 'mp4', videoCodec: 'h264', audioCodec: 'aac', hasAudio: true,
+      width: 320, height: 240, durationMs: 3000, frameCount: 30
+    })
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const messageId = crypto.randomUUID();
+    const posted = await sendMessage(env, {
+      id: messageId,
+      text: '同条混发 ' + videos.map(video => 'https://media.qatopic.dev' + video.path).join(' ') +
+        ' https://blog.qatopic.dev/mixed-post'
+    });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    assert.equal(posted.body.archive.queued, 4);
+    const activeHeld = () => transport.responses.filter(response =>
+      response.qaState.bytesSent >= 512 && !response.qaState.completed && !response.qaState.aborted).length;
+    const abortedResponses = () => transport.responses.filter(response => response.qaState.aborted).length;
+    const heldDeadline = Date.now() + 3000;
+    while (Date.now() < heldDeadline) {
+      if (activeHeld() === 1 && abortedResponses() >= 2) break;
+      await sleep(10);
+    }
+    const mixed = await waitForLink(env, messageId,
+      link => link.linkIndex < 3 ? link.status === 'running' : link.status === 'saved', 1500);
+    assert.equal(mixed.links[3].status, 'saved');
+    assert.equal(mixed.links[3].title, 'React 教程：思考方式');
+    assert.equal(transport.requests.filter(request => request.path === '/mixed-post').length, 1);
+    assert.equal(activeHeld(), 1, '视频放行前仅当前视频持有下载连接');
+    releaseGate();
+    const saved = await waitForLink(env, messageId, link => link.status === 'saved', 8000);
+    assert.equal(new Set(saved.links.map(link => link.snapshotId)).size, 4);
+    for (const video of videos) {
+      const attempts = transport.requests.filter(request => request.path === video.path).length;
+      assert.ok(attempts >= 1 && attempts <= 2, '排队视频最多一次有限识别和一次正式取回');
+      assert.equal(completed.get(video.path), 1, '每个视频只完整下载一次');
+    }
+    assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+  } finally {
+    releaseGate();
+    await archive.close();
+  }
+});
+
+test('归档调度：三条慢视频未返回响应头时另发的文章在视频放行前保存', async t => {
+  const vaultDir = await tempDir(t, 'shiji-archive-video-headers-queue-');
+  const vault = await openVault(vaultDir);
+  const videos = ['U', 'V', 'W'].map(tag => ({ tag, path: '/header-' + tag + '.mp4', body: fakeMp4Bytes(tag, 4096) }));
+  let releaseHeaders;
+  const headersGate = new Promise(resolve => { releaseHeaders = resolve; });
+  let releasePause;
+  const pauseGate = new Promise(resolve => { releasePause = resolve; });
+  const completed = new Map();
+  const videoRoutes = new Map(videos.map(video => [video.path, async () => {
+    await headersGate;
+    return {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(video.body.length) },
+      body: video.body,
+      chunkSize: 512,
+      holdAfterBytes: 512,
+      holdGate: pauseGate,
+      onDone: () => completed.set(video.path, (completed.get(video.path) || 0) + 1)
+    };
+  }]));
+  const transport = createVideoTransport(async options => {
+    const pathname = new URL(options.path, 'https://' + options.hostname).pathname;
+    if (videoRoutes.has(pathname)) return await videoRoutes.get(pathname)();
+    if (pathname === '/header-post') {
+      return {
+        status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from(richTutorialHtml())
+      };
+    }
+    if (pathname === '/real.png') {
+      return { status: 200, headers: { 'content-type': 'image/png' }, body: png };
+    }
+    return { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: (url, options) => fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    fetchImage: (url, options) => fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    validateVideo: async () => ({
+      container: 'mp4', videoCodec: 'h264', audioCodec: 'aac', hasAudio: true,
+      width: 320, height: 240, durationMs: 3000, frameCount: 30
+    })
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const videoId = crypto.randomUUID();
+    const videoPosted = await sendMessage(env, {
+      id: videoId,
+      text: '响应头前 ' + videos.map(video => 'https://media.qatopic.dev' + video.path).join(' ')
+    });
+    assert.equal(videoPosted.status, 201, JSON.stringify(videoPosted.body));
+    assert.equal(videoPosted.body.archive.queued, 3);
+    const requestDeadline = Date.now() + 3000;
+    while (Date.now() < requestDeadline) {
+      const requested = transport.requests.filter(request =>
+        videos.some(video => request.path === video.path)).length;
+      if (requested === 3 && transport.responses.length === 0) break;
+      await sleep(10);
+    }
+    const articleId = crypto.randomUUID();
+    const articlePosted = await sendMessage(env, {
+      id: articleId, text: '响应头前另发文章 https://blog.qatopic.dev/header-post'
+    });
+    assert.equal(articlePosted.status, 201, JSON.stringify(articlePosted.body));
+    assert.equal(articlePosted.body.archive.queued, 1);
+    releaseHeaders();
+    const activeHeld = () => transport.responses.filter(response =>
+      response.qaState.bytesSent >= 512 && !response.qaState.completed && !response.qaState.aborted).length;
+    const abortedResponses = () => transport.responses.filter(response => response.qaState.aborted).length;
+    const heldDeadline = Date.now() + 3000;
+    while (Date.now() < heldDeadline) {
+      if (activeHeld() === 1 && abortedResponses() >= 2) break;
+      await sleep(10);
+    }
+    const articleSaved = await waitForLink(env, articleId, link => link.status === 'saved', 1500);
+    assert.equal(articleSaved.links[0].title, 'React 教程：思考方式');
+    assert.equal(transport.requests.filter(request => request.path === '/header-post').length, 1);
+    const videosStillRunning = await api(env, `/api/messages/${videoId}/activity`);
+    assert.deepEqual(videosStillRunning.body.links.map(link => link.status), ['running', 'running', 'running']);
+    assert.equal(activeHeld(), 1, '视频放行前仅当前视频持有下载连接');
+    releasePause();
+    const videosSaved = await waitForLink(env, videoId, link => link.status === 'saved', 8000);
+    assert.equal(new Set(videosSaved.links.map(link => link.snapshotId)).size, 3);
+    for (const video of videos) {
+      const attempts = transport.requests.filter(request => request.path === video.path).length;
+      assert.ok(attempts >= 1 && attempts <= 2, '排队视频最多一次有限识别和一次正式取回');
+      assert.equal(completed.get(video.path), 1, '每个视频只完整下载一次');
+    }
+    assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+  } finally {
+    releaseHeaders();
+    releasePause();
     await archive.close();
   }
 });

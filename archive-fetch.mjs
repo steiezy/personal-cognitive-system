@@ -363,6 +363,7 @@ function requestStreamResponse(url, { address, family, timeoutMs, signal, accept
         const status = Number(response.statusCode ?? 0);
         const normalized = normalizeHeaders(response.headers);
         if (REDIRECT_STATUSES.has(status)) {
+          try { response.destroy?.(); } catch {}
           finish(null, { redirect: true, status, location: normalized.location ?? null });
           return;
         }
@@ -504,7 +505,174 @@ async function readHtmlBody(hop, { maxBytes, timeoutMs, signal }) {
   return Buffer.concat(chunks);
 }
 
-async function receiveVideoBody(hop, finalUrl, options, limits, deadline, signal) {
+function readResponsePrefix(hop, { timeoutMs, signal }) {
+  const { response, destroy } = hop;
+  const maxBytes = 64;
+  const step = 12;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    let ended = false;
+    let processing = false;
+    const chunks = [];
+    let total = 0;
+    const listeners = [];
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      for (const [emitter, event, handler] of listeners) {
+        try { emitter?.removeListener?.(event, handler); } catch {}
+      }
+      listeners.length = 0;
+    };
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) {
+        try { destroy?.(); } catch {}
+        reject(error);
+        return;
+      }
+      resolve(value);
+    };
+    const onAbort = () => finish(new ArchiveFetchError("aborted"));
+    if (signal?.aborted) {
+      finish(new ArchiveFetchError("aborted"));
+      return;
+    }
+    if (typeof signal?.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+      listeners.push([signal, "abort", onAbort]);
+    }
+    timer = setTimeout(() => finish(new ArchiveFetchError("timeout")), Math.max(1, timeoutMs));
+    const prefix = () => Buffer.concat(chunks);
+    const firstBoxReady = buffer => {
+      if (buffer.length < 12) return false;
+      const size = buffer.readUInt32BE(0);
+      const type = buffer.toString("latin1", 4, 8);
+      if (type !== "ftyp") return buffer.length >= maxBytes;
+      if (size < 12) return true;
+      const needed = Math.min(Math.max(size, 16), maxBytes);
+      return buffer.length >= needed || buffer.length >= maxBytes;
+    };
+    const drain = async () => {
+      if (processing || settled) return;
+      processing = true;
+      try {
+        while (!settled) {
+          const room = maxBytes - total;
+          if (room <= 0) {
+            finish(null, prefix());
+            return;
+          }
+          const chunk = typeof response.read === "function" ? response.read(Math.min(step, room)) : null;
+          if (chunk === null) break;
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (!buffer.length) break;
+          chunks.push(buffer);
+          total += buffer.length;
+          const head = prefix();
+          if (firstBoxReady(head)) {
+            finish(null, head);
+            return;
+          }
+        }
+      } catch (error) {
+        finish(mappedError(error));
+        return;
+      }
+      processing = false;
+      if (ended && !settled) finish(null, prefix());
+    };
+    const onReadable = () => { void drain(); };
+    const onEnd = () => {
+      ended = true;
+      void drain();
+    };
+    const onError = error => finish(mappedError(error));
+    const onAborted = () => finish(new ArchiveFetchError("network_error"));
+    const onClose = () => {
+      if (!settled && response.complete === false) finish(new ArchiveFetchError("network_error"));
+    };
+    const listen = (emitter, event, handler) => {
+      if (typeof emitter?.on !== "function") return;
+      emitter.on(event, handler);
+      listeners.push([emitter, event, handler]);
+    };
+    listen(response, "readable", onReadable);
+    listen(response, "end", onEnd);
+    listen(response, "error", onError);
+    listen(response, "aborted", onAborted);
+    listen(response, "close", onClose);
+    if (typeof response.readableEnded === "boolean" && response.readableEnded) ended = true;
+    if (response.destroyed && !ended) {
+      finish(new ArchiveFetchError("network_error"));
+      return;
+    }
+    void drain();
+  });
+}
+
+export function closeRecognition(handle) {
+  if (!handle || !handle.archiveRecognition || handle.closed) return;
+  handle.closed = true;
+  try { handle.hop?.destroy?.(); } catch {}
+  try { handle.hop?.response?.destroy?.(); } catch {}
+  handle.prefix = null;
+  handle.hop = null;
+}
+
+async function inspectFinalHop(hop, finalUrl, options, limits, deadline, signal) {
+  const contentType = hop.headers["content-type"] ?? "";
+  const baseType = baseContentType(contentType);
+  if (isHtmlContentType(baseType)) {
+    return {
+      archiveRecognition: true,
+      type: "web",
+      finalUrl,
+      contentType,
+      headers: hop.headers,
+      prefix: null,
+      declaredBytes: null,
+      hop,
+      closed: false
+    };
+  }
+  if (!isVideoCandidateType(baseType)) throw new ArchiveFetchError("unsupported_format");
+  const encoding = String(hop.headers["content-encoding"] ?? "").trim().toLowerCase();
+  if (encoding && encoding !== "identity") throw new ArchiveFetchError("unsupported_encoding");
+  const maxVideoBytes = Number.isFinite(limits.maxVideoBytes) ? limits.maxVideoBytes : ARCHIVE_LIMITS.maxVideoBytes;
+  const rawLength = hop.headers["content-length"];
+  let declared = Number.NaN;
+  if (typeof rawLength === "string" && /^\d+$/u.test(rawLength.trim())) {
+    declared = Number(rawLength.trim());
+  }
+  if (Number.isFinite(declared) && declared > maxVideoBytes) {
+    throw new ArchiveFetchError("too_large");
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new ArchiveFetchError("timeout");
+  const prefix = await readResponsePrefix(hop, { timeoutMs: remaining, signal });
+  if (!isIsoBmffMp4(prefix.subarray(0, Math.min(prefix.length, 64)))) {
+    throw new ArchiveFetchError("unsupported_format");
+  }
+  return {
+    archiveRecognition: true,
+    type: "video",
+    finalUrl,
+    contentType,
+    headers: hop.headers,
+    prefix,
+    declaredBytes: Number.isFinite(declared) ? declared : null,
+    hop,
+    closed: false
+  };
+}
+
+async function streamVideoBody(hop, finalUrl, options, limits, deadline, signal, pre = null) {
   const { headers, response, destroy } = hop;
   const encoding = String(headers["content-encoding"] ?? "").trim().toLowerCase();
   if (encoding && encoding !== "identity") throw new ArchiveFetchError("unsupported_encoding");
@@ -520,9 +688,12 @@ async function receiveVideoBody(hop, finalUrl, options, limits, deadline, signal
     throw new ArchiveFetchError("too_large");
   }
   const videoHooks = options.video;
-  if (!videoHooks || typeof videoHooks.acquire !== "function" || typeof videoHooks.openStaging !== "function") {
+  if (!videoHooks || typeof videoHooks.openStaging !== "function") {
     throw new ArchiveFetchError("internal_error");
   }
+  const acquire = typeof videoHooks.acquire === "function"
+    ? () => videoHooks.acquire()
+    : async () => {};
   const hasher = createHash("sha256");
   let received = 0;
   let headChunks = [];
@@ -535,6 +706,20 @@ async function receiveVideoBody(hop, finalUrl, options, limits, deadline, signal
     : fallbackTimeout;
   const initialTimeoutMs = Math.max(1, Math.min(idleLimit, deadline - Date.now()));
   try {
+    const prefix = pre && Buffer.isBuffer(pre.prefix) && pre.prefix.length > 0 ? pre.prefix : null;
+    if (pre && !prefix) throw new ArchiveFetchError("unsupported_format");
+    if (prefix) {
+      received += prefix.length;
+      if (received > maxVideoBytes) throw new ArchiveFetchError("too_large");
+      if (!isIsoBmffMp4(prefix.subarray(0, Math.min(prefix.length, 64)))) {
+        throw new ArchiveFetchError("unsupported_format");
+      }
+      await acquire();
+      sink = await videoHooks.openStaging({ declaredBytes: Number.isFinite(declared) ? declared : null });
+      hasher.update(prefix);
+      await sink.write(prefix);
+      classified = true;
+    }
     await pumpStream(response, {
       signal,
       destroy,
@@ -552,7 +737,7 @@ async function receiveVideoBody(hop, finalUrl, options, limits, deadline, signal
             throw new ArchiveFetchError("unsupported_format");
           }
           classified = true;
-          await videoHooks.acquire();
+          await acquire();
           sink = await videoHooks.openStaging({ declaredBytes: Number.isFinite(declared) ? declared : null });
           for (const buffered of headChunks) {
             hasher.update(buffered);
@@ -652,15 +837,12 @@ async function interpretHtmlPage(html, contentType, finalUrl, options) {
   };
 }
 
-export async function fetchArticlePage(urlString, options = {}) {
+async function openFinalHop(urlString, options, { deadline, signal }) {
   const limits = options.limits ?? ARCHIVE_LIMITS;
   const maxRedirects = options.maxRedirects ?? limits.maxRedirects;
-  const timeoutMs = options.timeoutMs ?? limits.requestTimeoutMs;
   const lookup = options.lookup ?? dnsLookup;
   const request = options.request ?? defaultRequest;
-  const signal = options.signal;
   const accept = "text/html,application/xhtml+xml;q=0.9,video/mp4;q=0.8,application/octet-stream;q=0.7,*/*;q=0.5";
-  const deadline = Date.now() + timeoutMs;
   let current = String(urlString ?? "");
 
   for (let redirects = 0; ; redirects++) {
@@ -683,26 +865,100 @@ export async function fetchArticlePage(urlString, options = {}) {
       }
       continue;
     }
-    try {
-      if (hop.status !== 200) throw new ArchiveFetchError(`http_${hop.status}`);
-      const contentType = hop.headers["content-type"] ?? "";
-      const baseType = baseContentType(contentType);
-      if (isHtmlContentType(baseType)) {
-        const body = await readHtmlBody(hop, {
-          maxBytes: limits.maxHtmlBytes,
-          timeoutMs: Math.max(1, deadline - Date.now()),
-          signal
-        });
-        return await interpretHtmlPage(decodeHtml(body, contentType), contentType, syntax.url, options);
-      }
-      if (isVideoCandidateType(baseType)) {
-        return await receiveVideoBody(hop, syntax.url, options, limits, deadline, signal);
-      }
-      throw new ArchiveFetchError("unsupported_format");
-    } finally {
+    if (hop.status !== 200) {
       try { hop.destroy?.(); } catch {}
+      throw new ArchiveFetchError(`http_${hop.status}`);
     }
+    return { hop, finalUrl: syntax.url };
   }
+}
+
+async function consumeHandle(handle, expectedType, options, limits, deadline, signal) {
+  const hop = handle.hop;
+  try {
+    if (expectedType === "web") {
+      const body = await readHtmlBody(hop, {
+        maxBytes: limits.maxHtmlBytes,
+        timeoutMs: Math.max(1, deadline - Date.now()),
+        signal
+      });
+      return await interpretHtmlPage(decodeHtml(body, handle.contentType), handle.contentType, handle.finalUrl, options);
+    }
+    return await streamVideoBody(hop, handle.finalUrl, options, limits, deadline, signal, {
+      prefix: handle.prefix,
+      declaredBytes: handle.declaredBytes
+    });
+  } finally {
+    closeRecognition(handle);
+  }
+}
+
+async function recognizeLink(urlString, options, limits) {
+  const timeoutMs = options.timeoutMs ?? limits.requestTimeoutMs;
+  const deadline = Date.now() + timeoutMs;
+  const signal = options.signal;
+  const { hop, finalUrl } = await openFinalHop(urlString, options, { deadline, signal });
+  try {
+    return await inspectFinalHop(hop, finalUrl, options, limits, deadline, signal);
+  } catch (error) {
+    try { hop.destroy?.(); } catch {}
+    try { hop.response?.destroy?.(); } catch {}
+    throw error;
+  }
+}
+
+async function consumeHandoff(options, limits, expectedType) {
+  const handle = options.recognition;
+  if (!handle || !handle.archiveRecognition || handle.closed) {
+    throw new ArchiveFetchError("internal_error");
+  }
+  if (handle.type !== expectedType) return handle;
+  const timeoutMs = options.timeoutMs ?? limits.requestTimeoutMs;
+  const deadline = Date.now() + timeoutMs;
+  return await consumeHandle(handle, expectedType, options, limits, deadline, options.signal);
+}
+
+async function fetchFormal(urlString, options, limits, expectedType) {
+  const timeoutMs = options.timeoutMs ?? limits.requestTimeoutMs;
+  const deadline = Date.now() + timeoutMs;
+  const signal = options.signal;
+  const { hop, finalUrl } = await openFinalHop(urlString, options, { deadline, signal });
+  let handle;
+  try {
+    handle = await inspectFinalHop(hop, finalUrl, options, limits, deadline, signal);
+  } catch (error) {
+    try { hop.destroy?.(); } catch {}
+    try { hop.response?.destroy?.(); } catch {}
+    throw error;
+  }
+  if (handle.type !== expectedType) return handle;
+  return await consumeHandle(handle, expectedType, options, limits, deadline, signal);
+}
+
+async function fetchLegacy(urlString, options, limits) {
+  const timeoutMs = options.timeoutMs ?? limits.requestTimeoutMs;
+  const deadline = Date.now() + timeoutMs;
+  const signal = options.signal;
+  const { hop, finalUrl } = await openFinalHop(urlString, options, { deadline, signal });
+  let handle;
+  try {
+    handle = await inspectFinalHop(hop, finalUrl, options, limits, deadline, signal);
+  } catch (error) {
+    try { hop.destroy?.(); } catch {}
+    try { hop.response?.destroy?.(); } catch {}
+    throw error;
+  }
+  return await consumeHandle(handle, handle.type, options, limits, deadline, signal);
+}
+
+export async function fetchArticlePage(urlString, options = {}) {
+  const limits = options.limits ?? ARCHIVE_LIMITS;
+  const phase = options.archivePhase;
+  if (phase === "recognize") return await recognizeLink(urlString, options, limits);
+  if (phase === "web" || phase === "video") return await consumeHandoff(options, limits, phase);
+  if (phase === "web-fetch") return await fetchFormal(urlString, options, limits, "web");
+  if (phase === "video-fetch") return await fetchFormal(urlString, options, limits, "video");
+  return await fetchLegacy(urlString, options, limits);
 }
 
 export async function fetchImageResource(urlString, options = {}) {

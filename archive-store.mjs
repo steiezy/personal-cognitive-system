@@ -408,6 +408,11 @@ export async function openArchiveStore(vaultRoot) {
       ) ?? null;
     },
 
+    getJobById(id) {
+      if (typeof id !== "string" || !UUID_TEXT.test(id)) return null;
+      return get("SELECT * FROM archive_jobs WHERE id=?", id) ?? null;
+    },
+
     listJobsForRevision(scope, messageId, revision) {
       return all(
         "SELECT * FROM archive_jobs WHERE scope=? AND message_id=? AND revision=? ORDER BY link_index, job_kind",

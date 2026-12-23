@@ -4,7 +4,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { ExtractError } from "./archive-extract.mjs";
 import {
-  ARCHIVE_LIMITS, ArchiveFetchError, fetchArticlePage, fetchImageResource
+  ARCHIVE_LIMITS, ArchiveFetchError, closeRecognition, fetchArticlePage, fetchImageResource
 } from "./archive-fetch.mjs";
 import { extractMessageLinks } from "./archive-links.mjs";
 import { displayUrl, validateUrlSyntax } from "./archive-policy.mjs";
@@ -56,7 +56,8 @@ const REASONS = Object.freeze({
   video_too_long: "视频时长超过保存上限。",
   video_timeout: "视频校验超时，未保存服务器副本。",
   incomplete_transfer: "下载不完整，未保存服务器副本。",
-  storage_full: "存储空间不足，暂时无法保存视频。"
+  storage_full: "存储空间不足，暂时无法保存视频。",
+  type_changed: "链接返回的内容类型反复变化，未保存服务器副本。"
 });
 
 const VIDEO_FILE = /^[0-9a-f]{64}\.mp4$/u;
@@ -334,89 +335,6 @@ export function videoStorageBudget({
   return { freeSlack, archiveSlack, required };
 }
 
-function createVideoGate(maxActive, maxWaiting, onCapacityChange) {
-  const activeLimit = Math.max(1, Number.isFinite(maxActive) ? maxActive : 1);
-  const waitLimit = Math.max(0, Number.isFinite(maxWaiting) ? maxWaiting : 0);
-  let active = 0;
-  const queue = [];
-  const makeRelease = () => {
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      active = Math.max(0, active - 1);
-      drain();
-      try { onCapacityChange?.(); } catch {}
-    };
-  };
-  const drain = () => {
-    while (active < activeLimit && queue.length) {
-      const waiter = queue.shift();
-      waiter.signal?.removeEventListener?.("abort", waiter.onAbort);
-      if (waiter.signal?.aborted) {
-        waiter.resume();
-        waiter.reject(new ArchiveFetchError("aborted"));
-        continue;
-      }
-      active++;
-      waiter.resume();
-      waiter.resolve(makeRelease());
-    }
-  };
-  const gate = {
-    get active() {
-      return active;
-    },
-    get waiting() {
-      return queue.length;
-    },
-    get limit() {
-      return waitLimit;
-    },
-    hasRoom() {
-      return active < activeLimit || queue.length < waitLimit;
-    },
-    acquire(signal, hooks = {}) {
-      return new Promise((resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new ArchiveFetchError("aborted"));
-          return;
-        }
-        if (active < activeLimit && queue.length === 0) {
-          active++;
-          resolve(makeRelease());
-          return;
-        }
-        if (queue.length >= waitLimit) {
-          reject(new ArchiveFetchError("video_wait_full"));
-          return;
-        }
-        const waiter = {
-          resolve,
-          reject,
-          signal,
-          resume: () => {
-            try { hooks.onResume?.(); } catch {}
-          },
-          onAbort: null
-        };
-        waiter.onAbort = () => {
-          const index = queue.indexOf(waiter);
-          if (index >= 0) queue.splice(index, 1);
-          waiter.signal?.removeEventListener?.("abort", waiter.onAbort);
-          waiter.resume();
-          reject(new ArchiveFetchError("aborted"));
-          try { onCapacityChange?.(); } catch {}
-        };
-        waiter.signal?.addEventListener?.("abort", waiter.onAbort, { once: true });
-        queue.push(waiter);
-        try { hooks.onPark?.(); } catch {}
-      });
-    }
-  };
-  return gate;
-}
-
 export async function openArchive({
   vault,
   vaultRoot,
@@ -432,54 +350,26 @@ export async function openArchive({
   let initPromise = null;
   let initError = null;
   let closing = false;
-  let loopPromise = null;
-  let loopScheduled = false;
-  let loopWanted = false;
-  let loopWake = null;
   const activeControllers = new Set();
-  const activeJobs = new Set();
-  let parkedVideoJobs = 0;
-  // Video jobs waiting for the single download slot are parked outside the
-  // general job-slot budget. Waiting connections are capped so a long video
-  // queue cannot hold unlimited sockets; once the cap is reached only jobs
-  // enqueued afterwards may try a connection, so fresh requests such as an
-  // article save are not starved behind backlog videos.
-  const freshJobs = new Set();
-  const deferredJobs = new Set();
+  const activeTasks = new Set();
   const maxConcurrentJobs = Math.max(1, Number.isFinite(limits.maxConcurrentJobs) ? limits.maxConcurrentJobs : 3);
-  const maxConcurrentVideos = Math.max(1, Number.isFinite(limits.maxConcurrentVideos) ? limits.maxConcurrentVideos : 1);
-  const maxVideoWaiters = Math.max(0, maxConcurrentJobs - maxConcurrentVideos);
-  const videoGate = createVideoGate(maxConcurrentVideos, maxVideoWaiters, () => {
-    if (videoGate.hasRoom()) deferredJobs.clear();
-    wakeLoop();
-  });
-
-  function noteFreshJob(id) {
-    if (typeof id !== "string" || !id) return;
-    if (videoGate.limit > 0 && videoGate.waiting >= videoGate.limit) freshJobs.add(id);
-  }
-
-  function claimFreshJob() {
-    for (const id of [...freshJobs]) {
-      freshJobs.delete(id);
-      if (deferredJobs.has(id)) continue;
-      const job = store.claimJobById(id, nowIso());
-      if (job) return job;
-    }
-    return null;
-  }
-
-  function startJob(job) {
-    const task = processJob(job)
-      .catch(error => {
-        console.error("journal_archive_job_error", job.id, error?.code ?? error?.name ?? "unknown");
-      })
-      .finally(() => {
-        activeJobs.delete(task);
-        wakeLoop();
-      });
-    activeJobs.add(task);
-  }
+  const requestTimeoutMs = Number.isFinite(limits.requestTimeoutMs) && limits.requestTimeoutMs > 0
+    ? limits.requestTimeoutMs : ARCHIVE_LIMITS.requestTimeoutMs;
+  const jobTimeoutMs = Number.isFinite(limits.jobTimeoutMs) && limits.jobTimeoutMs > 0
+    ? limits.jobTimeoutMs : ARCHIVE_LIMITS.jobTimeoutMs;
+  const videoJobTimeoutMs = Number.isFinite(limits.videoJobTimeoutMs) && limits.videoJobTimeoutMs > 0
+    ? limits.videoJobTimeoutMs : jobTimeoutMs;
+  const maxArchiveDiskBytes = Number.isFinite(limits.maxArchiveDiskBytes)
+    ? limits.maxArchiveDiskBytes : Number.POSITIVE_INFINITY;
+  const minFreeDiskBytes = Number.isFinite(limits.minFreeDiskBytes) ? limits.minFreeDiskBytes : 0;
+  const webQueue = [];
+  const videoQueue = [];
+  const rerouteCounts = new Map();
+  const MAX_TYPE_REROUTES = 2;
+  let recognitionActive = 0;
+  let webActive = 0;
+  let videoActive = 0;
+  let pumpScheduled = false;
 
   const nowIso = () => now().toISOString();
 
@@ -568,7 +458,7 @@ export async function openArchive({
           }
           store = opened;
           initError = null;
-          if (recovered > 0) scheduleLoop();
+          if (recovered > 0) schedulePump();
           return store;
         } catch (error) {
           initError = error;
@@ -581,113 +471,175 @@ export async function openArchive({
     return initPromise;
   }
 
-  function wakeLoop() {
-    const wake = loopWake;
-    if (!wake) return;
-    loopWake = null;
-    wake();
-  }
-
-  function scheduleLoop() {
-    if (closing) return;
-    loopWanted = true;
-    if (loopPromise) {
-      wakeLoop();
-      return;
-    }
-    if (loopScheduled) return;
-    loopScheduled = true;
+  function schedulePump() {
+    if (closing || pumpScheduled) return;
+    pumpScheduled = true;
     setImmediate(() => {
-      loopScheduled = false;
-      if (closing) return;
-      if (loopPromise) {
-        wakeLoop();
-        return;
-      }
-      loopWanted = false;
-      loopPromise = runLoop()
-        .catch(error => {
-          console.error("journal_archive_loop_error", error?.code ?? error?.name ?? "unknown");
-        })
-        .finally(() => {
-          loopPromise = null;
-          if (!closing && loopWanted) scheduleLoop();
-        });
+      pumpScheduled = false;
+      if (!closing) pump();
     });
   }
 
-  async function runLoop() {
-    try {
-      while (!closing && store) {
-        const occupancy = () => activeJobs.size - parkedVideoJobs;
-        while (!closing) {
-          const waitingFull = videoGate.limit > 0 && videoGate.waiting >= videoGate.limit;
-          let job = null;
-          if (waitingFull) {
-            if (occupancy() >= maxConcurrentJobs) break;
-            job = claimFreshJob();
-            if (!job) break;
-          } else {
-            if (occupancy() + videoGate.waiting >= maxConcurrentJobs) break;
-            if (freshJobs.size > 0) job = claimFreshJob();
-            if (!job) job = store.claimNextJob(nowIso(), [...deferredJobs]);
-            if (!job) break;
-            freshJobs.delete(job.id);
-          }
-          startJob(job);
-        }
-        loopWanted = false;
-        if (!activeJobs.size) break;
-        await new Promise(resolve => {
-          let settled = false;
-          const wake = () => {
-            if (settled) return;
-            settled = true;
-            if (loopWake === wake) loopWake = null;
-            resolve();
-          };
-          loopWake = wake;
-          Promise.race(activeJobs).then(wake, wake);
+  function pump() {
+    if (closing || !store) return;
+    scheduleNext("web");
+    scheduleNext("video");
+    while (!closing && recognitionActive < maxConcurrentJobs) {
+      const job = store.claimNextJob(nowIso());
+      if (!job) break;
+      recognitionActive++;
+      const task = runRecognition(job)
+        .catch(error => {
+          console.error("journal_archive_job_error", job.id, error?.code ?? error?.name ?? "unknown");
+        })
+        .finally(() => {
+          activeTasks.delete(task);
+          recognitionActive = Math.max(0, recognitionActive - 1);
+          pump();
         });
-      }
-    } finally {
-      loopWake = null;
-      if (activeJobs.size) await Promise.allSettled([...activeJobs]);
+      activeTasks.add(task);
     }
   }
 
-  async function sourceForJob(job) {
-    const owner = store.getMessageOwner(job.message_id);
-    if (owner && owner.scope !== job.scope) return null;
-    const current = await readCurrentRecord(job.message_id);
-    if (!current || current.revision !== job.revision) return null;
-    const links = extractMessageLinks(current.row.text);
-    const link = links.find(item => item.linkIndex === job.link_index);
-    if (!link || !sourceMatchesJob(job, link)) return null;
-    return { current, links, link };
+  function launchWeb(job, recognition, deadline) {
+    if (closing || !store) {
+      closeRecognition(recognition);
+      return false;
+    }
+    if (webActive >= 1) return false;
+    webActive++;
+    const task = runQueuedJob("web", job, recognition, deadline)
+      .catch(error => {
+        console.error("journal_archive_job_error", job.id, error?.code ?? error?.name ?? "unknown");
+      })
+      .finally(() => {
+        activeTasks.delete(task);
+        webActive = Math.max(0, webActive - 1);
+        scheduleNext("web");
+        pump();
+      });
+    activeTasks.add(task);
+    return true;
   }
 
-  function jobKey(job) {
-    return {
-      scope: job.scope, messageId: job.message_id, revision: job.revision,
-      linkIndex: job.link_index, jobKind: job.job_kind
-    };
+  function launchVideo(job, recognition, deadline) {
+    if (closing || !store) {
+      closeRecognition(recognition);
+      return false;
+    }
+    if (videoActive >= 1) return false;
+    videoActive++;
+    const task = runQueuedJob("video", job, recognition, deadline)
+      .catch(error => {
+        console.error("journal_archive_job_error", job.id, error?.code ?? error?.name ?? "unknown");
+      })
+      .finally(() => {
+        activeTasks.delete(task);
+        videoActive = Math.max(0, videoActive - 1);
+        scheduleNext("video");
+        pump();
+      });
+    activeTasks.add(task);
+    return true;
   }
 
-  async function processJob(job) {
+  function scheduleNext(type) {
+    if (closing || !store) return;
+    const queue = type === "web" ? webQueue : videoQueue;
+    const isActive = () => (type === "web" ? webActive : videoActive) >= 1;
+    while (!isActive() && queue.length) {
+      const entry = queue.shift();
+      const job = store.getJobById(entry.id);
+      if (!job || job.state !== "running" || job.attempt !== entry.attempt) continue;
+      const started = type === "web"
+        ? launchWeb(job, null, entry.deadline)
+        : launchVideo(job, null, entry.deadline);
+      if (!started) {
+        queue.unshift(entry);
+        break;
+      }
+    }
+  }
+
+  function routeToQueue(type, job, handle, deadline) {
+    if (closing) {
+      closeRecognition(handle);
+      throw new ArchiveFetchError("aborted");
+    }
+    if (type === "web") {
+      if (webActive >= 1) {
+        closeRecognition(handle);
+        webQueue.push({ id: job.id, attempt: job.attempt, deadline });
+        return;
+      }
+      if (!launchWeb(job, handle, deadline)) {
+        closeRecognition(handle);
+        webQueue.push({ id: job.id, attempt: job.attempt, deadline });
+      }
+      return;
+    }
+    if (videoActive >= 1) {
+      closeRecognition(handle);
+      videoQueue.push({ id: job.id, attempt: job.attempt, deadline });
+      return;
+    }
+    if (!launchVideo(job, handle, deadline)) {
+      closeRecognition(handle);
+      videoQueue.push({ id: job.id, attempt: job.attempt, deadline });
+    }
+  }
+
+  function resetQueuedEntries() {
+    for (const queue of [webQueue, videoQueue]) {
+      while (queue.length) {
+        const entry = queue.shift();
+        try {
+          store?.resetJobPending({ id: entry.id, attempt: entry.attempt, now: nowIso() });
+        } catch {}
+      }
+    }
+  }
+
+  function createRun(deadline) {
     const controller = new AbortController();
-    let timedOut = false;
-    let jobTimer = null;
     activeControllers.add(controller);
-    let stagingPath = null;
-    let releaseVideoSlot = null;
-    const armJobTimer = ms => {
-      if (jobTimer) clearTimeout(jobTimer);
-      jobTimer = setTimeout(() => {
+    let timedOut = false;
+    let timer = null;
+    const arm = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
         timedOut = true;
         controller.abort();
-      }, Math.max(1, ms));
+      }, Math.max(1, deadline - Date.now()));
     };
+    arm();
+    return {
+      controller,
+      signal: controller.signal,
+      deadline,
+      isTimedOut: () => timedOut,
+      remaining: () => Math.max(1, Math.min(requestTimeoutMs, deadline - Date.now())),
+      cleanup() {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        activeControllers.delete(controller);
+      }
+    };
+  }
+
+  const videoStorageError = error => {
+    if (error instanceof ArchiveFetchError) return error;
+    const code = typeof error?.code === "string" ? error.code : "";
+    if (code === "ENOSPC" || code === "EDQUOT" || code === "ARCHIVE_STORAGE_FULL") {
+      return new ArchiveFetchError("storage_full");
+    }
+    return error;
+  };
+
+  function createVideoContext(job, run) {
+    let stagingPath = null;
     const cleanup = async () => {
       if (stagingPath) {
         const target = stagingPath;
@@ -695,36 +647,9 @@ export async function openArchive({
         await store?.removeStagingDir(target).catch(() => {});
       }
     };
-    const storageError = error => {
-      if (error instanceof ArchiveFetchError) return error;
-      const code = typeof error?.code === "string" ? error.code : "";
-      if (code === "ENOSPC" || code === "EDQUOT" || code === "ARCHIVE_STORAGE_FULL") {
-        return new ArchiveFetchError("storage_full");
-      }
-      return error;
-    };
-    const videoBudget = Number.isFinite(limits.videoJobTimeoutMs) && limits.videoJobTimeoutMs > 0
-      ? limits.videoJobTimeoutMs : limits.jobTimeoutMs;
-    const maxArchiveDiskBytes = Number.isFinite(limits.maxArchiveDiskBytes)
-      ? limits.maxArchiveDiskBytes : Number.POSITIVE_INFINITY;
-    const minFreeDiskBytes = Number.isFinite(limits.minFreeDiskBytes) ? limits.minFreeDiskBytes : 0;
     const video = {
       async acquire() {
-        armJobTimer(videoBudget);
-        if (closing || controller.signal.aborted) throw new ArchiveFetchError("aborted");
-        if (!releaseVideoSlot) {
-          releaseVideoSlot = await videoGate.acquire(controller.signal, {
-            onPark: () => {
-              parkedVideoJobs++;
-              wakeLoop();
-            },
-            onResume: () => {
-              parkedVideoJobs = Math.max(0, parkedVideoJobs - 1);
-              wakeLoop();
-            }
-          });
-        }
-        if (closing || controller.signal.aborted) throw new ArchiveFetchError("aborted");
+        if (closing || run.signal.aborted) throw new ArchiveFetchError("aborted");
       },
       async openStaging({ declaredBytes } = {}) {
         if (closing) throw new ArchiveFetchError("aborted");
@@ -751,7 +676,7 @@ export async function openArchive({
         } catch (error) {
           if (directory) await store.removeStagingDir(directory).catch(() => {});
           stagingPath = null;
-          throw storageError(error);
+          throw videoStorageError(error);
         }
         let written = 0;
         return {
@@ -763,7 +688,7 @@ export async function openArchive({
             try {
               await writer.write(chunk);
             } catch (error) {
-              throw storageError(error);
+              throw videoStorageError(error);
             }
             written = next;
           },
@@ -772,7 +697,7 @@ export async function openArchive({
               await writer.finish();
               return await store.finalizeStagingVideo(directory, sha256);
             } catch (error) {
-              throw storageError(error);
+              throw videoStorageError(error);
             }
           },
           async abort() {
@@ -781,40 +706,254 @@ export async function openArchive({
         };
       }
     };
+    return {
+      run,
+      get stagingPath() {
+        return stagingPath;
+      },
+      set stagingPath(value) {
+        stagingPath = value;
+      },
+      video,
+      cleanup
+    };
+  }
+
+  function skipPublished(job) {
+    const publication = store.getPublicationByKey(jobKey(job));
+    if (publication && job.attempt <= publication.attempt) {
+      store.markJobDone({
+        id: job.id, attempt: job.attempt, snapshotId: publication.snapshot_id, now: nowIso()
+      });
+      return true;
+    }
+    const bookmark = store.getBookmarkByKey(jobKey(job));
+    if (bookmark && job.attempt <= bookmark.attempt && (!publication || bookmark.attempt >= publication.attempt)) {
+      store.markJobDone({
+        id: job.id, attempt: job.attempt, snapshotId: bookmark.bookmark_id, now: nowIso()
+      });
+      return true;
+    }
+    return false;
+  }
+
+  async function routeRecognition(job, handle) {
+    rerouteCounts.delete(job.id);
+    const deadline = Date.now() + (handle.type === "video" ? videoJobTimeoutMs : jobTimeoutMs);
     try {
-      const publication = store.getPublicationByKey(jobKey(job));
-      if (publication && job.attempt <= publication.attempt) {
-        store.markJobDone({
-          id: job.id, attempt: job.attempt, snapshotId: publication.snapshot_id, now: nowIso()
-        });
-        return;
-      }
-      const bookmark = store.getBookmarkByKey(jobKey(job));
-      if (bookmark && job.attempt <= bookmark.attempt && (!publication || bookmark.attempt >= publication.attempt)) {
-        store.markJobDone({
-          id: job.id, attempt: job.attempt, snapshotId: bookmark.bookmark_id, now: nowIso()
-        });
-        return;
-      }
+      routeToQueue(handle.type, job, handle, deadline);
+    } catch (error) {
+      closeRecognition(handle);
+      throw error;
+    }
+  }
+
+  async function handleReroute(job, fromType, handle, run) {
+    const nextType = handle.type === "web" ? "web" : handle.type === "video" ? "video" : null;
+    if (!nextType || nextType === fromType) {
+      closeRecognition(handle);
+      throw new ArchiveFetchError("internal_error");
+    }
+    const key = job.id;
+    const tracked = rerouteCounts.get(key);
+    const count = tracked && tracked.attempt === job.attempt ? tracked.count + 1 : 1;
+    if (count > MAX_TYPE_REROUTES) {
+      rerouteCounts.delete(key);
+      closeRecognition(handle);
+      throw new ArchiveFetchError("type_changed");
+    }
+    rerouteCounts.set(key, { attempt: job.attempt, count });
+    const latest = await sourceForJob(job);
+    if (!latest) {
+      rerouteCounts.delete(key);
+      closeRecognition(handle);
+      store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+      return;
+    }
+    if (run.isTimedOut()) {
+      closeRecognition(handle);
+      throw new ArchiveFetchError("timeout");
+    }
+    if (closing) {
+      closeRecognition(handle);
+      throw new ArchiveFetchError("aborted");
+    }
+    const deadline = Date.now() + (nextType === "video" ? videoJobTimeoutMs : jobTimeoutMs);
+    try {
+      routeToQueue(nextType, job, handle, deadline);
+    } catch (error) {
+      closeRecognition(handle);
+      throw error;
+    }
+  }
+
+  async function sourceForJob(job) {
+    const owner = store.getMessageOwner(job.message_id);
+    if (owner && owner.scope !== job.scope) return null;
+    const current = await readCurrentRecord(job.message_id);
+    if (!current || current.revision !== job.revision) return null;
+    const links = extractMessageLinks(current.row.text);
+    const link = links.find(item => item.linkIndex === job.link_index);
+    if (!link || !sourceMatchesJob(job, link)) return null;
+    return { current, links, link };
+  }
+
+  function jobKey(job) {
+    return {
+      scope: job.scope, messageId: job.message_id, revision: job.revision,
+      linkIndex: job.link_index, jobKind: job.job_kind
+    };
+  }
+
+  async function runRecognition(job) {
+    let run = null;
+    let ctx = null;
+    let ownedHandle = null;
+    try {
+      if (skipPublished(job)) return;
       const source = await sourceForJob(job);
       if (!source) {
         store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
         return;
       }
       if (closing) throw new ArchiveFetchError("aborted");
-      const deadline = Date.now() + limits.jobTimeoutMs;
-      armJobTimer(limits.jobTimeoutMs);
-
-      const remaining = () => Math.max(1, Math.min(limits.requestTimeoutMs, deadline - Date.now()));
+      run = createRun(Date.now() + jobTimeoutMs);
+      ctx = createVideoContext(job, run);
       const forceArticle = job.manual_article === 1;
+      const timeoutMs = Math.max(1, Math.min(requestTimeoutMs, run.remaining()));
       const result = await raceAbort(
         fetchArticle(source.link.raw, {
-          limits, signal: controller.signal, timeoutMs: remaining(), forceArticle, video
+          limits, signal: run.signal, timeoutMs, forceArticle, archivePhase: "recognize"
         }),
-        controller.signal,
-        () => timedOut
+        run.signal,
+        () => run.isTimedOut()
       );
+      if (result?.archiveRecognition) {
+        ownedHandle = result;
+        if (closing) throw new ArchiveFetchError("aborted");
+        await routeRecognition(job, ownedHandle);
+        ownedHandle = null;
+        return;
+      }
+      await finalizeResult(job, source, result, ctx);
+    } catch (error) {
+      if (ownedHandle) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+      }
+      await ctx?.cleanup().catch(() => {});
+      if (closing && !run?.isTimedOut()) {
+        try {
+          store?.resetJobPending({ id: job.id, attempt: job.attempt, now: nowIso() });
+        } catch {}
+        return;
+      }
+      const code = run?.isTimedOut() ? "timeout" : errorCode(error);
+      console.error("journal_archive_job_error", job.id, code);
+      try {
+        store?.markJobFailed({ id: job.id, attempt: job.attempt, code, now: nowIso() });
+      } catch {}
+    } finally {
+      if (ownedHandle) closeRecognition(ownedHandle);
+      run?.cleanup();
+      await ctx?.cleanup().catch(() => {});
+    }
+  }
 
+  async function runQueuedJob(type, job, recognition, deadline) {
+    let run = null;
+    let ctx = null;
+    let ownedHandle = recognition;
+    let rerouted = false;
+    try {
+      const latestJob = store.getJobById(job.id);
+      if (!latestJob || latestJob.state !== "running" || latestJob.attempt !== job.attempt) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+        return;
+      }
+      const current = { ...job, ...latestJob };
+      if (skipPublished(current)) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+        return;
+      }
+      const source = await sourceForJob(current);
+      if (!source) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+        store.markJobStale({ id: current.id, attempt: current.attempt, code: "source_changed", now: nowIso() });
+        return;
+      }
+      if (closing) throw new ArchiveFetchError("aborted");
+      if (Date.now() >= deadline) throw new ArchiveFetchError("timeout");
+      run = createRun(deadline);
+      ctx = createVideoContext(current, run);
+      const forceArticle = current.manual_article === 1;
+      const timeoutMs = Math.max(1, Math.min(requestTimeoutMs, run.remaining()));
+      const options = {
+        limits,
+        signal: run.signal,
+        timeoutMs,
+        forceArticle,
+        archivePhase: ownedHandle ? type : (type === "web" ? "web-fetch" : "video-fetch")
+      };
+      if (ownedHandle) options.recognition = ownedHandle;
+      if (type === "video") options.video = ctx.video;
+      let result;
+      try {
+        result = await raceAbort(
+          fetchArticle(source.link.raw, options),
+          run.signal,
+          () => run.isTimedOut()
+        );
+      } catch (error) {
+        if (ownedHandle) {
+          closeRecognition(ownedHandle);
+          ownedHandle = null;
+        }
+        throw error;
+      }
+      if (ownedHandle && result !== ownedHandle) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+      }
+      if (result?.archiveRecognition) {
+        if (!ownedHandle) ownedHandle = result;
+        if (closing) throw new ArchiveFetchError("aborted");
+        rerouted = true;
+        await handleReroute(current, type, ownedHandle, run);
+        ownedHandle = null;
+        return;
+      }
+      await finalizeResult(current, source, result, ctx);
+    } catch (error) {
+      if (ownedHandle) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+      }
+      await ctx?.cleanup().catch(() => {});
+      if (closing && !run?.isTimedOut()) {
+        try {
+          store?.resetJobPending({ id: job.id, attempt: job.attempt, now: nowIso() });
+        } catch {}
+        return;
+      }
+      const code = run?.isTimedOut() ? "timeout" : errorCode(error);
+      console.error("journal_archive_job_error", job.id, code);
+      try {
+        store?.markJobFailed({ id: job.id, attempt: job.attempt, code, now: nowIso() });
+      } catch {}
+    } finally {
+      if (ownedHandle) closeRecognition(ownedHandle);
+      if (!rerouted) rerouteCounts.delete(job.id);
+      run?.cleanup();
+      await ctx?.cleanup().catch(() => {});
+    }
+  }
+
+  async function finalizeResult(job, source, result, ctx) {
+    const { run } = ctx;
       if (result && result.kind === "uncertain") {
         const latest = await sourceForJob(job);
         if (!latest) {
@@ -829,29 +968,29 @@ export async function openArchive({
       }
 
       if (result && result.kind === "video") {
-        if (!stagingPath) throw new ArchiveFetchError("internal_error");
+        if (!ctx.stagingPath) throw new ArchiveFetchError("internal_error");
         if (typeof result.file !== "string" || !VIDEO_FILE.test(result.file) ||
             typeof result.sha256 !== "string" || result.file !== result.sha256 + ".mp4" ||
             !Number.isSafeInteger(result.size) || result.size < 1) {
           throw new ArchiveFetchError("internal_error");
         }
-        const filePath = path.join(stagingPath, result.file);
+        const filePath = path.join(ctx.stagingPath, result.file);
         const fileInfo = await lstat(filePath).catch(() => null);
         if (!fileInfo?.isFile() || fileInfo.isSymbolicLink() || fileInfo.size !== result.size) {
           throw new ArchiveFetchError("internal_error");
         }
         const probe = await raceAbort(
           Promise.resolve().then(() => validateVideo(filePath, {
-            ffmpegPath, limits, signal: controller.signal
+            ffmpegPath, limits, signal: run.signal
           })),
-          controller.signal,
-          () => timedOut
+          run.signal,
+          () => run.isTimedOut()
         );
         if (!probe || typeof probe !== "object") throw new ArchiveFetchError("video_invalid");
         if (closing) throw new ArchiveFetchError("aborted");
         const latest = await sourceForJob(job);
         if (!latest) {
-          await cleanup();
+          await ctx.cleanup();
           store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
           return;
         }
@@ -888,10 +1027,10 @@ export async function openArchive({
           },
           video: videoMeta
         };
-        await store.writeStagingFile(stagingPath, "manifest.json", Buffer.from(JSON.stringify(manifest), "utf8"));
+        await store.writeStagingFile(ctx.stagingPath, "manifest.json", Buffer.from(JSON.stringify(manifest), "utf8"));
         if (closing) throw new ArchiveFetchError("aborted");
         const published = await store.publishStagedSnapshot({
-          stagingPath,
+          stagingPath: ctx.stagingPath,
           snapshotId,
           jobId: job.id,
           attempt: job.attempt,
@@ -912,7 +1051,7 @@ export async function openArchive({
             audioCodec: videoMeta.audioCodec
           }
         });
-        stagingPath = null;
+        ctx.stagingPath = null;
         if (!published.ok) {
           console.error("journal_archive_publish_skipped", job.id, published.reason);
           try {
@@ -981,15 +1120,15 @@ export async function openArchive({
         if (!downloaded) {
           if (totalImageBytes >= limits.maxTotalImageBytes) {
             downloaded = { status: "missing", reason: "too_large" };
-          } else if (timedOut || controller.signal.aborted) {
+          } else if (run.isTimedOut() || run.signal.aborted) {
             downloaded = { status: "missing", reason: closing ? "aborted" : "timeout" };
           } else {
             const maxBytes = Math.min(limits.maxImageBytes, limits.maxTotalImageBytes - totalImageBytes);
             try {
               const fetched = await raceAbort(
-                fetchImage(image.src, { limits, signal: controller.signal, timeoutMs: remaining(), maxBytes }),
-                controller.signal,
-                () => timedOut
+                fetchImage(image.src, { limits, signal: run.signal, timeoutMs: run.remaining(), maxBytes }),
+                run.signal,
+                () => run.isTimedOut()
               );
               totalImageBytes += fetched.size;
               downloaded = {
@@ -997,7 +1136,7 @@ export async function openArchive({
               };
             } catch (error) {
               if (closing || isAbortError(error)) throw error;
-              if (timedOut) downloaded = { status: "missing", reason: "timeout" };
+              if (run.isTimedOut()) downloaded = { status: "missing", reason: "timeout" };
               else downloaded = { status: "missing", reason: errorCode(error) };
             }
           }
@@ -1059,25 +1198,25 @@ export async function openArchive({
       manifest.blocks = checkedBlocks;
       manifest.images = checkedImages;
 
-      stagingPath = await store.createStagingDir(job.id, job.attempt);
+      ctx.stagingPath = await store.createStagingDir(job.id, job.attempt);
       const written = new Set();
       for (const image of images) {
         if (image.status !== "saved" || written.has(image.file)) continue;
-        await store.writeStagingFile(stagingPath, image.file, image.body);
+        await store.writeStagingFile(ctx.stagingPath, image.file, image.body);
         written.add(image.file);
       }
-      await store.writeStagingFile(stagingPath, "manifest.json", Buffer.from(JSON.stringify(manifest), "utf8"));
+      await store.writeStagingFile(ctx.stagingPath, "manifest.json", Buffer.from(JSON.stringify(manifest), "utf8"));
 
       if (closing) throw new ArchiveFetchError("aborted");
       const latest = await sourceForJob(job);
       if (!latest) {
-        await cleanup();
+        await ctx.cleanup();
         store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
         return;
       }
       const publishState = missingImages > 0 ? "partial" : "saved";
       const published = await store.publishStagedSnapshot({
-        stagingPath,
+        stagingPath: ctx.stagingPath,
         snapshotId,
         jobId: job.id,
         attempt: job.attempt,
@@ -1088,7 +1227,7 @@ export async function openArchive({
         publishedAt: savedAt,
         now: nowIso()
       });
-      stagingPath = null;
+      ctx.stagingPath = null;
       if (!published.ok) {
         console.error("journal_archive_publish_skipped", job.id, published.reason);
         try {
@@ -1099,34 +1238,6 @@ export async function openArchive({
           });
         } catch {}
       }
-    } catch (error) {
-      await cleanup();
-      if (!timedOut && error?.code === "video_wait_full") {
-        try {
-          store?.resetJobPending({ id: job.id, attempt: job.attempt, now: nowIso() });
-        } catch {}
-        deferredJobs.add(job.id);
-        return;
-      }
-      if (closing && !timedOut) {
-        try {
-          store?.resetJobPending({ id: job.id, attempt: job.attempt, now: nowIso() });
-        } catch {}
-        return;
-      }
-      const code = timedOut ? "timeout" : errorCode(error);
-      console.error("journal_archive_job_error", job.id, code);
-      try {
-        store?.markJobFailed({ id: job.id, attempt: job.attempt, code, now: nowIso() });
-      } catch {}
-    } finally {
-      if (jobTimer) clearTimeout(jobTimer);
-      activeControllers.delete(controller);
-      if (releaseVideoSlot) {
-        try { releaseVideoSlot(); } catch {}
-        releaseVideoSlot = null;
-      }
-    }
   }
 
   function previousSnapshotFields(publication, newerAttempt) {
@@ -1341,10 +1452,7 @@ export async function openArchive({
           return { ok: false, notice: NOTICE_QUEUE_FAILED };
         }
         await consumeOutbox(messageId);
-        if (result.created > 0) {
-          for (const id of result.createdIds ?? []) noteFreshJob(id);
-          scheduleLoop();
-        }
+        if (result.created > 0) schedulePump();
         return { ok: true, queued: result.created, links: links.length };
       } catch {
         if (typeof messageId === "string" && UUID.test(messageId)) await consumeOutbox(messageId);
@@ -1397,10 +1505,7 @@ export async function openArchive({
           url: link.raw, displayUrl: displayUrl(link.url), now: nowIso()
         });
         if (result.ownerConflict) return { status: 404, error: "找不到这条消息。" };
-        if (result.created || result.reset) {
-          noteFreshJob(result.job?.id);
-          scheduleLoop();
-        }
+        if (result.created || result.reset) schedulePump();
         return await activityResult({ scope, messageId, revision: current.revision, links });
       } catch {
         return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
@@ -1433,10 +1538,7 @@ export async function openArchive({
           url: link.raw, displayUrl: displayUrl(link.url), now: nowIso(), manualArticle: false
         });
         if (result.ownerConflict) return { status: 404, error: "找不到这条消息。" };
-        if (result.created || result.reset) {
-          noteFreshJob(result.job?.id);
-          scheduleLoop();
-        }
+        if (result.created || result.reset) schedulePump();
         return await activityResult({ scope, messageId, revision: current.revision, links });
       } catch {
         return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
@@ -1479,7 +1581,6 @@ export async function openArchive({
           }
           if (job.state === "failed") {
             if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) {
-              noteFreshJob(job.id);
               resetCount++;
             }
             continue;
@@ -1490,13 +1591,12 @@ export async function openArchive({
             });
             if (publication && publication.state === "partial" && publication.attempt === job.attempt) {
               if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) {
-                noteFreshJob(job.id);
                 resetCount++;
               }
             }
           }
         }
-        if (resetCount > 0) scheduleLoop();
+        if (resetCount > 0) schedulePump();
         return await activityResult({
           scope, messageId, revision: current.revision, links
         });
@@ -1702,21 +1802,23 @@ export async function openArchive({
 
   async function close() {
     if (closing) {
-      try { await loopPromise; } catch {}
+      try { await Promise.allSettled([...activeTasks]); } catch {}
       return;
     }
     closing = true;
+    resetQueuedEntries();
     for (const controller of activeControllers) {
       try { controller.abort(); } catch {}
     }
-    try { await loopPromise; } catch {}
+    try { await Promise.allSettled([...activeTasks]); } catch {}
+    rerouteCounts.clear();
     try { store?.close(); } catch {}
     store = null;
   }
 
   try {
     await ensureStore();
-    scheduleLoop();
+    schedulePump();
   } catch (error) {
     initError = error;
   }
