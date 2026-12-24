@@ -137,7 +137,11 @@ const env = process.env.JOURNAL_VAULT === undefined
   : { JOURNAL: await openVault(process.env.JOURNAL_VAULT) };
 let archive = null;
 if (env.JOURNAL) {
-  archive = await openArchive({ vault: env.JOURNAL, vaultRoot: env.JOURNAL.rootPath() });
+  archive = await openArchive({
+    vault: env.JOURNAL,
+    vaultRoot: env.JOURNAL.rootPath(),
+    ffmpegPath: process.env.JOURNAL_FFMPEG || "ffmpeg"
+  });
   env.ARCHIVE = archive.capability;
   if (archive.initError) {
     console.error("journal_archive_init_error", archive.initError.code ?? archive.initError.name ?? "unknown");
@@ -194,7 +198,13 @@ const server = http.createServer(async (incoming,outgoing) => {
     const response = await worker.fetch(new Request(origin + incoming.url, options), env);
     if (httpsSite) response.headers.set("Cache-Control", "private, no-store");
     outgoing.writeHead(response.status, Object.fromEntries(response.headers));
-    if (response.body) Readable.fromWeb(response.body).pipe(outgoing); else outgoing.end();
+    if (!response.body) { outgoing.end(); return; }
+    const body = Readable.fromWeb(response.body);
+    body.on("error", () => outgoing.destroy());
+    outgoing.once("close", () => {
+      if (!outgoing.writableFinished) body.destroy();
+    });
+    body.pipe(outgoing);
   } catch {
     if (!outgoing.headersSent) outgoing.writeHead(500);
     outgoing.end();

@@ -216,8 +216,8 @@ test("R79/R76 页面分类与附言无关：书签、文章结构化副本、暂
   assert.match(await mixed.article.locator(".meta time").getAttribute("datetime"), /^\d{4}-\d{2}-\d{2}T/);
   await noHorizontalScroll(page);
   let calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", homeUrl), 1);
-  assert.equal(countCalls(calls, "article", guideRaw), 1);
+  assert.equal(countCalls(calls, "article", homeUrl), 2);
+  assert.equal(countCalls(calls, "article", guideRaw), 2);
   assert.equal(countCalls(calls, "image", "https://tutorial.qatopic.dev/img/real.png"), 1);
   assert.equal(calls.some(call => call.url.includes("logo.png")), false, "书签不得请求配图");
 
@@ -299,8 +299,8 @@ test("R79/R76 页面分类与附言无关：书签、文章结构化副本、暂
   assert.ok((await page.locator(".archive-snapshot-body").textContent()).includes("信息不足"));
   await backToChat(page);
   calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", rejudgeRaw), 2);
-  assert.equal(countCalls(calls, "article", manualRaw), 2);
+  assert.equal(countCalls(calls, "article", rejudgeRaw), 4);
+  assert.equal(countCalls(calls, "article", manualRaw), 4);
 
   // 登录页失败单独说明；重试仍失败，不冒充已保存。
   const loginRaw = "https://login.qatopic.dev/login";
@@ -313,7 +313,7 @@ test("R79/R76 页面分类与附言无关：书签、文章结构化副本、暂
   await retryLoginResponse;
   await waitRowState(loginRow, "failed", { timeout: 8000 });
   calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", loginRaw), 2);
+  assert.equal(countCalls(calls, "article", loginRaw), 4);
 
   // 慢站：回执立即返回，约 900ms 轮询并在 saved 后停止。
   const slowUrl = "https://slow.qatopic.dev/slow";
@@ -369,14 +369,14 @@ test("R72/R75/R79 混合失败重试仅处理失败项、未存全重试生成�
   assert.match(await flakyRow.locator(".archive-state").textContent(), /未保存服务器副本：网站返回错误（HTTP 503）。/);
   const goodHref = await goodRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
   let calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", goodRaw), 1);
+  assert.equal(countCalls(calls, "article", goodRaw), 2);
   assert.equal(countCalls(calls, "article", flakyRaw), 1);
   await flakyRow.getByRole("button", { name: "重试", exact: true }).click();
   await waitRowState(flakyRow, "saved", { timeout: 8000 });
   assert.equal(await goodRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href"), goodHref);
   calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", goodRaw), 1);
-  assert.equal(countCalls(calls, "article", flakyRaw), 2);
+  assert.equal(countCalls(calls, "article", goodRaw), 2);
+  assert.equal(countCalls(calls, "article", flakyRaw), 3);
   await flakyRow.getByRole("link", { name: "打开本地正文" }).click();
   await page.locator(".archive-snapshot-title").filter({ hasText: "重试成功文章" }).waitFor();
   await backToChat(page);
@@ -409,7 +409,7 @@ test("R72/R75/R79 混合失败重试仅处理失败项、未存全重试生成�
   await page.locator(".archive-snapshot-title").filter({ hasText: "配图补全后的文章" }).waitFor();
   await backToChat(page);
   calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", partialRaw), 2);
+  assert.equal(countCalls(calls, "article", partialRaw), 4);
   assert.equal(requests.some(url => !url.startsWith(base)), false);
 });
 
@@ -453,7 +453,7 @@ test("R79 带查询/片段的未存全副本在界面重试应重新排队并生
   const newHref = await row.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
   assert.notEqual(snapshotIdFromHref(newHref), oldSnapshotId);
   const calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", raw), 2, "重试应重新抓取页面");
+  assert.equal(countCalls(calls, "article", raw), 4, "首次与重试各含识别+处理/取回两个阶段，共 4 次阶段日志（每次仅一次完整处理，非重复下载）");
   assert.equal((await page.request.get(server.base + "/api/archives/" + oldSnapshotId)).status(), 200);
 });
 
@@ -487,7 +487,7 @@ test("R76/R77/R79/R80 原站断开重启双客户端读取、历史笔记手动�
   await historyRow.getByRole("button", { name: "转存正文", exact: true }).click();
   await waitRowState(historyRow, "saved", { timeout: 8000 });
   calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", "https://tutorial.qatopic.dev/learn/guide?from=history"), 1);
+  assert.equal(countCalls(calls, "article", "https://tutorial.qatopic.dev/learn/guide?from=history"), 2);
   const historySnapshotId = snapshotIdFromHref(await historyRow.getByRole("link", { name: "打开本地正文" }).getAttribute("href"));
   await desktop.page.evaluate(() => { location.hash = "#chat?category=随手聊"; });
 
@@ -507,7 +507,7 @@ test("R76/R77/R79/R80 原站断开重启双客户端读取、历史笔记手动�
   assert.ok(evilMissingTexts.some(text => text.includes("另有 2 张配图超过保存上限，未保存。")), JSON.stringify(evilMissingTexts));
   await backToChat(desktop.page);
   calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", evilRaw), 1);
+  assert.equal(countCalls(calls, "article", evilRaw), 2);
   assert.equal(countCalls(calls, "image", "https://blog.qatopic.dev/img/real.png"), 1);
   assert.equal(calls.some(call => /evil\.test|beacon/iu.test(call.url)), false);
 
@@ -602,7 +602,7 @@ test("R79 结构目录非固定路径判为书签，CodeMirror 块行代码渲�
   assert.equal(await directoryRow.getByRole("button", { name: "转存正文", exact: true }).count(), 0);
   assert.equal(await directoryRow.getByRole("link", { name: "打开本地正文" }).count(), 0);
   let calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", directoryRaw), 1);
+  assert.equal(countCalls(calls, "article", directoryRaw), 2);
   assert.equal(calls.some(call => call.kind === "image"), false, "书签目录不得保存或请求配图");
 
   const codeRaw = "https://tutorial.qatopic.dev/learn/codemirror";
@@ -628,7 +628,7 @@ test("R79 结构目录非固定路径判为书签，CodeMirror 块行代码渲�
   await backToChat(page);
   await code.article.waitFor();
   calls = await readCalls(callsFile);
-  assert.equal(countCalls(calls, "article", codeRaw), 1);
+  assert.equal(countCalls(calls, "article", codeRaw), 2);
   assert.equal(requests.some(url => !url.startsWith(server.base)), false);
 });
 
@@ -658,12 +658,13 @@ test("R72/R75/R79 混合消息逐条重试只发送目标 linkIndex 并只重抓
   const cOldHref = await rowC.getByRole("link", { name: "打开本地正文" }).getAttribute("href");
   const aOldState = await rowA.locator(".archive-state").textContent();
   let calls = await readCalls(callsFile);
+  // 双队列阶段日志：a/c/d 正常各识别+处理/取回两阶段；b 识别即 HTTP 503 失败仅一阶段。
   assert.deepEqual([
     countCalls(calls, "article", urls.a),
     countCalls(calls, "article", urls.b),
     countCalls(calls, "article", urls.c),
     countCalls(calls, "article", urls.d)
-  ], [1, 1, 1, 1]);
+  ], [2, 1, 2, 2]);
 
   const retryPromise = page.waitForResponse(item => item.url().includes("/archive/retry"));
   const retryRequestPromise = page.waitForRequest(item => item.url().includes("/archive/retry"));
@@ -684,12 +685,13 @@ test("R72/R75/R79 混合消息逐条重试只发送目标 linkIndex 并只重抓
   assert.equal(await rowD.locator(".archive-bookmark-title").textContent(), "更新记录 - 合成站");
   await sleep(80);
   calls = await readCalls(callsFile);
+  // 仅 B 重试新增识别+处理两个阶段（1+2=3），其余链接阶段数不变。
   assert.deepEqual([
     countCalls(calls, "article", urls.a),
     countCalls(calls, "article", urls.b),
     countCalls(calls, "article", urls.c),
     countCalls(calls, "article", urls.d)
-  ], [1, 2, 1, 1], "只应重抓被重试的 B，其余链接不重抓");
+  ], [2, 3, 2, 2], "只应重抓被重试的 B，其余链接不重抓");
 
   // 打开 B 的新正文可读，A 的旧未存全副本仍按原 id 可读。
   await rowB.getByRole("link", { name: "打开本地正文" }).click();

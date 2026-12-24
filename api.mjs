@@ -166,7 +166,8 @@ function archiveSupported(env) {
     typeof env.ARCHIVE.rejudge === 'function' &&
     typeof env.ARCHIVE.retryFailed === 'function' &&
     typeof env.ARCHIVE.getSnapshot === 'function' &&
-    typeof env.ARCHIVE.getSnapshotImage === 'function';
+    typeof env.ARCHIVE.getSnapshotImage === 'function' &&
+    typeof env.ARCHIVE.getVideo === 'function';
 }
 
 function requireArchive(env) {
@@ -327,6 +328,34 @@ export async function handleApi(request, env) {
         throw new InvalidRequest(400, '链接位置无效。');
       }
       return await archiveAction(env, owner, 'requestArchive', { revision, linkIndex: data.linkIndex }, archiveRoute[1]);
+    }
+    const archiveVideoRoute = pathname.match(/^\/api\/archives\/([^/]+)\/video$/);
+    if (archiveVideoRoute && (request.method === 'GET' || request.method === 'HEAD')) {
+      const head = request.method === 'HEAD';
+      const headHeaders = { 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' };
+      if (!archiveSupported(env)) {
+        if (head) return new Response(null, { status: 404, headers: headHeaders });
+        throw new InvalidRequest(404, '当前模式暂不支持归档。');
+      }
+      const snapshotId = archiveVideoRoute[1].toLowerCase();
+      if (!UUID.test(snapshotId)) {
+        if (head) return new Response(null, { status: 404, headers: headHeaders });
+        throw new InvalidRequest(404, '找不到这份服务器副本。');
+      }
+      const result = await env.ARCHIVE.getVideo({
+        scope: owner,
+        snapshotId,
+        range: request.headers.get('range'),
+        method: request.method
+      });
+      if (result.status === 416) {
+        return new Response(null, { status: 416, headers: result.headers });
+      }
+      if (result.status !== 200 && result.status !== 206) {
+        if (head) return new Response(null, { status: result.status, headers: headHeaders });
+        throw new InvalidRequest(result.status, result.error || '找不到这份服务器副本。');
+      }
+      return new Response(head ? null : (result.body ?? null), { status: result.status, headers: result.headers });
     }
     const archiveImageRoute = pathname.match(/^\/api\/archives\/([^/]+)\/images\/([^/]+)$/);
     if (archiveImageRoute && request.method === 'GET') {

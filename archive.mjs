@@ -1,11 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
+import { lstat } from "node:fs/promises";
+import path from "node:path";
+import { Readable } from "node:stream";
 import { ExtractError } from "./archive-extract.mjs";
 import {
-  ARCHIVE_LIMITS, ArchiveFetchError, fetchArticlePage, fetchImageResource
+  ARCHIVE_LIMITS, ArchiveFetchError, closeRecognition, fetchArticlePage, fetchImageResource
 } from "./archive-fetch.mjs";
 import { extractMessageLinks } from "./archive-links.mjs";
 import { displayUrl, validateUrlSyntax } from "./archive-policy.mjs";
 import { openArchiveStore } from "./archive-store.mjs";
+import { validateVideoFile } from "./archive-video.mjs";
 import { rasterImageType } from "./images.mjs";
 
 const JOB_KIND = "article";
@@ -40,8 +44,24 @@ const REASONS = Object.freeze({
   classification_conflict: "页面特征不一致，暂不确定是书签还是文章。",
   classification_insufficient: "页面信息不足，暂不确定是书签还是文章。",
   extraction_unreliable: "未能可靠提取正文，暂不确定是书签还是文章。",
-  not_classified: "尚未判断页面性质，可手动转存或重新判断。"
+  not_classified: "尚未判断页面性质，可手动转存或重新判断。",
+  video_tool_unavailable: "视频校验工具不可用，未保存服务器副本。",
+  video_invalid: "不是可播放的视频文件，未保存服务器副本。",
+  video_incomplete: "视频文件不完整或无法解码，未保存服务器副本。",
+  video_cover_only: "文件只有封面，不是可播放的视频。",
+  video_audio_only: "文件只有音频，没有可播放的画面。",
+  video_no_picture: "没有可播放的画面，未保存服务器副本。",
+  video_codec_unsupported: "暂不支持这种视频编码，目前只保存 H.264 视频。",
+  video_audio_unsupported: "暂不支持这种音频编码，目前只保存 AAC 音轨。",
+  video_too_long: "视频时长超过保存上限。",
+  video_timeout: "视频校验超时，未保存服务器副本。",
+  incomplete_transfer: "下载不完整，未保存服务器副本。",
+  storage_full: "存储空间不足，暂时无法保存视频。",
+  type_changed: "链接返回的内容类型反复变化，未保存服务器副本。"
 });
+
+const VIDEO_FILE = /^[0-9a-f]{64}\.mp4$/u;
+const MIME_VIDEO = "video/mp4";
 
 function hashText(value) {
   return createHash("sha256").update(String(value)).digest("hex");
@@ -232,22 +252,124 @@ function validImages(images) {
   return output;
 }
 
+function validVideoMeta(video) {
+  if (!video || typeof video !== "object") return null;
+  const { file, sha256, size, durationMs, width, height, hasAudio } = video;
+  if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(sha256)) return null;
+  if (typeof file !== "string" || file !== sha256 + ".mp4" || !VIDEO_FILE.test(file)) return null;
+  if (!Number.isSafeInteger(size) || size < 1) return null;
+  if (!Number.isSafeInteger(durationMs) || durationMs < 1) return null;
+  if (!Number.isSafeInteger(width) || width < 1 || width > 65535) return null;
+  if (!Number.isSafeInteger(height) || height < 1 || height > 65535) return null;
+  if (typeof hasAudio !== "boolean") return null;
+  if (video.videoCodec !== "h264") return null;
+  if (hasAudio ? video.audioCodec !== "aac" : video.audioCodec !== null) return null;
+  return {
+    file, sha256, size, durationMs, width, height, hasAudio,
+    videoCodec: "h264", audioCodec: hasAudio ? "aac" : null
+  };
+}
+
+function parseVideoMeta(serialized) {
+  if (typeof serialized !== "string" || !serialized) return null;
+  try {
+    const parsed = JSON.parse(serialized);
+    if (!parsed || typeof parsed !== "object") return null;
+    const { size, durationMs, width, height, hasAudio, audioCodec, videoCodec } = parsed;
+    if (!Number.isSafeInteger(size) || size < 1) return null;
+    if (!Number.isSafeInteger(durationMs) || durationMs < 1) return null;
+    if (!Number.isSafeInteger(width) || width < 1) return null;
+    if (!Number.isSafeInteger(height) || height < 1) return null;
+    if (typeof hasAudio !== "boolean") return null;
+    if (videoCodec !== undefined && videoCodec !== "h264") return null;
+    if (hasAudio ? audioCodec !== "aac" : (audioCodec !== null && audioCodec !== undefined)) return null;
+    return {
+      size, durationMs, width, height, hasAudio,
+      videoCodec: "h264", audioCodec: hasAudio ? "aac" : null
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Parse a single RFC 9110 byte range. Invalid or multi-range headers are
+// ignored (full response); unsatisfiable single ranges report "unsatisfiable".
+function parseSingleByteRange(rangeHeader, size) {
+  if (typeof rangeHeader !== "string") return { kind: "full" };
+  const value = rangeHeader.trim();
+  if (!value) return { kind: "full" };
+  const match = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)$/iu.exec(value);
+  if (!match) return { kind: "full" };
+  const [, first, last] = match;
+  if (!first && !last) return { kind: "full" };
+  if (!Number.isSafeInteger(size) || size < 1) return { kind: "unsatisfiable" };
+  if (!first) {
+    const suffix = Number(last);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: "unsatisfiable" };
+    const start = Math.max(0, size - suffix);
+    return { kind: "range", start, end: size - 1 };
+  }
+  const start = Number(first);
+  if (!Number.isSafeInteger(start)) return { kind: "unsatisfiable" };
+  if (start >= size) return { kind: "unsatisfiable" };
+  if (!last) return { kind: "range", start, end: size - 1 };
+  const endRaw = Number(last);
+  if (!Number.isSafeInteger(endRaw)) {
+    return { kind: "range", start, end: size - 1 };
+  }
+  if (endRaw < start) return { kind: "full" };
+  return { kind: "range", start, end: Math.min(endRaw, size - 1) };
+}
+
+// Compute how many bytes a video may write without invading the free-space
+// reserve or the archive quota. The returned limits are absolute totals for
+// this staged file; callers must subtract cumulative bytes as chunks arrive.
+export function videoStorageBudget({
+  freeBytes, usageBytes, minFreeBytes, maxArchiveBytes, declaredBytes
+}) {
+  const required = Number.isFinite(declaredBytes) && declaredBytes > 0 ? declaredBytes : 0;
+  const freeSlack = Number.isFinite(freeBytes) ? freeBytes - minFreeBytes : Number.POSITIVE_INFINITY;
+  const archiveSlack = Number.isFinite(maxArchiveBytes) ? maxArchiveBytes - usageBytes : Number.POSITIVE_INFINITY;
+  if (freeSlack <= 0 || archiveSlack <= 0) return null;
+  if (required > freeSlack || required > archiveSlack) return null;
+  return { freeSlack, archiveSlack, required };
+}
+
 export async function openArchive({
   vault,
   vaultRoot,
   limits = ARCHIVE_LIMITS,
   fetchArticle = fetchArticlePage,
   fetchImage = fetchImageResource,
+  ffmpegPath = process.env.JOURNAL_FFMPEG || "ffmpeg",
+  validateVideo = validateVideoFile,
+  freeDiskBytes = null,
   now = () => new Date()
 } = {}) {
   let store = null;
   let initPromise = null;
   let initError = null;
   let closing = false;
-  let loopPromise = null;
-  let loopScheduled = false;
-  let loopWanted = false;
-  let currentController = null;
+  const activeControllers = new Set();
+  const activeTasks = new Set();
+  const maxConcurrentJobs = Math.max(1, Number.isFinite(limits.maxConcurrentJobs) ? limits.maxConcurrentJobs : 3);
+  const requestTimeoutMs = Number.isFinite(limits.requestTimeoutMs) && limits.requestTimeoutMs > 0
+    ? limits.requestTimeoutMs : ARCHIVE_LIMITS.requestTimeoutMs;
+  const jobTimeoutMs = Number.isFinite(limits.jobTimeoutMs) && limits.jobTimeoutMs > 0
+    ? limits.jobTimeoutMs : ARCHIVE_LIMITS.jobTimeoutMs;
+  const videoJobTimeoutMs = Number.isFinite(limits.videoJobTimeoutMs) && limits.videoJobTimeoutMs > 0
+    ? limits.videoJobTimeoutMs : jobTimeoutMs;
+  const maxArchiveDiskBytes = Number.isFinite(limits.maxArchiveDiskBytes)
+    ? limits.maxArchiveDiskBytes : Number.POSITIVE_INFINITY;
+  const minFreeDiskBytes = Number.isFinite(limits.minFreeDiskBytes) ? limits.minFreeDiskBytes : 0;
+  const webQueue = [];
+  const videoQueue = [];
+  const rerouteCounts = new Map();
+  const MAX_TYPE_REROUTES = 2;
+  let recognitionActive = 0;
+  let webActive = 0;
+  let videoActive = 0;
+  let pumpScheduled = false;
 
   const nowIso = () => now().toISOString();
 
@@ -336,7 +458,7 @@ export async function openArchive({
           }
           store = opened;
           initError = null;
-          if (recovered > 0) scheduleLoop();
+          if (recovered > 0) schedulePump();
           return store;
         } catch (error) {
           initError = error;
@@ -349,31 +471,319 @@ export async function openArchive({
     return initPromise;
   }
 
-  function scheduleLoop() {
-    if (closing) return;
-    loopWanted = true;
-    if (loopPromise || loopScheduled) return;
-    loopScheduled = true;
+  function schedulePump() {
+    if (closing || pumpScheduled) return;
+    pumpScheduled = true;
     setImmediate(() => {
-      loopScheduled = false;
-      if (closing || loopPromise) return;
-      loopWanted = false;
-      loopPromise = runLoop()
-        .catch(error => {
-          console.error("journal_archive_loop_error", error?.code ?? error?.name ?? "unknown");
-        })
-        .finally(() => {
-          loopPromise = null;
-          if (!closing && loopWanted) scheduleLoop();
-        });
+      pumpScheduled = false;
+      if (!closing) pump();
     });
   }
 
-  async function runLoop() {
-    while (!closing && store) {
+  function pump() {
+    if (closing || !store) return;
+    scheduleNext("web");
+    scheduleNext("video");
+    while (!closing && recognitionActive < maxConcurrentJobs) {
       const job = store.claimNextJob(nowIso());
       if (!job) break;
-      await processJob(job);
+      recognitionActive++;
+      const task = runRecognition(job)
+        .catch(error => {
+          console.error("journal_archive_job_error", job.id, error?.code ?? error?.name ?? "unknown");
+        })
+        .finally(() => {
+          activeTasks.delete(task);
+          recognitionActive = Math.max(0, recognitionActive - 1);
+          pump();
+        });
+      activeTasks.add(task);
+    }
+  }
+
+  function launchWeb(job, recognition, deadline) {
+    if (closing || !store) {
+      closeRecognition(recognition);
+      return false;
+    }
+    if (webActive >= 1) return false;
+    webActive++;
+    const task = runQueuedJob("web", job, recognition, deadline)
+      .catch(error => {
+        console.error("journal_archive_job_error", job.id, error?.code ?? error?.name ?? "unknown");
+      })
+      .finally(() => {
+        activeTasks.delete(task);
+        webActive = Math.max(0, webActive - 1);
+        scheduleNext("web");
+        pump();
+      });
+    activeTasks.add(task);
+    return true;
+  }
+
+  function launchVideo(job, recognition, deadline) {
+    if (closing || !store) {
+      closeRecognition(recognition);
+      return false;
+    }
+    if (videoActive >= 1) return false;
+    videoActive++;
+    const task = runQueuedJob("video", job, recognition, deadline)
+      .catch(error => {
+        console.error("journal_archive_job_error", job.id, error?.code ?? error?.name ?? "unknown");
+      })
+      .finally(() => {
+        activeTasks.delete(task);
+        videoActive = Math.max(0, videoActive - 1);
+        scheduleNext("video");
+        pump();
+      });
+    activeTasks.add(task);
+    return true;
+  }
+
+  function scheduleNext(type) {
+    if (closing || !store) return;
+    const queue = type === "web" ? webQueue : videoQueue;
+    const isActive = () => (type === "web" ? webActive : videoActive) >= 1;
+    while (!isActive() && queue.length) {
+      const entry = queue.shift();
+      const job = store.getJobById(entry.id);
+      if (!job || job.state !== "running" || job.attempt !== entry.attempt) continue;
+      const started = type === "web"
+        ? launchWeb(job, null, entry.deadline)
+        : launchVideo(job, null, entry.deadline);
+      if (!started) {
+        queue.unshift(entry);
+        break;
+      }
+    }
+  }
+
+  function routeToQueue(type, job, handle, deadline) {
+    if (closing) {
+      closeRecognition(handle);
+      throw new ArchiveFetchError("aborted");
+    }
+    if (type === "web") {
+      if (webActive >= 1) {
+        closeRecognition(handle);
+        webQueue.push({ id: job.id, attempt: job.attempt, deadline });
+        return;
+      }
+      if (!launchWeb(job, handle, deadline)) {
+        closeRecognition(handle);
+        webQueue.push({ id: job.id, attempt: job.attempt, deadline });
+      }
+      return;
+    }
+    if (videoActive >= 1) {
+      closeRecognition(handle);
+      videoQueue.push({ id: job.id, attempt: job.attempt, deadline });
+      return;
+    }
+    if (!launchVideo(job, handle, deadline)) {
+      closeRecognition(handle);
+      videoQueue.push({ id: job.id, attempt: job.attempt, deadline });
+    }
+  }
+
+  function resetQueuedEntries() {
+    for (const queue of [webQueue, videoQueue]) {
+      while (queue.length) {
+        const entry = queue.shift();
+        try {
+          store?.resetJobPending({ id: entry.id, attempt: entry.attempt, now: nowIso() });
+        } catch {}
+      }
+    }
+  }
+
+  function createRun(deadline) {
+    const controller = new AbortController();
+    activeControllers.add(controller);
+    let timedOut = false;
+    let timer = null;
+    const arm = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, Math.max(1, deadline - Date.now()));
+    };
+    arm();
+    return {
+      controller,
+      signal: controller.signal,
+      deadline,
+      isTimedOut: () => timedOut,
+      remaining: () => Math.max(1, Math.min(requestTimeoutMs, deadline - Date.now())),
+      cleanup() {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        activeControllers.delete(controller);
+      }
+    };
+  }
+
+  const videoStorageError = error => {
+    if (error instanceof ArchiveFetchError) return error;
+    const code = typeof error?.code === "string" ? error.code : "";
+    if (code === "ENOSPC" || code === "EDQUOT" || code === "ARCHIVE_STORAGE_FULL") {
+      return new ArchiveFetchError("storage_full");
+    }
+    return error;
+  };
+
+  function createVideoContext(job, run) {
+    let stagingPath = null;
+    const cleanup = async () => {
+      if (stagingPath) {
+        const target = stagingPath;
+        stagingPath = null;
+        await store?.removeStagingDir(target).catch(() => {});
+      }
+    };
+    const video = {
+      async acquire() {
+        if (closing || run.signal.aborted) throw new ArchiveFetchError("aborted");
+      },
+      async openStaging({ declaredBytes } = {}) {
+        if (closing) throw new ArchiveFetchError("aborted");
+        let free = null;
+        try {
+          free = typeof freeDiskBytes === "function" ? await freeDiskBytes() : await store.freeDiskBytes();
+        } catch {}
+        let usage = 0;
+        try { usage = await store.archiveUsageBytes(); } catch {}
+        const budget = videoStorageBudget({
+          freeBytes: free,
+          usageBytes: usage,
+          minFreeBytes: minFreeDiskBytes,
+          maxArchiveBytes: maxArchiveDiskBytes,
+          declaredBytes
+        });
+        if (!budget) throw new ArchiveFetchError("storage_full");
+        let directory = null;
+        let writer = null;
+        try {
+          directory = await store.createStagingDir(job.id, job.attempt);
+          stagingPath = directory;
+          writer = await store.openStagingVideoFile(directory);
+        } catch (error) {
+          if (directory) await store.removeStagingDir(directory).catch(() => {});
+          stagingPath = null;
+          throw videoStorageError(error);
+        }
+        let written = 0;
+        return {
+          async write(chunk) {
+            const next = written + chunk.length;
+            if (next > budget.freeSlack || next > budget.archiveSlack) {
+              throw new ArchiveFetchError("storage_full");
+            }
+            try {
+              await writer.write(chunk);
+            } catch (error) {
+              throw videoStorageError(error);
+            }
+            written = next;
+          },
+          async finish(sha256) {
+            try {
+              await writer.finish();
+              return await store.finalizeStagingVideo(directory, sha256);
+            } catch (error) {
+              throw videoStorageError(error);
+            }
+          },
+          async abort() {
+            try { await writer.abort(); } catch {}
+          }
+        };
+      }
+    };
+    return {
+      run,
+      get stagingPath() {
+        return stagingPath;
+      },
+      set stagingPath(value) {
+        stagingPath = value;
+      },
+      video,
+      cleanup
+    };
+  }
+
+  function skipPublished(job) {
+    const publication = store.getPublicationByKey(jobKey(job));
+    if (publication && job.attempt <= publication.attempt) {
+      store.markJobDone({
+        id: job.id, attempt: job.attempt, snapshotId: publication.snapshot_id, now: nowIso()
+      });
+      return true;
+    }
+    const bookmark = store.getBookmarkByKey(jobKey(job));
+    if (bookmark && job.attempt <= bookmark.attempt && (!publication || bookmark.attempt >= publication.attempt)) {
+      store.markJobDone({
+        id: job.id, attempt: job.attempt, snapshotId: bookmark.bookmark_id, now: nowIso()
+      });
+      return true;
+    }
+    return false;
+  }
+
+  async function routeRecognition(job, handle) {
+    rerouteCounts.delete(job.id);
+    const deadline = Date.now() + (handle.type === "video" ? videoJobTimeoutMs : jobTimeoutMs);
+    try {
+      routeToQueue(handle.type, job, handle, deadline);
+    } catch (error) {
+      closeRecognition(handle);
+      throw error;
+    }
+  }
+
+  async function handleReroute(job, fromType, handle, run) {
+    const nextType = handle.type === "web" ? "web" : handle.type === "video" ? "video" : null;
+    if (!nextType || nextType === fromType) {
+      closeRecognition(handle);
+      throw new ArchiveFetchError("internal_error");
+    }
+    const key = job.id;
+    const tracked = rerouteCounts.get(key);
+    const count = tracked && tracked.attempt === job.attempt ? tracked.count + 1 : 1;
+    if (count > MAX_TYPE_REROUTES) {
+      rerouteCounts.delete(key);
+      closeRecognition(handle);
+      throw new ArchiveFetchError("type_changed");
+    }
+    rerouteCounts.set(key, { attempt: job.attempt, count });
+    const latest = await sourceForJob(job);
+    if (!latest) {
+      rerouteCounts.delete(key);
+      closeRecognition(handle);
+      store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+      return;
+    }
+    if (run.isTimedOut()) {
+      closeRecognition(handle);
+      throw new ArchiveFetchError("timeout");
+    }
+    if (closing) {
+      closeRecognition(handle);
+      throw new ArchiveFetchError("aborted");
+    }
+    const deadline = Date.now() + (nextType === "video" ? videoJobTimeoutMs : jobTimeoutMs);
+    try {
+      routeToQueue(nextType, job, handle, deadline);
+    } catch (error) {
+      closeRecognition(handle);
+      throw error;
     }
   }
 
@@ -395,56 +805,155 @@ export async function openArchive({
     };
   }
 
-  async function processJob(job) {
-    const controller = new AbortController();
-    let timedOut = false;
-    let jobTimer = null;
-    currentController = controller;
-    let stagingPath = null;
-    const cleanup = async () => {
-      if (stagingPath) {
-        const target = stagingPath;
-        stagingPath = null;
-        await store?.removeStagingDir(target).catch(() => {});
-      }
-    };
+  async function runRecognition(job) {
+    let run = null;
+    let ctx = null;
+    let ownedHandle = null;
     try {
-      const publication = store.getPublicationByKey(jobKey(job));
-      if (publication && job.attempt <= publication.attempt) {
-        store.markJobDone({
-          id: job.id, attempt: job.attempt, snapshotId: publication.snapshot_id, now: nowIso()
-        });
-        return;
-      }
-      const bookmark = store.getBookmarkByKey(jobKey(job));
-      if (bookmark && job.attempt <= bookmark.attempt && (!publication || bookmark.attempt >= publication.attempt)) {
-        store.markJobDone({
-          id: job.id, attempt: job.attempt, snapshotId: bookmark.bookmark_id, now: nowIso()
-        });
-        return;
-      }
+      if (skipPublished(job)) return;
       const source = await sourceForJob(job);
       if (!source) {
         store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
         return;
       }
       if (closing) throw new ArchiveFetchError("aborted");
-      const deadline = Date.now() + limits.jobTimeoutMs;
-      jobTimer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, limits.jobTimeoutMs);
-
-      const remaining = () => Math.max(1, Math.min(limits.requestTimeoutMs, deadline - Date.now()));
+      run = createRun(Date.now() + jobTimeoutMs);
+      ctx = createVideoContext(job, run);
       const forceArticle = job.manual_article === 1;
+      const timeoutMs = Math.max(1, Math.min(requestTimeoutMs, run.remaining()));
       const result = await raceAbort(
         fetchArticle(source.link.raw, {
-          limits, signal: controller.signal, timeoutMs: remaining(), forceArticle
+          limits, signal: run.signal, timeoutMs, forceArticle, archivePhase: "recognize"
         }),
-        controller.signal,
-        () => timedOut
+        run.signal,
+        () => run.isTimedOut()
       );
+      if (result?.archiveRecognition) {
+        ownedHandle = result;
+        if (closing) throw new ArchiveFetchError("aborted");
+        await routeRecognition(job, ownedHandle);
+        ownedHandle = null;
+        return;
+      }
+      await finalizeResult(job, source, result, ctx);
+    } catch (error) {
+      if (ownedHandle) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+      }
+      await ctx?.cleanup().catch(() => {});
+      if (closing && !run?.isTimedOut()) {
+        try {
+          store?.resetJobPending({ id: job.id, attempt: job.attempt, now: nowIso() });
+        } catch {}
+        return;
+      }
+      const code = run?.isTimedOut() ? "timeout" : errorCode(error);
+      console.error("journal_archive_job_error", job.id, code);
+      try {
+        store?.markJobFailed({ id: job.id, attempt: job.attempt, code, now: nowIso() });
+      } catch {}
+    } finally {
+      if (ownedHandle) closeRecognition(ownedHandle);
+      run?.cleanup();
+      await ctx?.cleanup().catch(() => {});
+    }
+  }
 
+  async function runQueuedJob(type, job, recognition, deadline) {
+    let run = null;
+    let ctx = null;
+    let ownedHandle = recognition;
+    let rerouted = false;
+    try {
+      const latestJob = store.getJobById(job.id);
+      if (!latestJob || latestJob.state !== "running" || latestJob.attempt !== job.attempt) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+        return;
+      }
+      const current = { ...job, ...latestJob };
+      if (skipPublished(current)) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+        return;
+      }
+      const source = await sourceForJob(current);
+      if (!source) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+        store.markJobStale({ id: current.id, attempt: current.attempt, code: "source_changed", now: nowIso() });
+        return;
+      }
+      if (closing) throw new ArchiveFetchError("aborted");
+      if (Date.now() >= deadline) throw new ArchiveFetchError("timeout");
+      run = createRun(deadline);
+      ctx = createVideoContext(current, run);
+      const forceArticle = current.manual_article === 1;
+      const timeoutMs = Math.max(1, Math.min(requestTimeoutMs, run.remaining()));
+      const options = {
+        limits,
+        signal: run.signal,
+        timeoutMs,
+        forceArticle,
+        archivePhase: ownedHandle ? type : (type === "web" ? "web-fetch" : "video-fetch")
+      };
+      if (ownedHandle) options.recognition = ownedHandle;
+      if (type === "video") options.video = ctx.video;
+      let result;
+      try {
+        result = await raceAbort(
+          fetchArticle(source.link.raw, options),
+          run.signal,
+          () => run.isTimedOut()
+        );
+      } catch (error) {
+        if (ownedHandle) {
+          closeRecognition(ownedHandle);
+          ownedHandle = null;
+        }
+        throw error;
+      }
+      if (ownedHandle && result !== ownedHandle) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+      }
+      if (result?.archiveRecognition) {
+        if (!ownedHandle) ownedHandle = result;
+        if (closing) throw new ArchiveFetchError("aborted");
+        rerouted = true;
+        await handleReroute(current, type, ownedHandle, run);
+        ownedHandle = null;
+        return;
+      }
+      await finalizeResult(current, source, result, ctx);
+    } catch (error) {
+      if (ownedHandle) {
+        closeRecognition(ownedHandle);
+        ownedHandle = null;
+      }
+      await ctx?.cleanup().catch(() => {});
+      if (closing && !run?.isTimedOut()) {
+        try {
+          store?.resetJobPending({ id: job.id, attempt: job.attempt, now: nowIso() });
+        } catch {}
+        return;
+      }
+      const code = run?.isTimedOut() ? "timeout" : errorCode(error);
+      console.error("journal_archive_job_error", job.id, code);
+      try {
+        store?.markJobFailed({ id: job.id, attempt: job.attempt, code, now: nowIso() });
+      } catch {}
+    } finally {
+      if (ownedHandle) closeRecognition(ownedHandle);
+      if (!rerouted) rerouteCounts.delete(job.id);
+      run?.cleanup();
+      await ctx?.cleanup().catch(() => {});
+    }
+  }
+
+  async function finalizeResult(job, source, result, ctx) {
+    const { run } = ctx;
       if (result && result.kind === "uncertain") {
         const latest = await sourceForJob(job);
         if (!latest) {
@@ -455,6 +964,104 @@ export async function openArchive({
         store.markJobUncertain({
           id: job.id, attempt: job.attempt, code: reasonCode, now: nowIso()
         });
+        return;
+      }
+
+      if (result && result.kind === "video") {
+        if (!ctx.stagingPath) throw new ArchiveFetchError("internal_error");
+        if (typeof result.file !== "string" || !VIDEO_FILE.test(result.file) ||
+            typeof result.sha256 !== "string" || result.file !== result.sha256 + ".mp4" ||
+            !Number.isSafeInteger(result.size) || result.size < 1) {
+          throw new ArchiveFetchError("internal_error");
+        }
+        const filePath = path.join(ctx.stagingPath, result.file);
+        const fileInfo = await lstat(filePath).catch(() => null);
+        if (!fileInfo?.isFile() || fileInfo.isSymbolicLink() || fileInfo.size !== result.size) {
+          throw new ArchiveFetchError("internal_error");
+        }
+        const probe = await raceAbort(
+          Promise.resolve().then(() => validateVideo(filePath, {
+            ffmpegPath, limits, signal: run.signal
+          })),
+          run.signal,
+          () => run.isTimedOut()
+        );
+        if (!probe || typeof probe !== "object") throw new ArchiveFetchError("video_invalid");
+        if (closing) throw new ArchiveFetchError("aborted");
+        const latest = await sourceForJob(job);
+        if (!latest) {
+          await ctx.cleanup();
+          store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
+          return;
+        }
+        const snapshotId = randomUUID();
+        const savedAt = nowIso();
+        const title = String(result.title ?? "").slice(0, 300) || latest.link.url.hostname || "视频";
+        const sourceUrl = displayUrl(result.sourceUrl ?? latest.link.raw);
+        const videoMeta = validVideoMeta({
+          file: result.file,
+          sha256: result.sha256,
+          size: result.size,
+          durationMs: probe.durationMs,
+          width: probe.width,
+          height: probe.height,
+          hasAudio: probe.hasAudio,
+          videoCodec: probe.videoCodec ?? "h264",
+          audioCodec: probe.hasAudio ? (probe.audioCodec ?? "aac") : null
+        });
+        if (!videoMeta) throw new ArchiveFetchError("video_invalid");
+        const manifest = {
+          version: 1,
+          kind: "video",
+          id: snapshotId,
+          savedAt,
+          title,
+          sourceUrl,
+          source: {
+            scope: job.scope,
+            messageId: job.message_id,
+            revision: job.revision,
+            linkIndex: job.link_index,
+            jobKind: job.job_kind,
+            urlHash: hashText(latest.link.raw)
+          },
+          video: videoMeta
+        };
+        await store.writeStagingFile(ctx.stagingPath, "manifest.json", Buffer.from(JSON.stringify(manifest), "utf8"));
+        if (closing) throw new ArchiveFetchError("aborted");
+        const published = await store.publishStagedSnapshot({
+          stagingPath: ctx.stagingPath,
+          snapshotId,
+          jobId: job.id,
+          attempt: job.attempt,
+          state: "saved",
+          title,
+          missingImages: 0,
+          imageCount: 0,
+          publishedAt: savedAt,
+          now: nowIso(),
+          kind: "video",
+          videoMeta: {
+            size: videoMeta.size,
+            durationMs: videoMeta.durationMs,
+            width: videoMeta.width,
+            height: videoMeta.height,
+            hasAudio: videoMeta.hasAudio,
+            videoCodec: "h264",
+            audioCodec: videoMeta.audioCodec
+          }
+        });
+        ctx.stagingPath = null;
+        if (!published.ok) {
+          console.error("journal_archive_publish_skipped", job.id, published.reason);
+          try {
+            store.markJobStale({
+              id: job.id, attempt: job.attempt,
+              code: published.reason === "superseded" ? "superseded" : "source_changed",
+              now: nowIso()
+            });
+          } catch {}
+        }
         return;
       }
 
@@ -513,15 +1120,15 @@ export async function openArchive({
         if (!downloaded) {
           if (totalImageBytes >= limits.maxTotalImageBytes) {
             downloaded = { status: "missing", reason: "too_large" };
-          } else if (timedOut || controller.signal.aborted) {
+          } else if (run.isTimedOut() || run.signal.aborted) {
             downloaded = { status: "missing", reason: closing ? "aborted" : "timeout" };
           } else {
             const maxBytes = Math.min(limits.maxImageBytes, limits.maxTotalImageBytes - totalImageBytes);
             try {
               const fetched = await raceAbort(
-                fetchImage(image.src, { limits, signal: controller.signal, timeoutMs: remaining(), maxBytes }),
-                controller.signal,
-                () => timedOut
+                fetchImage(image.src, { limits, signal: run.signal, timeoutMs: run.remaining(), maxBytes }),
+                run.signal,
+                () => run.isTimedOut()
               );
               totalImageBytes += fetched.size;
               downloaded = {
@@ -529,7 +1136,7 @@ export async function openArchive({
               };
             } catch (error) {
               if (closing || isAbortError(error)) throw error;
-              if (timedOut) downloaded = { status: "missing", reason: "timeout" };
+              if (run.isTimedOut()) downloaded = { status: "missing", reason: "timeout" };
               else downloaded = { status: "missing", reason: errorCode(error) };
             }
           }
@@ -591,25 +1198,25 @@ export async function openArchive({
       manifest.blocks = checkedBlocks;
       manifest.images = checkedImages;
 
-      stagingPath = await store.createStagingDir(job.id, job.attempt);
+      ctx.stagingPath = await store.createStagingDir(job.id, job.attempt);
       const written = new Set();
       for (const image of images) {
         if (image.status !== "saved" || written.has(image.file)) continue;
-        await store.writeStagingFile(stagingPath, image.file, image.body);
+        await store.writeStagingFile(ctx.stagingPath, image.file, image.body);
         written.add(image.file);
       }
-      await store.writeStagingFile(stagingPath, "manifest.json", Buffer.from(JSON.stringify(manifest), "utf8"));
+      await store.writeStagingFile(ctx.stagingPath, "manifest.json", Buffer.from(JSON.stringify(manifest), "utf8"));
 
       if (closing) throw new ArchiveFetchError("aborted");
       const latest = await sourceForJob(job);
       if (!latest) {
-        await cleanup();
+        await ctx.cleanup();
         store.markJobStale({ id: job.id, attempt: job.attempt, code: "source_changed", now: nowIso() });
         return;
       }
       const publishState = missingImages > 0 ? "partial" : "saved";
       const published = await store.publishStagedSnapshot({
-        stagingPath,
+        stagingPath: ctx.stagingPath,
         snapshotId,
         jobId: job.id,
         attempt: job.attempt,
@@ -620,7 +1227,7 @@ export async function openArchive({
         publishedAt: savedAt,
         now: nowIso()
       });
-      stagingPath = null;
+      ctx.stagingPath = null;
       if (!published.ok) {
         console.error("journal_archive_publish_skipped", job.id, published.reason);
         try {
@@ -631,34 +1238,22 @@ export async function openArchive({
           });
         } catch {}
       }
-    } catch (error) {
-      await cleanup();
-      if (closing && !timedOut) {
-        try {
-          store?.resetJobPending({ id: job.id, attempt: job.attempt, now: nowIso() });
-        } catch {}
-        return;
-      }
-      const code = timedOut ? "timeout" : errorCode(error);
-      console.error("journal_archive_job_error", job.id, code);
-      try {
-        store?.markJobFailed({ id: job.id, attempt: job.attempt, code, now: nowIso() });
-      } catch {}
-    } finally {
-      if (jobTimer) clearTimeout(jobTimer);
-      if (currentController === controller) currentController = null;
-    }
   }
 
   function previousSnapshotFields(publication, newerAttempt) {
     if (!publication || !newerAttempt || !(publication.attempt < newerAttempt)) return {};
+    const isVideo = publication.kind === "video";
     return {
       previousSnapshotId: publication.snapshot_id,
       previousSnapshotTitle: publication.title,
       previousSnapshotState: publication.state,
       previousSnapshotSavedAt: publication.published_at,
       previousMissingImages: publication.missing_images,
-      previousImageCount: publication.image_count
+      previousImageCount: publication.image_count,
+      ...(isVideo ? {
+        previousSnapshotKind: "video",
+        previousSnapshotVideo: parseVideoMeta(publication.video_meta)
+      } : {})
     };
   }
 
@@ -681,8 +1276,10 @@ export async function openArchive({
 
   function publicationEntry(base, publication) {
     const partial = publication.state === "partial";
+    const video = publication.kind === "video" ? parseVideoMeta(publication.video_meta) : null;
     return {
       ...base,
+      ...(publication.kind === "video" ? { kind: "video", video } : {}),
       status: partial ? "partial" : "saved",
       snapshotId: publication.snapshot_id,
       savedAt: publication.published_at,
@@ -855,7 +1452,7 @@ export async function openArchive({
           return { ok: false, notice: NOTICE_QUEUE_FAILED };
         }
         await consumeOutbox(messageId);
-        if (result.created > 0) scheduleLoop();
+        if (result.created > 0) schedulePump();
         return { ok: true, queued: result.created, links: links.length };
       } catch {
         if (typeof messageId === "string" && UUID.test(messageId)) await consumeOutbox(messageId);
@@ -908,7 +1505,7 @@ export async function openArchive({
           url: link.raw, displayUrl: displayUrl(link.url), now: nowIso()
         });
         if (result.ownerConflict) return { status: 404, error: "找不到这条消息。" };
-        if (result.created || result.reset) scheduleLoop();
+        if (result.created || result.reset) schedulePump();
         return await activityResult({ scope, messageId, revision: current.revision, links });
       } catch {
         return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
@@ -941,7 +1538,7 @@ export async function openArchive({
           url: link.raw, displayUrl: displayUrl(link.url), now: nowIso(), manualArticle: false
         });
         if (result.ownerConflict) return { status: 404, error: "找不到这条消息。" };
-        if (result.created || result.reset) scheduleLoop();
+        if (result.created || result.reset) schedulePump();
         return await activityResult({ scope, messageId, revision: current.revision, links });
       } catch {
         return { status: 503, error: NOTICE_ARCHIVE_UNAVAILABLE };
@@ -983,7 +1580,9 @@ export async function openArchive({
             continue;
           }
           if (job.state === "failed") {
-            if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) resetCount++;
+            if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) {
+              resetCount++;
+            }
             continue;
           }
           if (job.state === "done") {
@@ -991,11 +1590,13 @@ export async function openArchive({
               scope, messageId, revision: current.revision, linkIndex: job.link_index, jobKind: JOB_KIND
             });
             if (publication && publication.state === "partial" && publication.attempt === job.attempt) {
-              if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) resetCount++;
+              if (activeStore.resetFailedJob({ id: job.id, now: nowIso() })) {
+                resetCount++;
+              }
             }
           }
         }
-        if (resetCount > 0) scheduleLoop();
+        if (resetCount > 0) schedulePump();
         return await activityResult({
           scope, messageId, revision: current.revision, links
         });
@@ -1019,6 +1620,9 @@ export async function openArchive({
         if (!Number.isInteger(index) || index < 0) return { status: 404, error: "找不到这张配图。" };
         const verified = await verifyPublication(scope, snapshotId);
         if (!verified) return { status: 404, error: "找不到这份服务器副本。" };
+        if (verified.manifest.kind === "video" || !Array.isArray(verified.manifest.images)) {
+          return { status: 404, error: "找不到这张配图。" };
+        }
         const image = verified.manifest.images[index];
         if (!image || image.status !== "saved") return { status: 404, error: "找不到这张配图。" };
         const body = await store.readSnapshotImage(snapshotId, image.file);
@@ -1029,6 +1633,57 @@ export async function openArchive({
         return { status: 200, image: { type: image.type, size: image.size, body } };
       } catch {
         return { status: 404, error: "找不到这张配图。" };
+      }
+    },
+
+    async getVideo({ scope, snapshotId, range = null, method = "GET" } = {}) {
+      try {
+        const normalizedMethod = method === "HEAD" ? "HEAD" : "GET";
+        const verified = await verifyPublication(scope, snapshotId);
+        if (!verified || verified.manifest.kind !== "video") {
+          return { status: 404, error: "找不到这份服务器副本。" };
+        }
+        const video = verified.manifest.video;
+        const stat = await store.statSnapshotVideo(snapshotId, video.file);
+        if (!stat || stat.size !== video.size) {
+          return { status: 404, error: "找不到这份服务器副本。" };
+        }
+        const parsed = parseSingleByteRange(range, video.size);
+        if (parsed.kind === "unsatisfiable") {
+          return {
+            status: 416,
+            headers: {
+              "content-range": "bytes */" + video.size,
+              "accept-ranges": "bytes",
+              "content-length": "0",
+              "cache-control": "private, no-store",
+              "x-content-type-options": "nosniff"
+            }
+          };
+        }
+        const start = parsed.kind === "range" ? parsed.start : 0;
+        const end = parsed.kind === "range" ? parsed.end : video.size - 1;
+        const headers = {
+          "content-type": MIME_VIDEO,
+          "accept-ranges": "bytes",
+          "cache-control": "private, no-store",
+          "x-content-type-options": "nosniff"
+        };
+        if (parsed.kind === "range") {
+          headers["content-range"] = `bytes ${start}-${end}/${video.size}`;
+          headers["content-length"] = String(end - start + 1);
+        } else {
+          headers["content-length"] = String(video.size);
+        }
+        const status = parsed.kind === "range" ? 206 : 200;
+        if (normalizedMethod === "HEAD") return { status, headers };
+        const opened = await store.openSnapshotVideoStream(snapshotId, video.file, { start, end });
+        if (!opened || opened.size !== video.size) {
+          return { status: 404, error: "找不到这份服务器副本。" };
+        }
+        return { status, headers, body: Readable.toWeb(opened.stream) };
+      } catch {
+        return { status: 404, error: "找不到这份服务器副本。" };
       }
     }
   };
@@ -1058,13 +1713,22 @@ export async function openArchive({
         source.urlHash !== hashText(link.raw)) {
       return null;
     }
+    const title = typeof manifest.title === "string" ? manifest.title.slice(0, 500) : publication.title;
+    const sourceUrl = typeof manifest.sourceUrl === "string" ? manifest.sourceUrl.slice(0, 500) : "";
+    if (manifest.kind === "video") {
+      if (publication.kind !== "video") return null;
+      const video = validVideoMeta(manifest.video);
+      if (!video) return null;
+      return {
+        publication,
+        manifest: { ...manifest, kind: "video", title, sourceUrl, video }
+      };
+    }
     const images = validImages(manifest.images);
     if (!images) return null;
     const blocks = validBlocks(manifest.blocks, images.length);
     if (!blocks) return null;
-    const title = typeof manifest.title === "string" ? manifest.title.slice(0, 500) : publication.title;
     const siteName = typeof manifest.siteName === "string" ? manifest.siteName.slice(0, 200) : "";
-    const sourceUrl = typeof manifest.sourceUrl === "string" ? manifest.sourceUrl.slice(0, 500) : "";
     const author = typeof manifest.author === "string" ? manifest.author.slice(0, 200) : "";
     const publishedAt = typeof manifest.publishedAt === "string" ? manifest.publishedAt.slice(0, 100) : "";
     const omittedImages = Number.isInteger(manifest.omittedImages) && manifest.omittedImages > 0 ? manifest.omittedImages : 0;
@@ -1085,6 +1749,29 @@ export async function openArchive({
   }
 
   function publicSnapshot(manifest, publication) {
+    if (manifest.kind === "video") {
+      const video = manifest.video;
+      return {
+        id: publication.snapshot_id,
+        messageId: publication.message_id,
+        linkIndex: publication.link_index,
+        kind: "video",
+        title: manifest.title,
+        savedAt: publication.published_at,
+        sourceUrl: manifest.sourceUrl,
+        video: {
+          url: "/api/archives/" + publication.snapshot_id + "/video",
+          size: video.size,
+          sha256: video.sha256,
+          durationMs: video.durationMs,
+          width: video.width,
+          height: video.height,
+          hasAudio: video.hasAudio,
+          videoCodec: video.videoCodec,
+          audioCodec: video.audioCodec
+        }
+      };
+    }
     return {
       id: publication.snapshot_id,
       messageId: publication.message_id,
@@ -1115,19 +1802,23 @@ export async function openArchive({
 
   async function close() {
     if (closing) {
-      try { await loopPromise; } catch {}
+      try { await Promise.allSettled([...activeTasks]); } catch {}
       return;
     }
     closing = true;
-    try { currentController?.abort(); } catch {}
-    try { await loopPromise; } catch {}
+    resetQueuedEntries();
+    for (const controller of activeControllers) {
+      try { controller.abort(); } catch {}
+    }
+    try { await Promise.allSettled([...activeTasks]); } catch {}
+    rerouteCounts.clear();
     try { store?.close(); } catch {}
     store = null;
   }
 
   try {
     await ensureStore();
-    scheduleLoop();
+    schedulePump();
   } catch (error) {
     initError = error;
   }
