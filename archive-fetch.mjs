@@ -873,6 +873,21 @@ async function openFinalHop(urlString, options, { deadline, signal }) {
   }
 }
 
+// Follow each redirect of a platform short link with the same public-address,
+// credential and hop checks as article fetching, then stop after the final
+// response headers without reading a body.
+export async function resolveShortLinkUrl(urlString, options = {}) {
+  const limits = options.limits ?? ARCHIVE_LIMITS;
+  const timeoutMs = options.timeoutMs ?? limits.requestTimeoutMs;
+  const deadline = Date.now() + timeoutMs;
+  const { hop, finalUrl } = await openFinalHop(urlString, options, {
+    deadline, signal: options.signal
+  });
+  try { hop.destroy?.(); } catch {}
+  try { hop.response?.destroy?.(); } catch {}
+  return { finalUrl: finalUrl.href };
+}
+
 async function consumeHandle(handle, expectedType, options, limits, deadline, signal) {
   const hop = handle.hop;
   try {

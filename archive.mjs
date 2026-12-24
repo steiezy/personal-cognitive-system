@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
+import { lstat, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { ExtractError } from "./archive-extract.mjs";
 import {
-  ARCHIVE_LIMITS, ArchiveFetchError, closeRecognition, fetchArticlePage, fetchImageResource
+  ARCHIVE_LIMITS, ArchiveFetchError, closeRecognition, fetchArticlePage, fetchImageResource, resolveShortLinkUrl
 } from "./archive-fetch.mjs";
 import { extractMessageLinks } from "./archive-links.mjs";
+import { PLATFORM_TARGET_SHORT_SIDE, recognizePlatformLink } from "./archive-platform.mjs";
 import { displayUrl, validateUrlSyntax } from "./archive-policy.mjs";
 import { openArchiveStore } from "./archive-store.mjs";
 import { validateVideoFile } from "./archive-video.mjs";
@@ -57,7 +58,17 @@ const REASONS = Object.freeze({
   video_timeout: "视频校验超时，未保存服务器副本。",
   incomplete_transfer: "下载不完整，未保存服务器副本。",
   storage_full: "存储空间不足，暂时无法保存视频。",
-  type_changed: "链接返回的内容类型反复变化，未保存服务器副本。"
+  type_changed: "链接返回的内容类型反复变化，未保存服务器副本。",
+  platform_tool_unavailable: "平台下载工具不可用，未保存服务器副本。",
+  platform_isolation_unavailable: "网络限制不可用，未下载平台视频。",
+  platform_format_unavailable: "没有符合手机播放和原声音轨要求且可用的清晰度。",
+  platform_audio_missing: "下载结果缺少原声音轨，未保存服务器副本。",
+  platform_invalid_metadata: "平台返回的信息无法识别，未保存服务器副本。",
+  platform_invalid_output: "平台下载结果无效，未保存服务器副本。",
+  platform_unsupported_target: "链接未指向单个作品，未下载。",
+  platform_failed: "平台视频下载失败，未保存服务器副本。",
+  platform_live_unsupported: "暂不支持归档直播或首播。",
+  platform_timeout: "平台视频下载超时，未保存服务器副本。"
 });
 
 const VIDEO_FILE = /^[0-9a-f]{64}\.mp4$/u;
@@ -335,6 +346,48 @@ export function videoStorageBudget({
   return { freeSlack, archiveSlack, required };
 }
 
+async function inspectPlatformOutput(stagingPath, file) {
+  if (typeof file !== "string" || !file || file.includes("\0")) {
+    throw new ArchiveFetchError("platform_invalid_output");
+  }
+  const root = path.resolve(stagingPath);
+  const candidate = path.isAbsolute(file) ? path.resolve(file) : path.resolve(root, file);
+  const relative = path.relative(root, candidate);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new ArchiveFetchError("platform_invalid_output");
+  }
+  const info = await lstat(candidate).catch(() => null);
+  if (!info?.isFile() || info.isSymbolicLink() || info.size < 1) {
+    throw new ArchiveFetchError("platform_invalid_output");
+  }
+  const realRoot = await realpath(root).catch(() => null);
+  const realCandidate = await realpath(candidate).catch(() => null);
+  if (!realRoot || !realCandidate || realCandidate !== path.join(realRoot, relative)) {
+    throw new ArchiveFetchError("platform_invalid_output");
+  }
+  return { candidate, relative, size: info.size };
+}
+
+async function hashStagedFile(filePath, maxBytes) {
+  const handle = await open(filePath, "r");
+  try {
+    const hash = createHash("sha256");
+    const buffer = Buffer.alloc(1024 * 1024);
+    let total = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (!bytesRead) break;
+      total += bytesRead;
+      if (total > maxBytes) throw new ArchiveFetchError("too_large");
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    if (total < 1) throw new ArchiveFetchError("platform_invalid_output");
+    return { sha256: hash.digest("hex"), size: total };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 export async function openArchive({
   vault,
   vaultRoot,
@@ -344,6 +397,8 @@ export async function openArchive({
   ffmpegPath = process.env.JOURNAL_FFMPEG || "ffmpeg",
   validateVideo = validateVideoFile,
   freeDiskBytes = null,
+  platformAdapter = null,
+  resolveShortLink = resolveShortLinkUrl,
   now = () => new Date()
 } = {}) {
   let store = null;
@@ -362,6 +417,10 @@ export async function openArchive({
   const maxArchiveDiskBytes = Number.isFinite(limits.maxArchiveDiskBytes)
     ? limits.maxArchiveDiskBytes : Number.POSITIVE_INFINITY;
   const minFreeDiskBytes = Number.isFinite(limits.minFreeDiskBytes) ? limits.minFreeDiskBytes : 0;
+  const maxVideoBytes = Number.isFinite(limits.maxVideoBytes)
+    ? limits.maxVideoBytes : ARCHIVE_LIMITS.maxVideoBytes;
+  const maxVideoDurationMs = Number.isFinite(limits.maxVideoDurationMs)
+    ? limits.maxVideoDurationMs : ARCHIVE_LIMITS.maxVideoDurationMs;
   const webQueue = [];
   const videoQueue = [];
   const rerouteCounts = new Map();
@@ -522,14 +581,14 @@ export async function openArchive({
     return true;
   }
 
-  function launchVideo(job, recognition, deadline) {
+  function launchVideo(job, recognition, deadline, target = null) {
     if (closing || !store) {
       closeRecognition(recognition);
       return false;
     }
     if (videoActive >= 1) return false;
     videoActive++;
-    const task = runQueuedJob("video", job, recognition, deadline)
+    const task = runQueuedJob("video", job, recognition, deadline, target)
       .catch(error => {
         console.error("journal_archive_job_error", job.id, error?.code ?? error?.name ?? "unknown");
       })
@@ -553,11 +612,22 @@ export async function openArchive({
       if (!job || job.state !== "running" || job.attempt !== entry.attempt) continue;
       const started = type === "web"
         ? launchWeb(job, null, entry.deadline)
-        : launchVideo(job, null, entry.deadline);
+        : launchVideo(job, null, entry.deadline, entry.target ?? null);
       if (!started) {
         queue.unshift(entry);
         break;
       }
+    }
+  }
+
+  function enqueuePlatform(job, target, deadline) {
+    if (closing || !store) throw new ArchiveFetchError("aborted");
+    if (videoActive >= 1) {
+      videoQueue.push({ id: job.id, attempt: job.attempt, deadline, target });
+      return;
+    }
+    if (!launchVideo(job, null, deadline, target)) {
+      videoQueue.push({ id: job.id, attempt: job.attempt, deadline, target });
     }
   }
 
@@ -704,6 +774,34 @@ export async function openArchive({
             try { await writer.abort(); } catch {}
           }
         };
+      },
+      async openPlatform() {
+        if (closing) throw new ArchiveFetchError("aborted");
+        let free = null;
+        try {
+          free = typeof freeDiskBytes === "function" ? await freeDiskBytes() : await store.freeDiskBytes();
+        } catch {}
+        let usage = 0;
+        try { usage = await store.archiveUsageBytes(); } catch {}
+        const budget = videoStorageBudget({
+          freeBytes: free,
+          usageBytes: usage,
+          minFreeBytes: minFreeDiskBytes,
+          maxArchiveBytes: maxArchiveDiskBytes,
+          declaredBytes: 0
+        });
+        if (!budget) throw new ArchiveFetchError("storage_full");
+        let directory = null;
+        try {
+          directory = await store.createStagingDir(job.id, job.attempt);
+          stagingPath = directory;
+        } catch (error) {
+          if (directory) await store.removeStagingDir(directory).catch(() => {});
+          stagingPath = null;
+          throw videoStorageError(error);
+        }
+        const byteLimit = Math.max(1, Math.min(maxVideoBytes, budget.freeSlack, budget.archiveSlack));
+        return { stagingPath: directory, byteLimit };
       }
     };
     return {
@@ -805,6 +903,104 @@ export async function openArchive({
     };
   }
 
+  async function recognizePlatform(source, run) {
+    const direct = recognizePlatformLink(source.link.raw);
+    if (!direct) return null;
+    if (direct.kind === "work") {
+      return { platform: direct.platform, workId: direct.workId, canonicalUrl: direct.canonicalUrl };
+    }
+    const timeoutMs = Math.max(1, Math.min(requestTimeoutMs, run.remaining()));
+    let resolved;
+    try {
+      resolved = await raceAbort(
+        Promise.resolve().then(() => resolveShortLink(direct.canonicalUrl, {
+          limits, signal: run.signal, timeoutMs
+        })),
+        run.signal,
+        () => run.isTimedOut()
+      );
+    } catch (error) {
+      if (error instanceof ArchiveFetchError) throw error;
+      if (typeof error?.code === "string" && Object.hasOwn(REASONS, error.code)) throw error;
+      throw new ArchiveFetchError("platform_failed");
+    }
+    const finalRaw = typeof resolved === "string" ? resolved
+      : typeof resolved?.finalUrl === "string" ? resolved.finalUrl : "";
+    const finalLink = recognizePlatformLink(finalRaw);
+    if (!finalLink || finalLink.kind !== "work" || finalLink.platform !== direct.platform) {
+      throw new ArchiveFetchError("platform_unsupported_target");
+    }
+    return { platform: finalLink.platform, workId: finalLink.workId, canonicalUrl: finalLink.canonicalUrl };
+  }
+
+  async function runPlatformDownload(job, source, target, run, ctx, deadline) {
+    if (!platformAdapter || typeof platformAdapter.download !== "function") {
+      throw new ArchiveFetchError("platform_tool_unavailable");
+    }
+    const staging = await ctx.video.openPlatform();
+    let adapterResult;
+    try {
+      adapterResult = await raceAbort(
+        Promise.resolve().then(() => platformAdapter.download({
+          jobId: job.id,
+          attempt: job.attempt,
+          url: target.canonicalUrl,
+          originalUrl: source.link.raw,
+          platform: target.platform,
+          workId: target.workId,
+          quality: { targetShortSide: PLATFORM_TARGET_SHORT_SIDE },
+          byteLimit: staging.byteLimit,
+          limits: { maxVideoBytes, maxVideoDurationMs },
+          deadline,
+          signal: run.signal,
+          stagingDir: staging.stagingPath
+        })),
+        run.signal,
+        () => run.isTimedOut()
+      );
+    } catch (error) {
+      if (error instanceof ArchiveFetchError) throw error;
+      if (typeof error?.code === "string" && Object.hasOwn(REASONS, error.code)) throw error;
+      throw new ArchiveFetchError("platform_failed");
+    }
+    if (closing) throw new ArchiveFetchError("aborted");
+    if (adapterResult && (adapterResult.status === "failed" || adapterResult.kind === "failed" || adapterResult.ok === false)) {
+      const rawReason = typeof adapterResult.reason === "string" ? adapterResult.reason
+        : typeof adapterResult.code === "string" ? adapterResult.code : "platform_failed";
+      const reason = rawReason === "aborted" ? "aborted"
+        : rawReason === "timeout" ? "platform_timeout"
+        : Object.hasOwn(REASONS, rawReason) ? rawReason : "platform_failed";
+      throw new ArchiveFetchError(reason);
+    }
+    const staged = adapterResult;
+    if (!staged || typeof staged !== "object" ||
+        (staged.status !== "staged" && staged.kind !== "staged" && staged.ok !== true)) {
+      throw new ArchiveFetchError("platform_failed");
+    }
+    const inspected = await inspectPlatformOutput(staging.stagingPath, staged.file ?? staged.filePath);
+    if (inspected.size > maxVideoBytes) throw new ArchiveFetchError("too_large");
+    if (inspected.size > staging.byteLimit) throw new ArchiveFetchError("storage_full");
+    const digest = await hashStagedFile(inspected.candidate, Math.min(maxVideoBytes, staging.byteLimit));
+    if (digest.size !== inspected.size) throw new ArchiveFetchError("platform_invalid_output");
+    const metadata = staged.metadata && typeof staged.metadata === "object" ? staged.metadata : {};
+    const title = typeof metadata.title === "string" && metadata.title.trim()
+      ? metadata.title.trim().slice(0, 300) : "";
+    const storedFile = await store.adoptStagingVideo(staging.stagingPath, inspected.relative, digest.sha256)
+      .catch(error => {
+        if (error?.name === "ArchiveStoreError") throw new ArchiveFetchError("platform_invalid_output");
+        throw error;
+      });
+    return {
+      kind: "video",
+      sourceUrl: displayUrl(source.link.raw),
+      title: title || source.link.url.hostname || "视频",
+      file: storedFile,
+      sha256: digest.sha256,
+      size: digest.size,
+      expectAudio: metadata.expectAudio === true
+    };
+  }
+
   async function runRecognition(job) {
     let run = null;
     let ctx = null;
@@ -819,6 +1015,12 @@ export async function openArchive({
       if (closing) throw new ArchiveFetchError("aborted");
       run = createRun(Date.now() + jobTimeoutMs);
       ctx = createVideoContext(job, run);
+      const platformTarget = await recognizePlatform(source, run);
+      if (platformTarget) {
+        if (closing) throw new ArchiveFetchError("aborted");
+        enqueuePlatform(job, platformTarget, Date.now() + videoJobTimeoutMs);
+        return;
+      }
       const forceArticle = job.manual_article === 1;
       const timeoutMs = Math.max(1, Math.min(requestTimeoutMs, run.remaining()));
       const result = await raceAbort(
@@ -860,11 +1062,12 @@ export async function openArchive({
     }
   }
 
-  async function runQueuedJob(type, job, recognition, deadline) {
+  async function runQueuedJob(type, job, recognition, deadline, platformTarget = null) {
     let run = null;
     let ctx = null;
     let ownedHandle = recognition;
     let rerouted = false;
+    const platformJob = type === "video" && !ownedHandle && Boolean(platformTarget);
     try {
       const latestJob = store.getJobById(job.id);
       if (!latestJob || latestJob.state !== "running" || latestJob.attempt !== job.attempt) {
@@ -889,6 +1092,11 @@ export async function openArchive({
       if (Date.now() >= deadline) throw new ArchiveFetchError("timeout");
       run = createRun(deadline);
       ctx = createVideoContext(current, run);
+      if (platformJob) {
+        const platformResult = await runPlatformDownload(current, source, platformTarget, run, ctx, deadline);
+        await finalizeResult(current, source, platformResult, ctx);
+        return;
+      }
       const forceArticle = current.manual_article === 1;
       const timeoutMs = Math.max(1, Math.min(requestTimeoutMs, run.remaining()));
       const options = {
@@ -939,7 +1147,8 @@ export async function openArchive({
         } catch {}
         return;
       }
-      const code = run?.isTimedOut() ? "timeout" : errorCode(error);
+      const timedOut = run?.isTimedOut() === true || (platformJob && error?.code === "timeout");
+      const code = timedOut ? (platformJob ? "platform_timeout" : "timeout") : errorCode(error);
       console.error("journal_archive_job_error", job.id, code);
       try {
         store?.markJobFailed({ id: job.id, attempt: job.attempt, code, now: nowIso() });
@@ -987,6 +1196,9 @@ export async function openArchive({
           () => run.isTimedOut()
         );
         if (!probe || typeof probe !== "object") throw new ArchiveFetchError("video_invalid");
+        if (result.expectAudio === true && probe.hasAudio !== true) {
+          throw new ArchiveFetchError("platform_audio_missing");
+        }
         if (closing) throw new ArchiveFetchError("aborted");
         const latest = await sourceForJob(job);
         if (!latest) {

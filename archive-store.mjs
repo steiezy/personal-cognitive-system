@@ -678,6 +678,56 @@ export async function openArchiveStore(vaultRoot) {
       return filename;
     },
 
+    async adoptStagingVideo(stagingPath, sourceRelative, sha256) {
+      checkOpen();
+      if (!STAGING_NAME.test(path.basename(stagingPath)) ||
+          path.dirname(path.resolve(stagingPath)) !== path.resolve(stagingDir)) {
+        throw storeError("INVALID_STAGING_PATH");
+      }
+      if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(sha256)) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      if (typeof sourceRelative !== "string" || !sourceRelative || sourceRelative.includes("\0") ||
+          path.isAbsolute(sourceRelative)) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      const root = path.resolve(stagingPath);
+      const source = path.resolve(root, sourceRelative);
+      const relative = path.relative(root, source);
+      if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      const sourceInfo = await lstat(source).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!sourceInfo?.isFile() || sourceInfo.isSymbolicLink() || sourceInfo.size < 1) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      const realRoot = await realpath(root);
+      const realSource = await realpath(source).catch(() => null);
+      if (!realSource || realSource !== path.join(realRoot, relative)) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      const filename = sha256 + ".mp4";
+      const target = path.join(root, filename);
+      if (source !== target) {
+        const existing = await lstat(target).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (existing) throw storeError("INVALID_STAGING_FILE");
+        await rename(source, target);
+      }
+      await enforceFileMode(target);
+      const entries = await readdir(root, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.name === filename) continue;
+        await rm(path.join(root, entry.name), { recursive: true, force: true, maxRetries: 3 });
+      }
+      return filename;
+    },
+
     async removeStagingDir(stagingPath) {
       if (typeof stagingPath !== "string" || !STAGING_NAME.test(path.basename(stagingPath)) ||
           path.dirname(path.resolve(stagingPath)) !== path.resolve(stagingDir)) return;

@@ -10,6 +10,7 @@ import worker from "./dist/server/index.js";
 import { migrations } from "./migrations.mjs";
 import { openVault } from "./vault.mjs";
 import { openArchive } from "./archive.mjs";
+import { createPlatformAdapter } from "./archive-platform-adapter.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const proxyHeader = "x-shiji-proxy-token";
@@ -137,10 +138,15 @@ const env = process.env.JOURNAL_VAULT === undefined
   : { JOURNAL: await openVault(process.env.JOURNAL_VAULT) };
 let archive = null;
 if (env.JOURNAL) {
+  const ffmpegPath = process.env.JOURNAL_FFMPEG || "ffmpeg";
   archive = await openArchive({
     vault: env.JOURNAL,
     vaultRoot: env.JOURNAL.rootPath(),
-    ffmpegPath: process.env.JOURNAL_FFMPEG || "ffmpeg"
+    ffmpegPath,
+    platformAdapter: createPlatformAdapter({
+      ytdlpPath: process.env.JOURNAL_YTDLP || "yt-dlp",
+      ffmpegPath
+    })
   });
   env.ARCHIVE = archive.capability;
   if (archive.initError) {
