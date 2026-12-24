@@ -341,7 +341,8 @@ test("R79 视频默认上限、运行时清单、本地校验参数约束与 ISO
 if (ffmpegPath) {
   test("R78 本地 FFmpeg 校验：音画/无音轨成功，封面/纯音频/编码/截断/超限/超时/工具缺失失败，路径安全", async t => {
     const fixtures = fixtureState.fixtures;
-    assert.match(ffmpegVersion(ffmpegPath), /^ffmpeg version \d+\./u);
+    // 本机单独验收也可用现有 Git 快照构建（N-<build>-g<hash>），功能断言不变。
+    assert.match(ffmpegVersion(ffmpegPath), /^ffmpeg version (?:\d+\.|N-\d+-g[0-9a-f]+)/u);
     const av = await validateVideoFile(fixtures.av.path, { ffmpegPath, limits: ARCHIVE_LIMITS });
     assert.deepEqual({
       container: av.container, videoCodec: av.videoCodec, audioCodec: av.audioCodec,
