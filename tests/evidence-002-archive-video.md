@@ -214,3 +214,67 @@
 - 未测/真机单列（不变）：真实手机跨设备播放、拖动、音频外放/耳机与弱网、H01 与第二包真机验收未操作，390×844 模拟视口不能代签；真实公网视频站点/HLS/DASH/多档选档/平台解析/转码、线上部署、真实 GitHub Actions 与分支保护未执行；3 个 Linux R32 与 POSIX `chmod`/ACL 未在本机运行；真实 Vault/正式库未访问。平台选档/yt-dlp 按工单留到 PR #20 合入后，不在本轮范围。
 - 观察：O-V1 关闭；O-V2 保留（整体任务超时 `timeout` / 校验工具超时 `video_timeout`）；上轮 O-R3-1（重启后历史 pending 文章与 3 条 pending 慢视频同时恢复时文章等容量释放）在本版双队列下不再复现：重启后任务重新经识别并发进入独立网页/视频队列，文章与视频可并行；本轮重启双队列（2 文章+2 视频）与五条慢视频后跟文章用例均通过。
 - 下一步：更新原草稿 PR #20 正文/验证摘要（保持 Draft，不新建 PR、不转 ready、不合并、不部署），回传产品/测试/回执 SHA 与限制；交送测方/Codex 复核并核对 GitHub Actions。
+
+## 002-A 第三包「平台视频归档」独立验收 · 产品 47ac611（2026-12-24，PASS（本机；实站/真实 yt-dlp 阻塞；GitHub Actions 待核））
+
+### 版本、范围与结论
+
+- 工单：`docs/tasks/002-memory-recall.md`「第三包送测」与 R81；基线 `main@a7dd483`（PR #20 已合入，未改写；复核时主仓库 `main` 仍为 `a7dd483`，`#20` 未改）。产品基线父提交 `466a3c82b902a6ff4cb35bc4b05c6c7ed2b48679`。
+- 产品：`47ac61100bbce4ab90fcf6cd775cec1c5894532c`（分支 `claude/002-archive`，产品工作树干净；相对父仅 11 文件 +2631/-14：`archive-platform.mjs`、`archive-platform-adapter.mjs`、`archive-network-proxy.mjs`、`archive.mjs`、`archive-fetch.mjs`、`archive-store.mjs`、`local.mjs`、`scripts/release-manifest.mjs`、`tests/archive.test.mjs`、`tests/quality.test.mjs`、`tests/release.test.mjs`；未改 `docs/architecture.md`、ARCH 规则、`.github`、`package.json`/锁文件、`client`、`api.mjs`、`deploy`、安全策略；未安装/更新工具，未部署）。
+- QA：沿用干净 QA 目录 `D:/orcaWorkspace/Personal Cognitive System/qa-002-archive` 与分支 `qa/002-archive`，从原回执 `4e87c4b7c61fcc7c75e88a0746a2ca2e0cde7d74` 仅快进至产品 SHA，保留既有历史与回执；**测试 SHA** `168a8abff6e93bfbef29ed8a4d6eccb8b387cc45`；本回执（`tests/README.md` 与 `tests/evidence-002-archive-video.md`）单独提交。
+- **结论：PASS（本机，受控样例与真实 FFmpeg 工具链；真实平台/真实 yt-dlp 端到端阻塞；GitHub Actions 待核），未发现阻断缺陷。** 受控假 yt-dlp 脚本/注入传输/本地代理不计为真实平台站通过；全程仅临时 Vault、合成媒体与受控测试服务，未访问真实平台、正式库、私有库、Cookie、密钥或全局配置，未安装/更新工具。
+
+### 本机环境与工具版本
+
+- Windows 11，Node `v24.24.0`，npm `12.2.3`，Edge `158.0.4370.61`（Playwright 1.65.1，`msedge`），`core.autocrlf=true`。
+- PATH 无 `yt-dlp`、`ffmpeg`、`ffprobe`（真实平台下载 **阻塞**，工具版本不可得）。
+- 真实 FFmpeg 用例主轴：本机既有 `F:\…\DouyinLiveRecorder_v4.0.7\ffmpeg\ffmpeg.exe`，`ffmpeg version N-118350-ge20ee9f9ae-20250124`（Git 快照构建，含 `libx264`/`aac`）。
+- 另用本机既有 FFmpeg `6.1.1-essentials_build-www.gyan.dev`（`F:\OpenChatCutData\AppData\remotion-binaries-0.2.17\ffmpeg.exe`）对照，见观察 O-P1。
+
+### 独立新增/更新用例
+
+- 新增 `tests/platform.qa.test.mjs`（接入 `tests/package.json` 的 `test:api`）：本机 FFmpeg 下 **21 项通过**（9 个顶级 + 12 个子项）；无 FFmpeg 下 **19 项通过**（2 项真实 FFmpeg 用例按设计不注册，0 跳过）。
+- 新增 `tests/archive-platform.qa.browser.cjs`（接入 `test:browser`）：本机 FFmpeg 下 **2/2 通过**；无 FFmpeg 下 **1/1 通过**（真实播放用例按设计不注册）。
+- 更新 `tests/quality.qa.test.mjs`、`tests/quality.qa.browser.cjs` 的 `ROOT_FILES` 合成副本清单，加入 `archive-platform.mjs`、`archive-platform-adapter.mjs`、`archive-network-proxy.mjs`。
+- 更新 `tests/archive-video.qa.test.mjs` 的 FFmpeg 版本断言，接受官方版本号或 Git 快照构建标识（`N-<build>-g<hash>`）；功能断言不变。
+
+### 逐项验收证据
+
+1. **R81 链接识别与选档纯函数（`R81 平台链接识别边界、元数据清洗与选档表`）**：YouTube `watch?v=`（忽略 `list` 等参数并保留单作品）、`youtu.be`、`shorts`/`live`、`m.youtube`/`music`、尾点与显式默认端口 `:443`、HTTP 升级规范 URL；抖音 `video/<id>`、`iesdouyin.com/share/video/<id>`、`v.douyin.com/<code>` 短码。拒绝频道、主页、纯列表、`note`、多 `v`、凭据、非默认端口、欺骗后缀域名、非法短码、超长与非字符串。元数据规范化去除签名 URL/原始工具字段/控制字符与额外秘密字段，标题规范化并截 300，重复 `format_id` 去重，单条格式对象回退；候选保留 `has_drm`、`isImage`、编解码归一化。六组 R81 表（逆序输入）分别选中 720/480/360/1440/1080/2160，且要求独立 AAC 音频流 `v+audio`；竖屏 720×1280 短边 720；等距取较高短边（480 vs 960 取 960；表内 360 vs 1080 取 1080）；单档 2160 原样不转码；muxed 单格式无 `+`；静音源选无音轨视频；非 AAC/Opus/MP3 音轨、非 H.264、VP9/AV1、WebM、仅封面/故事板、DRM、纯音频均不可选；尺寸缺失不当作 720p、混合时仍选已知尺寸、全缺为 `size_unknown`；字节上限跳过超限档改选可容纳档、全部超限 `too_large`、恰好等于允许；时长边界 `video_too_long`；非法 `format_id` 被拒绝。
+2. **R79/R76 受限网络与短链（`R79/R76 受限代理真实监听…`）**：真实本地监听代理拒绝回环 IPv4/IPv6、RFC1918 私网、CGNAT、链路本地/云 metadata、IPv4 映射 IPv6、`.local`/`.internal`/`example.com` 保留域名、混合公网+私网任一记录、非 80/443 端口、凭据、畸形权威、DNS 失败与空记录；允许公网 IPv4/IPv6 与 80/443 并只连接钉住的解析地址；所有拒绝目标上游连接数 0；纯 HTTP 代理路径对私网/凭据/非 HTTP/非允许端口 403；成功 CONNECT 隧道真实转发字节；`close` 幂等。`resolveShortLinkUrl` 经 302→301→相对 `Location` 多跳逐跳校验并返回最终 URL；跳转到 `127.0.0.1`、私网 DNS、凭据 URL、循环均按 `blocked_address`/`credentials_url`/`too_many_redirects` 拒绝且不请求内部地址。
+3. **R81 平台适配器（真实子进程 + 真实受限代理 + 受控 yt-dlp 脚本）**：在临时目录生成假 yt-dlp Node 脚本，经真实 `child_process.spawn`（`shell:false`）运行；脚本真实通过本地代理做 CONNECT 探测（私网域名 403、公网 200）。验证 metadata/download 固定参数 `--ignore-config --no-playlist --no-progress --no-cache-dir --no-mtime --proxy --socket-timeout --retries --fragment-retries`、canonical URL 末位、无 `PL123`、下载参数 `-f v720+a128`、`--merge-output-format mp4`、`--max-filesize`、自定义 `--ffmpeg-location`；工作目录与 `HOME`/`USERPROFILE`/`TEMP`/`TMP`/`APPDATA`/`LOCALAPPDATA`/`XDG_CONFIG_HOME` 均在任务暂存内；`HTTP(S)_PROXY`/`ALL_PROXY` 为代理 URL、`NO_PROXY` 为空；不继承进程 `JOURNAL_*`/`SECRET`/`TOKEN`/`COOKIE`/`API_KEY`；返回结果只含清洗元数据与 `selected`，无签名 URL/秘密；暂存只留 `platform.mp4`，工作目录清理。缺尺寸时尺寸缺失元数据补查一次成功（2 次元数据 + 1 次下载），两次仍缺失败 `platform_format_unavailable` 且不下载；playlist→`platform_unsupported_target`、直播→`platform_live_unsupported`、仅 VP9/仅 Opus 音轨/仅 DRM→`platform_format_unavailable`、超时长→`video_too_long`、元数据字节超限→`too_large`、`byteLimit<maxVideoBytes` 超限→`storage_full`（不下载）。真实 spawn 缺失工具→`platform_tool_unavailable`；非法 URL/平台不匹配/暂存路径非法/代理启动失败不启动工具；退出非零、缺产物、目录产物、实际写入超 `byteLimit`、ffmpeg 缺失文本、坏 JSON、stdout 超 4 MiB、取消（脚本 marker 确认启动后 abort）、deadline 超时均失败并清理暂存，取消/超时在 3.5 s 内终止子进程。
+4. **R72/R75/R83 混发、双队列与 FIFO（受控校验）**：同条「YouTube（带 `list` 参数）+ 直链 MP4 + 文章」中平台占视频名额时文章先 `saved`（正文与配图可读），直链等待（无快照），平台适配器只调用 1 次且参数为规范 URL/保留原始链接；放行后平台与直链均 `saved`，视频校验峰值 1，3 个快照，平台 manifest 源 URL 不带 `list`，平台链接不产生网页抓取请求。反向慢直链占名额时平台适配器 0 调用，直链释放后平台才运行；随后 YouTube、抖音作品页、抖音短链（经注入解析）依次按 FIFO 完成，适配器调用顺序与规范 URL 精确一致、峰值 1，总 5 个快照（1 直链 + 4 平台），暂存清空。
+5. **R78/R76/R80 真实 FFmpeg 平台成片与恢复（`R81/R78/R76/R80 真实 FFmpeg…`、`R78/R81 真实 FFmpeg 失败与重试…`）**：真实 1280×720 H.264/AAC 合成平台成片经真实 FFmpeg 校验保存：元数据 `1280×720`、时长 1000ms、`hasAudio:true`、`audioCodec:aac`、sha256/大小与原件一致；GET 200、HEAD 无响应体、首/尾/开放 Range 206 精确字节与 `Content-Range`、越界 416；跨账户 404 不泄露媒体字节、视频类型、Range 或视频长度；独立 FFmpeg 解码保存副本得到前段红帧→后段蓝帧与约 440Hz 有声音轨（RMS>0.02）；YouTube 归档零原站传输请求。抖音作品页静音源保存 `hasAudio:false`/`audioCodec:null` 且回放字节一致；抖音短链经真实 `resolveShortLinkUrl`（受控 302）解析为规范抖音作品 URL 后归档并可解码；manifest/短链均不含分享令牌/签名参数。关闭归档重启后适配器 0 调用、旧副本仍可读、`/api/search` 可定位原话、暂存空；隔离备份到新目录断源读取、搜索与清单一致。真实 FFmpeg 负例：源有声但成片缺音轨→`platform_audio_missing`，不发布、暂存清理、旧副本仍可读；单条重试返回有声成片后保存成功且旧快照不变；截断成片→`video_incomplete`、重试换有效成片成功；静音源（`expectAudio:false`）正常保存为无音轨。
+6. **R78/R80/R76 预算、超时、重启与迟到（`R78/R80/R76 平台视频恢复…`）**：可用空间 `minFree-1` 在调用工具前 `storage_full`（适配器 0 调用）；`minFree+1024` 时适配器 `byteLimit=1024` 且传入 `limits.maxVideoBytes`/`maxVideoDurationMs`，成片 4096 B 接管前 `storage_full`、暂存清理，恢复空间后重试保存成功；`maxArchiveDiskBytes` 已无余量时提前 `storage_full` 不调用工具。任务 `videoJobTimeoutMs=120` 时中止信号、`platform_timeout`、暂存清理，单条重试成功。关闭取消在途平台下载（signal aborted、暂存清理），重启恢复只下载并发布一次，发布后重启零下载且旧副本可读；下载中外部改写来源后迟到结果记 `stale/source_changed`，不发布、暂存清理、既有副本保留。FFmpeg 指向不存在路径时平台成片校验失败 `video_tool_unavailable`，不发布、暂存清理（覆盖无 FFmpeg 环境差异）。
+7. **R76/R79 原因码、暂存校验与兼容（`R76/R79 平台失败原因码…`）**：逐项验证 `platform_tool_unavailable`、`platform_isolation_unavailable`、`platform_format_unavailable`、`platform_audio_missing`、`platform_invalid_metadata`、`platform_invalid_output`、`platform_unsupported_target`、`platform_failed`、`platform_live_unsupported`、`platform_timeout`、`timeout`→`platform_timeout`、`storage_full`、`too_large`、`video_too_long`、`blocked_address`、`blocked_hostname`、`credentials_url` 及未知原因→`platform_failed` 的 `errorCode`、中文文案、`canRetry:true`、无快照、无残留暂存；适配器抛异常/返回 null/空对象→`platform_failed`。绝对越界文件、相对 `../` 穿越、空文件、目录、NUL 路径→`platform_invalid_output` 且外部/穿越文件字节不变；嵌套合法产物 `sub/dir/result.mp4` 与额外 junk/work-stray 被接管保存并清理暂存。未注入适配器时 YouTube 作品/抖音作品页/短链明确 `platform_tool_unavailable`，但 `youtube.com/@channel`、`playlist?list=`、`douyin.com/note/…` 仍按网页分类（书签/文章）、直链视频照常保存，平台链接无网页抓取；历史消息（移除 outbox 标记，仅存 Vault 原话）打开归档后 0 下载。
+8. **真实 local.mjs + Edge 浏览器（`archive-platform.qa.browser.cjs`）**：缺 yt-dlp 时通过真实 UI 发送 YouTube 链接，回执 201，行显示失败「平台下载工具不可用，未保存服务器副本。」、有重试按钮、无播放副本入口，原话与原始链接保留，请求全同源、无横向滚动、暂存空。真实 FFmpeg 发布 YouTube（320×240 00:03 含原声）、抖音静音作品（320×240 00:03 无音轨）、抖音短链作品（160×120 00:01 含原声）后关闭归档，用真实 `local.mjs`（`JOURNAL_YTDLP` 指向不存在路径、`JOURNAL_FFMPEG` 指向真实 FFmpeg）断源重启：全新 Edge 会话从搜索定位每条原消息并进入播放，`<video controls playsinline>` 同源 `src=/api/archives/<id>/video`，实际拖动 0.3s 红帧→2.2s 蓝帧、静音作品同画面变化、短链作品可播放；HTTP 副本独立 FFmpeg 解码确认红/蓝帧与约 440Hz 音轨；全程请求只连拾记、零外部/原站请求；停服重启后全新会话再播放且 Range 206/全量字节与清单一致、暂存空；隔离备份目录用 `local.mjs` 打开仍可搜索并播放成功。
+9. **R80/R56 范围（`R80/R56 第三包范围…`）**：`RUNTIME_ROOT_FILES` 含三个新模块与既有归档模块；`package.json` 生产/开发依赖列表未变、无 `yt-dlp` 依赖、锁文件仍锁定既有生产依赖；三个新模块仅导入 `node:*` 与存在的本地 `./` 模块；真实 `local.mjs` 注入默认适配器，`JOURNAL_YTDLP`/`JOURNAL_FFMPEG` 缺失时通过 HTTP 提交平台链接回执 201，后台失败 `platform_tool_unavailable`，原话与链接保留、暂存空。
+
+### 真实 FFmpeg / 无 FFmpeg 与执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm ci` / `npm --prefix tests ci` | 退出 0 |
+| `npm run verify:quick` / `npm run lint` | 退出 0（R42–R44、R45–R52/R63 通过） |
+| 独立 `tests/platform.qa.test.mjs`（FFmpeg `N-118350-…`） | **21/21 通过**（约 9 s，含 2 项真实 FFmpeg 平台用例） |
+| 独立 `tests/platform.qa.test.mjs`（无 FFmpeg） | **19/19 通过**，6.49 s，0 跳过（2 项真实 FFmpeg 用例未注册） |
+| 独立 `tests/archive-platform.qa.browser.cjs`（FFmpeg） | **2/2 通过**，约 9.2 s |
+| 独立 `tests/archive-platform.qa.browser.cjs`（无 FFmpeg） | **1/1 通过**，3.41 s（真实播放用例未注册） |
+| 独立 `tests/archive-video.qa.test.mjs`（FFmpeg `N-118350-…`） | **20/20 通过**，15.05 s（3 项真实 FFmpeg/真实媒体执行通过） |
+| 无 FFmpeg 定向 QA 套件（`archive.qa` + `archive-video.qa` + `quality.qa`） | **65/65 通过**（28 + 17 + 20），0 跳过 |
+| 开发 `tests/archive.test.mjs` | 35/35 通过（FFmpeg 与无 FFmpeg 隔离运行均通过；见 O-P2） |
+| 全量 `npm test`（测试 SHA `168a8ab` 干净工作树，FFmpeg `N-118350-…`） | 309 项：**306 通过 / 0 失败 / 3 Linux R32 跳过**，188.86 s |
+| 全量 `npm run test:browser`（测试 SHA `168a8ab` 干净工作树，FFmpeg `N-118350-…`） | **61/61 通过 / 0 失败 / 0 跳过**，79.64 s |
+| 全量 `npm test`（无 FFmpeg 模拟 CI，首轮） | 304 项：299 通过 / 2 失败（同一开发自检父+子项时序波动，见 O-P2）/ 3 Linux R32 跳过，203.09 s；QA 平台 19/19 与定向 QA 65/65 通过 |
+| 测试 SHA `168a8ab` 干净工作树 `pack:release` | 通过：`files=1377`，`packageSha256=483411f1743673abe6cc65f65f572e82fea0f05058409914e0634fdd6920a719`，`manifestSha256=5ff273aee8ab81991276dc2375fe7412ebf7f545650645d65884f0272cba0ec7`，`revision=168a8abff6e93bfbef29ed8a4d6eccb8b387cc45`；包内含 `archive-platform.mjs`/`archive-platform-adapter.mjs`/`archive-network-proxy.mjs`/`archive-video.mjs`，无媒体文件 |
+| 同一发布包 `verify:release` | 通过：`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok (failure recovery)` |
+
+日志（`C:/Users/Lenovo/AppData/Local/Temp/opencode/`）：`qa-002-platform-own6.log`、`qa-002-platform-noffmpeg2.log`、`qa-002-platform-browser1.log`、`qa-002-platform-browser-noffmpeg.log`、`qa-002-platform-avideo-ff2b.log`、`qa-002-platform-full-api-clean.log`、`qa-002-platform-full-browser2.log`、`qa-002-platform-full-api-noffmpeg.log`、`qa-002-platform-quick.log`、`qa-002-platform-lint.log`、`qa-002-platform-pack.log`、`qa-002-platform-verify-release.log`。
+
+### 阻塞、未测与非阻断观察
+
+- **阻塞（真实平台）**：真实 YouTube 作品页、抖音作品页与抖音短链的实站下载未运行（PATH 无 `yt-dlp`、无授权实站样例；按约束不安装/不自动更新工具、不读取 Cookie/配置/私有库）。无法记录真实 yt-dlp 版本、实站候选尺寸或实站成片播放结果；受控假 yt-dlp 子进程 + 真实本地代理 + 真实 FFmpeg 结果仅证明适配器/选档/归档契约，不冒充实站通过。按送测单列，不阻断其余受控验收。
+- **未测/环境**：真实 GitHub Actions 结果待核（本机未推送/未运行远端 CI）；真实手机跨设备播放、拖动、音频外放与 H01 未操作，390×844 模拟视口不能代签；3 个 Linux R32 与 POSIX `chmod`/ACL 按平台跳过；真实 Vault/正式库未访问；未部署。
+- **O-P1（非阻断，FFmpeg 版本兼容观察）**：另用本机 FFmpeg `6.1.1-essentials_build-www.gyan.dev` 运行时，旧的封面单帧样例解码 `out_time_us=0`，`validateVideoFile` 在检查帧数前按 `outTimeUs<=0` 判为 `video_incomplete`（预期 `video_cover_only`），`archive-video.qa.test.mjs` 两处精确原因码断言因此不匹配；仍为失败、不发布、清理暂存并允许重试，未误报成功。主轴 FFmpeg `N-118350-ge20ee9f9ae-20250124` 上 `out_time_us=100000`，两项断言及全部 20/20 通过。建议后续兼容旧版 FFmpeg 时把封面判定提前或放宽 `out_time_us`，不阻断本包。
+- **O-P2（非阻断，开发自检时序波动）**：无 FFmpeg 的全量并行 API 首轮运行中，开发自检 `tests/archive.test.mjs:2866` 取消用例失败一次（`cancelTool.invocations.length` 实际 0，预期 1：取消在 20 ms 后触发，而真实代理建立/伪子进程启动在并行负载下尚未完成），父/子合计 2 个失败计数；该文件单独运行 **35/35 通过**，FFmpeg 全量运行也 35/35 通过。QA 独立取消/超时用例用脚本启动 marker 同步后再取消，稳定通过。建议开发将自检改为等待启动信号而非固定 20 ms。
+- **非阻断说明**：QA 旧 `archive-video.qa.test.mjs` 的 FFmpeg 版本文本正则原先仅接受数字开头版本号，本机主轴为 Git 快照构建 `N-118350-…`，本轮将测试放宽为同时接受 `N-<build>-g<hash>`（产品代码未改，功能断言不变）。
