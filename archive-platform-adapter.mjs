@@ -3,7 +3,8 @@ import { chmod, lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/prom
 import path from "node:path";
 import { createRestrictedProxy } from "./archive-network-proxy.mjs";
 import {
-  normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat, PLATFORM_TARGET_SHORT_SIDE
+  mergePlatformCandidates, normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat,
+  PLATFORM_TARGET_SHORT_SIDE
 } from "./archive-platform.mjs";
 
 export const PLATFORM_ADAPTER_LIMITS = Object.freeze({
@@ -16,6 +17,12 @@ export const PLATFORM_ADAPTER_LIMITS = Object.freeze({
 const DENIAL_PASSTHROUGH = Object.freeze(new Set([
   "blocked_address", "blocked_hostname", "credentials_url", "invalid_url",
   "unsupported_protocol", "dns_failed"
+]));
+// A metadata re-check may fall back to an already valid known-size selection
+// only for transient query failures. Cancellation, safety blocks, explicit
+// unavailability and limit results must stop before downloading.
+const RECHECK_FALLBACK_REASONS = Object.freeze(new Set([
+  "platform_failed", "platform_timeout", "dns_failed"
 ]));
 
 function failed(reason, retryable = true) {
@@ -352,22 +359,26 @@ export function createPlatformAdapter({
       const first = await fetchMetadata();
       if (first.failure) return first.failure;
       let normalized = first.metadata;
-      let selection = selectPlatformFormat({
-        formats: normalized.formats,
-        durationMs: normalized.durationMs,
+      const selectFor = metadata => selectPlatformFormat({
+        formats: metadata.formats,
+        durationMs: metadata.durationMs,
         maxDurationMs,
         byteLimit
       });
-      if (!selection.ok && selection.code === "size_unknown") {
+      let selection = selectFor(normalized);
+      const needsRecheck = selection.ok
+        ? selection.needsSizeRecheck === true
+        : selection.code === "size_unknown";
+      if (needsRecheck) {
         const recheck = await fetchMetadata();
-        if (recheck.failure) return recheck.failure;
-        normalized = recheck.metadata;
-        selection = selectPlatformFormat({
-          formats: normalized.formats,
-          durationMs: normalized.durationMs,
-          maxDurationMs,
-          byteLimit
-        });
+        if (recheck.failure) {
+          const fallbackAllowed = selection.ok && RECHECK_FALLBACK_REASONS.has(recheck.failure.reason);
+          if (!fallbackAllowed) return recheck.failure;
+        } else {
+          const merged = mergePlatformCandidates(normalized, recheck.metadata);
+          normalized = merged;
+          selection = selectFor(merged);
+        }
       }
       if (!selection.ok) return mapSelectionFailure(selection.code, byteLimit, maxVideoBytes);
 
