@@ -1821,13 +1821,32 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
   const videoB = syntheticVideo("T", { size: 3072 });
   const videoC = syntheticVideo("U", { size: 1536, width: 160, height: 120, durationMs: 1000 });
   let bCalls = 0;
+  let bRecognitionQueued = false;
+  let releaseBRecognition;
+  const bRecognitionGate = new Promise(resolve => { releaseBRecognition = resolve; });
+  let releaseVideo;
+  const videoGate = new Promise(resolve => { releaseVideo = resolve; });
+  // Hold both candidate links after recognition so whichever claims the single
+  // video slot keeps it busy until B has deterministically queued behind it.
+  const heldVideo = video => videoSpec(video, {
+    chunkSize: 512, holdAfterBytes: 512, holdGate: videoGate
+  });
   const routes = {
-    "/a.mp4": videoSpec(videoA),
+    "/a.mp4": () => heldVideo(videoA),
     "/b.mp4": () => {
       bCalls++;
-      // 双队列：第 1 次为排队视频的有限识别（稍延迟确保视频队列已被其他视频占用，识别成功即关闭）；
-      // 第 2 次为首次正式取回（长度不符失败）；第 3 次为重试的识别（503 失败）；第 4 次为重试空闲复用成功。
-      if (bCalls === 1) return { ...videoSpec(videoB), delayMs: 20 };
+      // 双队列：第 1 次为 B 的有限识别，由响应屏障保持到其他视频已占住视频名额，
+      // 识别成功后关闭句柄并排队；第 2 次为首次正式取回（长度不符失败）；
+      // 第 3 次为重试的识别（503 失败）；第 4 次为重试空闲复用成功。
+      if (bCalls === 1) {
+        return {
+          ...videoSpec(videoB, {
+            chunkSize: 512, holdAfterBytes: 512, holdGate: new Promise(() => {})
+          }),
+          responseGate: bRecognitionGate,
+          onAbort: () => { bRecognitionQueued = true; }
+        };
+      }
       if (bCalls === 2) {
         return videoSpec(videoB, { headers: { "content-length": String(videoB.body.length + 64) } });
       }
@@ -1836,7 +1855,7 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
       }
       return videoSpec(videoB);
     },
-    "/c.mp4": videoSpec(videoC),
+    "/c.mp4": () => heldVideo(videoC),
     "/saved": htmlSpec(SAVED_HTML),
     "/img/real.png": PNG_SPEC
   };
@@ -1850,6 +1869,12 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
   const posted = await sendMessage(env, { id, text });
   assert.equal(posted.status, 201, JSON.stringify(posted.body));
   assert.equal(posted.body.archive.queued, 4);
+  await waitCondition(async () => (await stageEntries(dir)).length === 1,
+    { message: "one video actively downloading before releasing B recognition" });
+  releaseBRecognition();
+  await waitCondition(() => bRecognitionQueued,
+    { message: "B recognition queued while the video slot is busy" });
+  releaseVideo();
   let state = await waitFor(env, id, links =>
     links[0].status === "saved" && links[1].status === "failed" &&
     links[2].status === "saved" && links[3].status === "saved");

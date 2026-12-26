@@ -900,12 +900,15 @@ async function main() {
       process.exit(spec.exitCode);
     }
     append({ ...base, ...metaExtra });
-    process.stdout.write(typeof spec.raw === "string"
+    const output = typeof spec.raw === "string"
       ? spec.raw
       : isMeta && args.includes("--print")
         ? renderProjected(spec.data)
-        : JSON.stringify(spec.data));
-    process.exit(0);
+        : JSON.stringify(spec.data);
+    // Drain stdout before exiting: process.exit() can truncate large piped
+    // output on Linux, turning valid projected metadata into invalid JSON.
+    process.stdout.write(output, () => process.exit(0));
+    return;
   }
   const extra = {};
   if (cfg.proxyProbe) {
@@ -2771,7 +2774,9 @@ test("R81 JS 运行时参数独立回归：默认不传、裸名称/显式前缀
     else process.env.JOURNAL_JS_RUNTIME = previousEnv;
   });
   const runRuntime = async (jsRuntime, envValue) => {
-    const staging = await platformStaging(t, "shiji-platform-qa-jsruntime-");
+    // Prefix intentionally contains "-e" so substring checks would match the
+    // staging path instead of the ignored JS runtime value.
+    const staging = await platformStaging(t, "shiji-platform-qa-jsruntime-e-");
     await tool.configure({ metadata: [{ data: platformMeta([720]) }], download: { fixturePath } });
     tool.spawned.length = 0;
     if (envValue === undefined) delete process.env.JOURNAL_JS_RUNTIME;
@@ -2797,15 +2802,27 @@ test("R81 JS 运行时参数独立回归：默认不传、裸名称/显式前缀
       assert.ok(call.args.indexOf("--js-runtimes") < call.args.length - 1);
     }
   };
+  const assertNotLeaked = (call, rawValue, label) => {
+    if (typeof rawValue !== "string" || !rawValue.trim()) return;
+    const trimmed = rawValue.trim();
+    assert.equal(call.args.includes(trimmed), false, label + " 原始值不得作为独立参数泄露");
+    for (const token of trimmed.split(/\s+/u).filter(Boolean)) {
+      assert.equal(call.args.includes(token), false, label + " 注入片段不得作为参数泄露");
+      if (token.startsWith("-")) {
+        const flag = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
+        assert.equal(call.args.some(arg => arg === flag || arg.startsWith(flag + "=")), false,
+          label + " 参数标志不得泄露: " + flag);
+      }
+    }
+  };
   const assertIgnored = async (jsRuntime, label, envValue) => {
     const calls = await runRuntime(jsRuntime, envValue);
     assert.deepEqual(calls.map(call => call.phase), ["meta", "download"], label);
     assert.deepEqual(runtimeValues(calls), [null, null], label);
     for (const call of calls) {
       assert.equal(call.args.some(arg => arg === "--js-runtimes"), false, label);
-      if (typeof jsRuntime === "string" && jsRuntime.trim()) {
-        assert.equal(call.args.some(arg => arg.includes(jsRuntime.trim())), false, label + " 原始值不得泄漏到参数");
-      }
+      if (typeof jsRuntime === "string") assertNotLeaked(call, jsRuntime, label);
+      else if (jsRuntime === undefined) assertNotLeaked(call, envValue, label);
     }
   };
 
