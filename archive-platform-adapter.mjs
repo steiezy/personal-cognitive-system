@@ -3,7 +3,8 @@ import { chmod, lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/prom
 import path from "node:path";
 import { createRestrictedProxy } from "./archive-network-proxy.mjs";
 import {
-  normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat, PLATFORM_TARGET_SHORT_SIDE
+  mergePlatformCandidates, normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat,
+  PLATFORM_TARGET_SHORT_SIDE
 } from "./archive-platform.mjs";
 
 export const PLATFORM_ADAPTER_LIMITS = Object.freeze({
@@ -352,22 +353,28 @@ export function createPlatformAdapter({
       const first = await fetchMetadata();
       if (first.failure) return first.failure;
       let normalized = first.metadata;
-      let selection = selectPlatformFormat({
-        formats: normalized.formats,
-        durationMs: normalized.durationMs,
+      const selectFor = metadata => selectPlatformFormat({
+        formats: metadata.formats,
+        durationMs: metadata.durationMs,
         maxDurationMs,
         byteLimit
       });
-      if (!selection.ok && selection.code === "size_unknown") {
+      let selection = selectFor(normalized);
+      const needsRecheck = selection.ok
+        ? selection.needsSizeRecheck === true
+        : selection.code === "size_unknown";
+      if (needsRecheck) {
         const recheck = await fetchMetadata();
-        if (recheck.failure) return recheck.failure;
-        normalized = recheck.metadata;
-        selection = selectPlatformFormat({
-          formats: normalized.formats,
-          durationMs: normalized.durationMs,
-          maxDurationMs,
-          byteLimit
-        });
+        if (recheck.failure) {
+          if (!selection.ok) return recheck.failure;
+        } else {
+          const merged = mergePlatformCandidates(normalized, recheck.metadata);
+          const mergedSelection = selectFor(merged);
+          if (mergedSelection.ok || !selection.ok) {
+            normalized = merged;
+            selection = mergedSelection;
+          }
+        }
       }
       if (!selection.ok) return mapSelectionFailure(selection.code, byteLimit, maxVideoBytes);
 

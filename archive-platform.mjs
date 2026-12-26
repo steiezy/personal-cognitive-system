@@ -370,6 +370,50 @@ export function selectPlatformFormat({
     requiresMerge: Boolean(audioId),
     hasAudio: best.hasAudio,
     sourceHasAudio,
-    estimatedBytes: best.totalBytes
+    estimatedBytes: best.totalBytes,
+    needsSizeRecheck: unknownSize
+  };
+}
+
+// Merge a metadata re-check into the first normalised result. Known
+// dimensions and sizes win over unknown ones for the same format id so a
+// successful re-check can replace an unknown candidate without dropping known
+// candidates when the second response is partial or still incomplete.
+export function mergePlatformCandidates(base, extra) {
+  const left = base && typeof base === "object" ? base : null;
+  const right = extra && typeof extra === "object" ? extra : null;
+  if (!left) return right;
+  if (!right) return left;
+  const byId = new Map();
+  const order = [];
+  const put = (candidate, prefer) => {
+    if (!candidate || typeof candidate !== "object") return;
+    const id = String(candidate.formatId ?? "");
+    if (!FORMAT_ID.test(id)) return;
+    if (!byId.has(id)) {
+      byId.set(id, candidate);
+      order.push(id);
+      return;
+    }
+    if (!prefer) return;
+    const existing = byId.get(id);
+    byId.set(id, {
+      ...existing,
+      ...candidate,
+      width: positiveInt(candidate.width) ?? positiveInt(existing.width),
+      height: positiveInt(candidate.height) ?? positiveInt(existing.height),
+      fps: positiveNumber(candidate.fps) ?? positiveNumber(existing.fps),
+      tbr: positiveNumber(candidate.tbr) ?? positiveNumber(existing.tbr),
+      bytes: bytesOf(candidate) ?? bytesOf(existing)
+    });
+  };
+  for (const candidate of Array.isArray(left.formats) ? left.formats : []) put(candidate, false);
+  for (const candidate of Array.isArray(right.formats) ? right.formats : []) put(candidate, true);
+  return {
+    isPlaylist: left.isPlaylist === true || right.isPlaylist === true,
+    isLive: left.isLive === true || right.isLive === true,
+    title: (typeof right.title === "string" && right.title) || (typeof left.title === "string" ? left.title : ""),
+    durationMs: positiveNumber(right.durationMs) ?? positiveNumber(left.durationMs) ?? null,
+    formats: order.map(id => byId.get(id))
   };
 }
