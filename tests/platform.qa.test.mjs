@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import dgram from "node:dgram";
+import { EventEmitter } from "node:events";
 import http from "node:http";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -23,7 +24,7 @@ import {
 import {
   MIHOMO_DNS_SERVERS, MIHOMO_UPSTREAM, createRestrictedProxy
 } from "../archive-network-proxy.mjs";
-import { createPlatformAdapter } from "../archive-platform-adapter.mjs";
+import { createPlatformAdapter, PLATFORM_ADAPTER_LIMITS } from "../archive-platform-adapter.mjs";
 import {
   isYoutubeCookieDomain, mergePlatformCandidates, normalizePlatformCandidates, recognizePlatformLink,
   selectPlatformFormat, validateYouTubeCookieText, PLATFORM_TARGET_SHORT_SIDE, YOUTUBE_COOKIES_MAX_BYTES
@@ -867,6 +868,12 @@ async function main() {
       for (const authority of spec.proxyProbe) metaExtra.proxyStatuses.push(await probe(proxyUrl, authority));
     }
     if (spec.stderr) process.stderr.write(spec.stderr);
+    if (spec.rawFile) {
+      const data = fs.readFileSync(spec.rawFile);
+      append({ ...base, ...metaExtra, rawFileBytes: data.length });
+      process.stdout.write(data, () => process.exit(0));
+      return;
+    }
     if (spec.exitCode) {
       append({ ...base, ...metaExtra, exitCode: spec.exitCode });
       process.exit(spec.exitCode);
@@ -3744,6 +3751,227 @@ test("R81 YouTube 登录文件独立回归：Netscape 校验域范围、合成�
       assert.equal(JSON.stringify(saved).includes(source.file), false);
     } finally {
       await e2e.archive.close();
+    }
+  });
+});
+// ---------------------------------------------------------------------------
+// 2026-12-26 fff4bd3：D-P2 元数据 stdout 有界与错误码独立回归
+// ---------------------------------------------------------------------------
+test("R81 D-P2 元数据 stdout 独立回归：独立 32 MiB 上限、真实子进程大元数据与跨块 UTF-8、严格字节边界、超限新错误码、非法 JSON/UTF-8 区分、下载 stdout 与 stderr 有界行为", async t => {
+  const fixtureBytes = fakeMp4("M", 2048).body;
+
+  await t.test("上限常量与源码：独立 32 MiB 元数据上限、64 KiB 下载/错误输出，旧 4 MiB 名称不再使用", async () => {
+    assert.equal(PLATFORM_ADAPTER_LIMITS.metadataStdoutLimitBytes, 32 * 1024 * 1024);
+    assert.equal(PLATFORM_ADAPTER_LIMITS.downloadOutputLimitBytes, 64 * 1024);
+    assert.equal(PLATFORM_ADAPTER_LIMITS.stderrLimitBytes, 64 * 1024);
+    assert.equal(Object.hasOwn(PLATFORM_ADAPTER_LIMITS, "stdoutLimitBytes"), false);
+    const adapterSource = await readFile(path.join(projectRoot, "archive-platform-adapter.mjs"), "utf8");
+    assert.equal(adapterSource.includes("stdoutLimitBytes"), false, "旧 stdoutLimitBytes 名称应移除");
+    const archiveSource = await readFile(path.join(projectRoot, "archive.mjs"), "utf8");
+    assert.match(archiveSource, /platform_metadata_too_large:\s*"平台返回的元数据超过大小上限，未保存服务器副本。"/u);
+  });
+
+  await t.test("真实子进程 5 MiB 合法元数据（UTF-8 中文/emoji 标题与长字段）不再被 4 MiB 截断，选档与清理正确且不保留/泄露长字段", async t => {
+    const tool = await writeFakeYtdlp(t);
+    const fixturePath = path.join(tool.dir, "dp2-large-fixture.mp4");
+    await writeFile(fixturePath, fixtureBytes);
+    const metadata = platformMeta([720], {
+      title: "合成大元数据🎬长标题",
+      description: "LARGE_DESC_SECRET_" + "x".repeat(5 * 1024 * 1024)
+    });
+    const largeBuffer = Buffer.from(JSON.stringify(metadata), "utf8");
+    assert.ok(largeBuffer.length > 4 * 1024 * 1024 && largeBuffer.length < 32 * 1024 * 1024);
+    const rawFile = path.join(tool.dir, "large-metadata.json");
+    await writeFile(rawFile, largeBuffer);
+    const staging = await platformStaging(t, "shiji-platform-qa-dp2-large-");
+    await tool.configure({ metadata: [{ rawFile }], download: { fixturePath } });
+    tool.spawned.length = 0;
+    const result = await createPlatformAdapter({ ytdlpPath: "fake-yt-dlp", spawn: tool.wrapper })
+      .download(adapterJob(staging));
+    assert.equal(result.status, "staged", JSON.stringify(result));
+    assert.equal(result.metadata.title, "合成大元数据🎬长标题");
+    assert.equal(result.metadata.selected.formatSelector, "v720+a128");
+    assert.equal(JSON.stringify(result).includes("LARGE_DESC_SECRET"), false);
+    const log = await tool.callLog();
+    assert.deepEqual(log.map(item => item.phase), ["meta", "download"]);
+    assert.equal(log[0].rawFileBytes, largeBuffer.length);
+    assert.deepEqual(await readdir(staging), ["platform.mp4"]);
+  });
+
+  const buildChunkedTool = (metaSpec, downloadSpec = {}) => {
+    const invocations = [];
+    const spawnFake = (command, args, options) => {
+      const isMeta = args.includes("--dump-single-json");
+      const spec = isMeta ? metaSpec : { body: fixtureBytes, ...downloadSpec };
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.killed = false;
+      child.pid = 90000 + invocations.length;
+      let closed = false;
+      const close = (code = 0, signal = null) => {
+        if (closed) return;
+        closed = true;
+        setImmediate(() => child.emit("close", code, signal));
+      };
+      child.kill = () => {
+        child.killed = true;
+        if (!closed) {
+          closed = true;
+          setImmediate(() => child.emit("close", null, "SIGKILL"));
+        }
+      };
+      invocations.push({ kind: isMeta ? "meta" : "download", args: [...args], options, child });
+      setImmediate(async () => {
+        try {
+          for (const chunk of spec?.stderrChunks ?? []) {
+            if (child.killed) return;
+            child.stderr.emit("data", Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          }
+          for (const chunk of spec?.stdoutChunks ?? []) {
+            if (child.killed) return;
+            child.stdout.emit("data", Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+            if (spec?.delayMs) await sleep(spec.delayMs);
+          }
+          if (child.killed) return;
+          if (spec?.exitCode) {
+            close(spec.exitCode, null);
+            return;
+          }
+          if (!isMeta) {
+            const outputIndex = args.indexOf("-o");
+            const outputPath = args[outputIndex + 1].replace("%(ext)s", "mp4");
+            await writeFile(outputPath, spec?.body ?? fixtureBytes);
+          }
+          close(0, null);
+        } catch (error) {
+          child.stderr.emit("data", Buffer.from(String(error)));
+          close(1, null);
+        }
+      });
+      return child;
+    };
+    return { spawn: spawnFake, invocations };
+  };
+  const runChunked = async (name, metaSpec, limit, downloadSpec = {}) => {
+    const staging = await platformStaging(t, "shiji-platform-qa-dp2-" + name + "-");
+    const tool = buildChunkedTool(metaSpec, downloadSpec);
+    const adapter = createPlatformAdapter({
+      ytdlpPath: "fake-yt-dlp", spawn: tool.spawn,
+      ...(limit !== undefined ? { metadataStdoutLimitBytes: limit } : {})
+    });
+    const result = await adapter.download(adapterJob(staging));
+    return { result, staging, invocations: tool.invocations };
+  };
+
+  await t.test("严格字节边界与跨块 UTF-8：恰好等于上限通过、多 1 字节即终止 platform_metadata_too_large、非法/尾部坏 UTF-8 与非法 JSON 区分且不泄露", async () => {
+    const boundaryJson = JSON.stringify(platformMeta([720], { title: "边界🎬标题" }));
+    const boundaryBuffer = Buffer.from(boundaryJson, "utf8");
+    const emojiIndex = boundaryBuffer.indexOf(Buffer.from("🎬", "utf8"));
+    assert.ok(emojiIndex > 0);
+    const splitAt = emojiIndex + 1;
+    const exactChunks = [boundaryBuffer.subarray(0, splitAt), boundaryBuffer.subarray(splitAt)];
+
+    const exact = await runChunked("exact", { stdoutChunks: exactChunks }, boundaryBuffer.length);
+    assert.equal(exact.result.status, "staged", JSON.stringify(exact.result));
+    assert.equal(exact.result.metadata.title, "边界🎬标题");
+    assert.equal(exact.result.metadata.selected.formatSelector, "v720+a128");
+    assert.equal(exact.invocations.filter(item => item.kind === "meta").length, 1);
+    assert.equal(exact.invocations.filter(item => item.kind === "download").length, 1);
+    assert.deepEqual(await readdir(exact.staging), ["platform.mp4"]);
+
+    const over = await runChunked("over", { stdoutChunks: [...exactChunks, Buffer.from(" ")] }, boundaryBuffer.length);
+    assert.deepEqual(over.result, { status: "failed", reason: "platform_metadata_too_large", retryable: false });
+    assert.equal(over.invocations.length, 1);
+    assert.equal(over.invocations[0].kind, "meta");
+    assert.equal(over.invocations[0].child.killed, true);
+    assert.deepEqual(await readdir(over.staging), []);
+
+    const fallbackLimit = await runChunked("fallback-limit", { stdoutChunks: exactChunks }, 0);
+    assert.equal(fallbackLimit.result.status, "staged", JSON.stringify(fallbackLimit.result));
+    assert.equal(fallbackLimit.result.metadata.title, "边界🎬标题");
+
+    const invalidUtf8 = await runChunked("invalid-utf8", {
+      stdoutChunks: [Buffer.concat([Buffer.from("{\"title\":\"", "utf8"), Buffer.from([0xff, 0xfe]), Buffer.from("\"}", "utf8")])]
+    });
+    assert.deepEqual(invalidUtf8.result, { status: "failed", reason: "platform_invalid_metadata", retryable: false });
+    assert.equal(invalidUtf8.invocations.length, 1);
+    assert.deepEqual(await readdir(invalidUtf8.staging), []);
+
+    const trailingInvalidUtf8 = await runChunked("trailing-invalid-utf8", {
+      stdoutChunks: [boundaryBuffer, Buffer.from([0xff])]
+    });
+    assert.deepEqual(trailingInvalidUtf8.result, { status: "failed", reason: "platform_invalid_metadata", retryable: false });
+    assert.equal(trailingInvalidUtf8.invocations.length, 1);
+    assert.deepEqual(await readdir(trailingInvalidUtf8.staging), []);
+
+    const invalidJson = await runChunked("invalid-json", {
+      stdoutChunks: [Buffer.from("{\"secret_raw_output\":\"DO_NOT_LEAK_RAW", "utf8")]
+    });
+    assert.deepEqual(invalidJson.result, { status: "failed", reason: "platform_invalid_metadata", retryable: false });
+    assert.equal(invalidJson.invocations.length, 1);
+    assert.equal(JSON.stringify(invalidJson.result).includes("DO_NOT_LEAK_RAW"), false);
+    assert.deepEqual(await readdir(invalidJson.staging), []);
+
+    const defaultOverflowChunks = Array.from({ length: (32 * 1024 * 1024) / 65536 + 1 }, () => Buffer.alloc(65536, 0x20));
+    const defaultOverflow = await runChunked("default-overflow", { stdoutChunks: defaultOverflowChunks });
+    assert.deepEqual(defaultOverflow.result, { status: "failed", reason: "platform_metadata_too_large", retryable: false });
+    assert.equal(defaultOverflow.invocations.length, 1);
+    assert.equal(defaultOverflow.invocations[0].child.killed, true);
+    assert.deepEqual(await readdir(defaultOverflow.staging), []);
+
+    const downloadStdout = await runChunked("download-stdout", {
+      stdoutChunks: [Buffer.from(JSON.stringify(platformMeta([720])), "utf8")]
+    }, undefined, {
+      stdoutChunks: [Buffer.alloc(100 * 1024, 0x78)]
+    });
+    assert.equal(downloadStdout.result.status, "staged", JSON.stringify(downloadStdout.result));
+    assert.equal(downloadStdout.invocations.length, 2);
+    assert.equal(downloadStdout.invocations[1].child.killed, false);
+    assert.deepEqual(await readdir(downloadStdout.staging), ["platform.mp4"]);
+
+    const largeStderr = await runChunked("large-stderr", {
+      exitCode: 1,
+      stderrChunks: [
+        Buffer.from("ERROR: [youtube] x: Sign in to confirm you're not a bot.\n", "utf8"),
+        Buffer.alloc(200 * 1024, 0x65)
+      ]
+    });
+    assert.deepEqual(largeStderr.result, { status: "failed", reason: "youtube_login_required", retryable: true });
+    assert.equal(largeStderr.invocations.length, 1);
+    assert.equal(JSON.stringify(largeStderr.result).includes("Sign in"), false);
+    assert.deepEqual(await readdir(largeStderr.staging), []);
+  });
+
+  await t.test("归档活动接口区分 platform_metadata_too_large 与 platform_invalid_metadata：文案准确、不发布、不留暂存、不泄露原始输出", async t => {
+    const dir = await tempDir(t, "shiji-platform-qa-dp2-activity-");
+    const adapter = fakePlatformAdapter(async job => {
+      if (job.workId === "metatoolarg") {
+        return { status: "failed", reason: "platform_metadata_too_large", retryable: false };
+      }
+      return { status: "failed", reason: "platform_invalid_metadata", retryable: false };
+    });
+    const { archive, env } = await openTestArchive(t, { dir, platformAdapter: adapter });
+    try {
+      const id = randomUUID();
+      assert.equal((await sendMessage(env, {
+        id,
+        text: "元数据超限 https://www.youtube.com/watch?v=metatoolarg 元数据异常 https://www.youtube.com/watch?v=badmeta0001"
+      })).status, 201);
+      const failed = await waitActivity(env, id, links =>
+        links.length === 2 && links.every(link => link.status === "failed"), { timeout: 6000 });
+      assert.equal(failed.links[0].errorCode, "platform_metadata_too_large");
+      assert.equal(failed.links[0].reason, "平台返回的元数据超过大小上限，未保存服务器副本。");
+      assert.equal(failed.links[0].canRetry, true);
+      assert.equal(failed.links[1].errorCode, "platform_invalid_metadata");
+      assert.equal(failed.links[1].reason, "平台返回的信息无法识别，未保存服务器副本。");
+      assert.equal(failed.links[1].canRetry, true);
+      assert.equal("snapshotId" in failed.links[0], false);
+      assert.equal("snapshotId" in failed.links[1], false);
+      assert.deepEqual(await stageEntries(dir), []);
+      assert.equal((await snapshotEntries(dir)).length, 0);
+    } finally {
+      await archive.close();
     }
   });
 });
