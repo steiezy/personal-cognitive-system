@@ -492,3 +492,31 @@
 
 - 家服无浏览器/手机真机播放，未操作手机外放/真实触摸拖动（本机 Edge 61/61 与真实 local.mjs HTTP/Range/FFmpeg 解码已覆盖）；GitHub Actions 实际运行待核；未部署、未合并、不上线。
 - 下一步：交 Codex 复核并运行/核验 PR #21 草稿与 CI；保持 Draft，不合并、不部署。日志（`C:/Users/Lenovo/AppData/Local/Temp/opencode/`，均为脱敏输出）：`qa-002-9715979-platform-target3.log`、`qa-002-9715979-limits-target.log`、`qa-002-9715979-full-api2.log`、`qa-002-9715979-full-browser2.log`、`qa-002-9715979-pack.log`、`qa-002-9715979-verify-release.log`、`qa-002-9715979-live-run.log`、`qa-002-home-evidence-9715979/`（live-result.json、verify-1.json、verify-2.json）。
+
+## 002-A 第三包 9715979 Linux CI 夹具修复复验 · 2026-12-27（本机 PASS；首轮 CI 失败均为 QA 夹具根因，非产品缺陷；新 Actions 待核）
+
+### 背景、范围与结论
+
+- 首轮 GitHub Actions [51944728462](https://github.com/steiezy/personal-cognitive-system/actions/runs/51944728462)（head `8f8bd183f89785d9fe59634bf0b1c4b26563ba6f`，产品 `9715979d8ee59e37d2d5b0851f02b28deeb6b161`，测试 `e0be5e1cd9ccd4a09f30d50d49cec9d0d7a371f0`）：`static-quality` 通过；`api-linux`（job 160603003880）4 项失败（`archive-video.qa.test.mjs:1819` test 77 与 `platform.qa.test.mjs:2763/2807`、`3894/3940/3964`），`browser`（job 160603003464）1 项失败（`archive.qa.browser.cjs:635/653`）。逐项核对 CI 日志与源码夹具后，全部为 QA 夹具/时序/匹配根因，**产品 `9715979` 未改动、无产品缺陷**。
+- QA 仅在原 `qa/002-archive` 修改测试夹具/断言：测试提交 `2a4896bdfa16bf1d5ef75c51ef65b4c9e381fa1d`（3 文件 +57/-13）；本回执单独提交。未改动产品代码、未访问家服/登录文件/样片、未联网下载、未新增文档；保持未合并、未部署。
+- 本机修复复验 **PASS**：定向回归、重复运行与干净测试 SHA 全量 API/浏览器均通过；新 GitHub Actions 运行待推送后跟踪。
+
+### 根因与修复
+
+1. **`platform.qa.test.mjs` 5 MiB 投影 `platform_invalid_metadata`（CI 3940/3964）**：`writeFakeYtdlp` 写投影 JSON 后立即 `process.exit(0)`，Linux 管道未排空时大数据 stdout 被截断，合法投影被解析为非法元数据；不是产品投影/解析缺陷。改为 `process.stdout.write(output, () => process.exit(0))` 排空后再退出（保留 `rawFile`/`stdoutBytes` 既有回调路径），5 MiB UTF-8 投影、严格边界、+1 超限与不泄漏断言全部保持。
+2. **`platform.qa.test.mjs:2807` JS 运行时限 `-e` 子串误报**：`assertIgnored` 使用 `arg.includes(jsRuntime.trim())`，在 Linux 上临时目录路径含 `-e` 段时误命中，与产品拒绝 `-e` 的行为无关。测试 staging 前缀固定含 `-e` 以形成确定性回归；改为精确独立参数及空白分割 token、`-flag`/`--flag=` 标志检查，继续拒绝 `--config-locations=/tmp/x`、`-e`、相对路径、空白/换行注入等原始值，保留全部非法值与参数注入防护；有效路径/环境默认/显式覆盖断言不变。
+3. **`archive-video.qa.test.mjs:1819` 依赖 20 ms 调度（CI test 77 超时）**：`/b.mp4` 首次识别响应仅用 `delayMs: 20` 试图让其他视频先占名额；CI 上 B 抢到视频名额并复用正确响应而保存，测试等待 `incomplete_transfer` 失败超时。改为确定性屏障：A/C 识别后在视频体中段由闸门持有，等待首个视频占住唯一视频名额并出现暂存后，释放 B 的首次识别响应（响应头屏障）；等待 B 在视频名额忙时入队并关闭识别句柄（`onAbort` 确认）后再释放视频闸门，使 B 必走正式取回长度不符失败及后续 503/成功重试路径。状态、计数、旧副本与重试断言全部保留，移除 20 ms 调度依赖。
+4. **`archive.qa.browser.cjs:635/653` 混合消息等不到 `partial`**：mock harness `/mix-a` 按请求次数第 2 次切换为 `GOOD_ONLY_HTML`；双队列下 A 合法排队后正式取回会拿到第 2 次响应而变成 `saved`，测试却假设 A 始终是首次识别的 `partial`。核实该浏览器用例仅重试 B、不重试 A（API 同名用例已用显式开关避免该问题），将 `/mix-a` 夹具固定为 `PARTIAL_HTML`，保留 A 的 `partial` 状态、旧副本链接/状态、调用计数 `[2,1,2,2]` 及仅 B 重试后 `[2,3,2,2]` 等全部断言，不增加等待、不跳过、不放宽重抓检查。
+
+### 本机验证（干净测试 SHA 2a4896b；仅本地合成）
+
+- `npm run verify:quick`、`npm run lint` 退出 0。
+- 定向回归：`platform.qa.test.mjs` JS 运行时+投影 6/6 通过；`archive-video.qa.test.mjs` 单条重试修复用例连续 **5 次**通过；`archive.qa.browser.cjs` 混合重试修复用例连续 **3 次**通过。
+- 全量 API **358 项：355 通过 / 0 失败 / 3 Linux R32 跳过**（185.60 s；开发 `archive.test.mjs` 51/51）。
+- 全量浏览器 **61/61 通过 / 0 失败 / 0 跳过**（76.70 s；墙钟 77.89 s）。
+- 日志（`C:/Users/Lenovo/AppData/Local/Temp/opencode/`）：首轮 CI 失败 `qa-002-ci-api-linux-51944728462.log`、`qa-002-ci-browser-51944728462.log`；本机修复 `qa-002-fixci-platform-target.log`、`qa-002-fixci-video-target2.log`、`qa-002-fixci-browser-target.log`、`qa-002-fixci-full-api.log`、`qa-002-fixci-full-browser.log`。
+
+### 未测与下一步
+
+- 产品与需求未变，上一轮家服实站通过项与发布包无需重跑；本轮未再联网/接触家服或凭据；新 GitHub Actions 运行尚待推送后核验。
+- 推送测试 SHA `2a4896b` 与本回执到 `origin/qa/002-archive`，更新同一草稿 PR #21 并跟踪新 Actions 运行；保持 Draft、不合并、不部署、不上线。
