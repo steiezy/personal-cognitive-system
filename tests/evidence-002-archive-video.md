@@ -378,3 +378,36 @@
 
 - 家服已停止本应用进程，确认无残留进程；删除私有临时目录 `qa-platform-be86186-56f11ab1`；`tools/validation/` 仅保留既有 `code`/`tmp`；`current` 仍 `e925c7a7c77335fe`，未改现网/服务/生产库/网络/SSH/全局配置/工具目录；未写入样例地址到仓库。
 - **下一步**：开发修复 D-P1（控制字符拒绝并补测试）后送新产品 SHA；QA 复测本机缺陷与全量回归后更新回执/PR #21。用户专用 YouTube 登录文件提供后再进行真实站点元数据/选档/下载/超限/断源重启/片尾拖动/原文验收；当前实站选档与下载阻塞未测。保持草稿 PR #21、不合并、不部署。
+
+## 002-A 第三包 c7e007d D-P1 修复复测 · 2026-12-26，PASS（本机；家服匿名真实应用路径停在登录验证；真实选档/下载阻塞未测）
+
+### 版本、差异与结论
+
+- 产品：`c7e007db4dbe8f73d2794fec0efd3c9da28c0427`（分支 `claude/002-archive`，父 `be8618684df9a6c84d8aff5ae88b756a3619b164`，工作树干净）。相对 `be86186` 仅 2 文件 +23/-1：`archive-platform.mjs` 新增 `hasControlCharacter` 并在拆出的 Netscape 7 字段上拒绝 C0（U+0000..U+001F）、DEL（U+007F）、C1（U+0080..U+009F）控制字符（保留 NUL 全文拒绝、域仅 `youtube.com`/`*.youtube.com`、严格 7 字段、制表符分隔不变）；`tests/archive.test.mjs` 同步补回归。未改 mihomo/代理/网络/家服/现网/依赖/ARCH/CI/发布清单。
+- QA：沿用 `qa/002-archive` 合并 `c7e007d`（merge `bd9dfbb`，保留全部历史与回执）；测试 SHA `d75dd969d91350593922f5db03755fe41ce6a1bb`（扩展 C1 `0x80/0x85/0x9f` 值/名称/路径与合法非 ASCII 值用例）；本回执单独提交。
+- **结论：PASS（本机 D-P1 修复复测；家服匿名路径停登录验证；实站选档/下载阻塞未测；GitHub Actions 待核），D-P1 关闭。** 此前 be86186 的 FAIL 与 D-P1 记录保留在历史小节，本轮不覆盖。
+
+### D-P1 复测证据
+
+- 原失败样例全部转为拒绝：`validateYouTubeCookieText(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0001ue\n")` 及 `\u001f`、`\u007f`、`\u0080`、`\u0085`、`\u009f` 值、`SI\u0001D`/`SI\u0080D` 名称、`/\u0001`/`/\u009f` 路径均返回 `{ok:false, reason:"format"}`。
+- 适配器对上述全部 10 类合成 0600 文件返回 `{status:"failed",reason:"youtube_cookies_invalid",retryable:false}`，`yt-dlp` 0 调用、暂存空、结果不含源路径/内容；未复制、未传 `--cookies`。
+- 未过度拒绝：合成合法文件（注释、`#HttpOnly_`、BOM/CRLF、空值、可打印 UTF-8 `välue-汉字`、大小写 TRUE/FALSE）仍 `{ok:true}`；制表符分隔/7 字段、域范围、64 KiB 上限、权限/符号链接/无效 UTF-8/坏格式/外来域/过宽域继续按原规则失败。
+- 其余 mihomo 与登录文件独立回归 13/13 全通过（mihomo 固定 1053/7890 无 9090、仅精确 `1` 开启/显式覆盖、DNS A/AAAA 全地址校验、上游仅校验 IP:port 与 Host/SNI、HTTP/HTTPS 不直连、失败不降级、超时/取消/关闭清理、真实子进程探针 200；合成登录文件只读复制/清理/仅 YouTube 传递/失败分类/登录提示/no leak/归档全链路/活动原因码）。
+
+### 回归、发布包与家服状态
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm run verify:quick` / `npm run lint` | 退出 0 |
+| 独立平台新增 mihomo + YouTube 登录文件回归（FFmpeg N-118350-…） | **13/13 通过**（4.76 s） |
+| 全量 `npm test`（FFmpeg N-118350-…） | 342 项：**339 通过 / 0 失败 / 3 Linux R32 跳过**，171.03 s（开发 `archive.test.mjs` 48/48；此前 3 个 D-P1 失败计数清零） |
+| 全量 `npm run test:browser`（FFmpeg N-118350-…） | **61/61 通过 / 0 失败 / 0 跳过**，71.60 s |
+| 测试 SHA `d75dd96` 干净 `pack:release` | 1377 文件，packageSha256 `91bc1beb5983f736dabd0cae28021682ab58438c35a7d204766f5f3119cf3628`，manifestSha256 `2077fd4003dca7d9ff6cb26cb36ca74ae7221058a4506dc107f56a71fd3c0cfa`，revision `d75dd969d91350593922f5db03755fe41ce6a1bb`；`verify:release`（sqlite/vault/R34/R41）通过 |
+| 家服匿名真实应用路径（继承 be86186 结果） | 仍停登录验证：`be86186` 上以真实 `yt-dlp 2026.12.12`/`ffmpeg+ffprobe N-130785-g19653953bc-20261225`/`node v24.23.0`、`JOURNAL_VIDEO_MIHOMO=1`、无登录文件，约 4.1 s 返回 `youtube_login_required`（可重试），无快照/暂存 0/原文保留/无泄漏；`c7e007d` 仅改登录文件控制字符校验、未改 mihomo/代理/工具/网络路径且匿名路径未配置登录文件，不改变该结果，未重复发起实站尝试。真实元数据/选档/容量/完整下载与 256 MiB/2h/10min 实际超限仍待用户专用登录文件后另测，现有限额未改。 |
+
+日志（`C:/Users/Lenovo/AppData/Local/Temp/opencode/`）：`qa-002-duty-retest1.log`、`qa-002-duty-full-api.log`、`qa-002-duty-full-browser.log`、`qa-002-duty-quick.log`、`qa-002-duty-lint.log`、`qa-002-duty-pack.log`、`qa-002-duty-verify-release.log`；家服历史证据保留于 `qa-002-home-evidence-be86186/` 与 `qa-002-be86186-home-anon.log`（私有目录已清理）。
+
+### 清理与下一步
+
+- 家服未新增写入；此前私有目录已删除、无残留进程、`validation/` 仅原有 `code`/`tmp`、`current` 仍 `e925c7a7c77335fe`；未改现网/服务/生产库/网络/SSH/全局配置/工具目录；样例地址未写入仓库。
+- 下一步：交送测方/Codex 复核草稿 PR #21（产品 `c7e007d`、测试 `d75dd96`、本回执）与 GitHub Actions；用户专用 YouTube 登录文件提供后另测真实站点选档/容量/完整下载/超限/断源重启/片尾拖动/原文。保持 Draft，不合并、不部署。
