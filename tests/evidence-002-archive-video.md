@@ -278,3 +278,55 @@
 - **O-P1（非阻断，FFmpeg 版本兼容观察）**：另用本机 FFmpeg `6.1.1-essentials_build-www.gyan.dev` 运行时，旧的封面单帧样例解码 `out_time_us=0`，`validateVideoFile` 在检查帧数前按 `outTimeUs<=0` 判为 `video_incomplete`（预期 `video_cover_only`），`archive-video.qa.test.mjs` 两处精确原因码断言因此不匹配；仍为失败、不发布、清理暂存并允许重试，未误报成功。主轴 FFmpeg `N-118350-ge20ee9f9ae-20250124` 上 `out_time_us=100000`，两项断言及全部 20/20 通过。建议后续兼容旧版 FFmpeg 时把封面判定提前或放宽 `out_time_us`，不阻断本包。
 - **O-P2（非阻断，开发自检时序波动）**：无 FFmpeg 的全量并行 API 首轮运行中，开发自检 `tests/archive.test.mjs:2866` 取消用例失败一次（`cancelTool.invocations.length` 实际 0，预期 1：取消在 20 ms 后触发，而真实代理建立/伪子进程启动在并行负载下尚未完成），父/子合计 2 个失败计数；该文件单独运行 **35/35 通过**，FFmpeg 全量运行也 35/35 通过。QA 独立取消/超时用例用脚本启动 marker 同步后再取消，稳定通过。建议开发将自检改为等待启动信号而非固定 20 ms。
 - **非阻断说明**：QA 旧 `archive-video.qa.test.mjs` 的 FFmpeg 版本文本正则原先仅接受数字开头版本号，本机主轴为 Git 快照构建 `N-118350-…`，本轮将测试放宽为同时接受 `N-<build>-g<hash>`（产品代码未改，功能断言不变）。
+
+## 002-A 第三包补修复测、JS 运行时与家服真实工具链离线验收 · 产品 adae8b7（2026-12-26，PASS（本机受控 + 家服离线；实站未测；GitHub Actions 待核））
+
+### 版本、范围与结论
+
+- 最终产品：`adae8b7c2485b657d0627f87036b94ae5dfd5ce8`（分支 `claude/002-archive`，父 `18d0c50`，其父链 `b3c5890`→`b4f5e8c`→`47ac611`；产品工作树干净）。相对 `47ac611` 仅 4 文件 +384/-20：`archive-platform.mjs`（混合合格未知尺寸 `needsSizeRecheck`、`mergePlatformCandidates`、无可用已知候选时显式超限优先）、`archive-platform-adapter.mjs`（最多补查一次并按 format id 合并、收窄补查失败回退、`--js-runtimes` 参数白名单）、`local.mjs`（注入 `JOURNAL_JS_RUNTIME`）、`tests/archive.test.mjs`；未改 ARCH/CI/权限/依赖锁定/客户端/API/部署；`main@a7dd483`（PR #20）未改写。
+- QA：沿用 `qa/002-archive`，已将 `b3c5890` 与 `adae8b7` 合并纳入（merge `c3a52f8`、`e689b75`，保留全部既有 QA 历史与回执，不改写历史）；**测试 SHA** `626b0efcd1bb6ade374743494df727296f7860aa`；本回执单独提交后更新同一草稿 PR #21（不新开 PR、不转 ready、不合并）。
+- **结论：PASS（本机受控回归 + 家服真实工具链离线验收；实站未测；GitHub Actions 待核），未发现阻断缺陷。** 按最新指令停止所有实站尝试，未修改网络/现网/生产库，未使用私有凭据/Cookie/用户配置，未部署。
+
+### 最新差异独立回归（本机，测试 SHA 626b0ef，FFmpeg N-118350-ge20ee9f9ae-20250124）
+
+- **R81 补查范围与合并（`R81 补查范围独立边界…`）**：混合已知 360 + 合格未知 720 返回 `needsSizeRecheck:true` 且仍选已知 360；全已知为 `false`；缺任一维或 0 尺寸按未知触发；仅未知返回 `size_unknown`；VP9/AV1/WebM/DRM/封面/故事板/MP3 音轨/非 AAC 音轨/超字节/未知音频等不适用格式不触发补查；无可用已知候选时显式 `too_large` 优先于 `size_unknown`；`mergePlatformCandidates` 不改输入、按 id 合并、右侧已知尺寸/大小优先、右侧 null/未知不覆盖左侧已知值、部分补查保留左侧候选、追加新 id、丢弃非法 id、标题/时长/live/playlist 合并与空输入回退，合并后选 720 且部分仍未知时选已知 360 并保留补查标记。
+- **R81 补查适配器（`R81 补查独立回归（真实子进程+真实代理）…`）**：真实 Node 子进程受控 yt-dlp + 真实本地受限代理：混合 360+未知 720 一次补查合并到 720（部分元数据只含 720/音频仍保留 360）→ `-f v720+a128` 且暂存只留 `platform.mp4`；两次仍未知选 360（仅补查一次）；全已知不补查；不适用未知格式不补查；可恢复失败 `platform_failed`、`platform_timeout`（元数据挂起，子进程终止）、`dns_failed` 只在旧已知有效时回退 360；无已知候选补查失败如实 `platform_failed` 不下载；补查得到播放列表/直播/超时长/超字节/盘限（`storage_full`）/DRM 或非 AAC 不可用均停止下载、如实失败并清理暂存；真实代理在补查元数据时拒绝私网 CONNECT（日志 403）→ `blocked_address` 不回退；补查阶段取消 → `aborted`、不下载、清暂存。
+- **R81/R72/R78 补查归档全链路（`R81/R72/R78 补查回归经归档全链路…`）**：真实适配器经归档发布：混合 360+未知 720 补查为 720 后真实归档保存（1280×720、hasAudio、视频字节与清单一致、参数无 `list`、暂存空）；补查为直播 → `platform_live_unsupported` 不下载不发布旧副本保留；补查经真实受限代理访问私网被阻断 → `blocked_address` 不回退旧格式不发布，旧副本保持可读。
+- **JS 运行时参数（`R81 JS 运行时参数独立回归…`）**：默认无 `--js-runtimes`；`JOURNAL_JS_RUNTIME` 环境默认生效、显式参数覆盖环境、空显式覆盖环境；裸名称 `node`/`deno`/`bun`/`quickjs` 原样；显式 `node:|deno:|bun:|quickjs:<绝对路径>` 原样保留；裸绝对路径（Unix `/...` 与 Windows `C:\...`/`C:/...`）规范为 `node:<路径>`；首尾空白裁剪；`--config-locations=...`、`-e`、`./node`、`../...`、`node:./...`、`node:../...`、相对盘符、未知名称、空路径、含空格/换行的值、注入样式全部忽略且原始值不泄漏到参数；metadata 与 download 两次调用均验证；`local.mjs` 源码确认传递 `JOURNAL_JS_RUNTIME`。
+
+### 家服隔离离线验收（真实 yt-dlp / FFmpeg / ffprobe / Node 工具链）
+
+- **环境**：`home-server`（Debian 13，`Linux 6.12.117+deb13-amd64` x86_64，用户 `lxy`）。真实工具：`~/.local/share/shiji/tools/yt-dlp/2026.12.12/yt-dlp`（`2026.12.12`，`--help` 确认支持 `--js-runtimes RUNTIME[:PATH]`）；`~/.local/share/shiji/tools/ffmpeg/autobuild-2026-12-25-19-54/bin/{ffmpeg,ffprobe}`（`N-130785-g19653953bc-20261225`）；`~/.local/share/shiji/runtime/bin/node`（`v24.23.0`）。
+- **隔离目录与清理**：仅在 `~/.local/share/shiji/tools/validation/` 下新建私有临时目录 `qa-platform-20261226-56f11ab1`（`0700`）；所有样片、HTTP 源、下载、解包应用、隔离 Vault、日志均在其中。验收后已停止全部本地服务/源，`rm -rf` 该目录并确认不存在；`validation/` 仅保留原有 `code`、`tmp`；`current` 仍指向 `e925c7a7c77335fe`，未改现网/服务/生产库/网络/全局配置。
+- **应用构建包**：从干净测试 SHA `626b0ef` 本机 `pack:release`（`files=1377`，`packageSha256=f354c29f633143f8a34c6772d8823268d650d8b5b3d4ba967f7f9c19851b8b39`，`manifestSha256=3fbbcc2a1f87a5d006773a789114cb1d4ee4752bf4b1fd56c8515380e409840a`，`revision=626b0efcd1bb6ade374743494df727296f7860aa`）并 `verify:release` 通过（`sqlite=ok`、`vault=ok`、`playwright=R34 ok, R41 ok`）；解包到私有临时目录，用家服 `runtime/bin/node` 运行。
+- **合成长视频**：用家服 FFmpeg 在私有目录生成 `1280×720`、H.264、1 fps、1740 帧 + AAC 44.1kHz 单声道，时长 `1740.000 s`（29 分钟）、大小 `33,376,603` 字节（约 31.8 MiB）、码率约 153 kbps，SHA-256 `cee8cab77ca49cd8535e2fa3536edb2631af36d2411219bb3e44f7d3e6c73c01`；符合产品 256 MiB / 2 h 上限，生成耗时约 52 s。
+- **真实 yt-dlp 独立取得**：仅启动绑定 `127.0.0.1` 的临时回环 HTTP 源（服务该已知文件）；真实 `yt-dlp 2026.12.12` 以 `--ignore-config --no-playlist --no-progress --no-cache-dir --no-mtime --js-runtimes node:<家服 node 绝对路径>` 运行，`HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`TMPDIR` 均指向私有空目录（未读取用户配置/Cookie，未改代理策略）。`--dump-single-json --skip-download` 退出 0（generic 直链，`format_id=mp4`、`vcodec` 与尺寸/大小为空）；下载退出 0（约 3 s），产物 `33,376,603` 字节且 SHA-256 与源逐字节一致。下载完成后停止回环源（确认进程不存在）。
+- **产品校验与发布（受控暂存 + 真实 FFmpeg）**：以解包交付包的 `openVault`/`openArchive` 在隔离 Vault 建消息（YouTube 规范作品链接，附言与 `list` 参数保留在原文但清单不泄漏），受控暂存适配器仅将真实 yt-dlp 取得的文件复制到任务暂存；产品默认真实 `validateVideoFile`（家服 FFmpeg）校验并发布：`kind=video`、`size=33,376,603`、`durationMs=1,740,000`、`width=1280`、`height=720`、`hasAudio=true`、`videoCodec=h264`、`audioCodec=aac`、SHA-256 与源一致；从派发到保存约 8.7 s（校验约 6.3 s，远低于 10 分钟任务超时），暂存空、快照 1 个。**明确区分**：此步骤为「受控暂存适配器 + 真实 yt-dlp 成片 + 真实 FFmpeg 产品校验/归档」；真实 `yt-dlp` 未经过产品强制受限代理访问回环源（产品策略按设计阻止回环/私网且未改动），真实平台站点未尝试。
+- **真实 `local.mjs` 应用重启与断源播放**：用家服 `runtime/bin/node` 启动解包交付包的 `local.mjs`（`PORT=0`，`JOURNAL_VAULT` 指向隔离 Vault，`JOURNAL_FFMPEG`/`JOURNAL_YTDLP` 为家服真实工具，`JOURNAL_JS_RUNTIME` 为家服 node，`HOME`/XDG/TMP 隔离），回环源已停止：
+  1. 应用运行 1（原隔离 Vault）：12/12 检查通过——首页 200；搜索附言定位原消息且原文/链接保留；活动为已保存视频且元数据 1280×720/h264/aac/29min；快照元数据 SHA-256/大小一致；全量 GET 200、`video/mp4`、`accept-ranges=bytes`、字节与源逐字节一致；HEAD 无响应体；头段 Range 206 一致；**尾部 4 MiB Range 206 与源尾部逐字节一致**；越界 Range 416。对应用返回的完整副本用家服真实 FFmpeg 解码：10 s 与 1735 s（靠近尾部）各解码出 `2,764,800` 字节 RGB 帧（1280×720×3），两帧 SHA-256 不同（画面随时间变化）；1735 s 起 3 秒音轨解码出 `96,000` 字节 PCM（非空）；ffprobe 确认 h264 1280×720、aac、时长 1740 s。
+  2. 停止后重启应用运行 2（同一隔离 Vault）：12/12 检查再次通过，全量字节/尾部 Range/元数据一致，证明重启后断源播放仍可用。
+  3. 复制隔离 Vault 为备份后启动应用运行 3（仅备份目录）：12/12 检查通过，证明隔离恢复副本可播放。
+  - 三次运行服务日志仅 `Journal ready at http://127.0.0.1:<port>`，stderr 为空，无任务错误；退出后进程均不存在；原 Vault `staging` 条目 0、快照 1 个。
+- **家服结果小结**：真实 yt-dlp 2026.12.12 在本机离线回环源独立取得已知长视频成功且字节一致；真实 FFmpeg/ffprobe 产品校验接受 29 分钟 720p/1fps H.264+AAC 成片（音轨/时长/尺寸/摘要正确）；解包应用 `local.mjs` 断源、重启、备份恢复下均能搜索定位、完整/头尾 Range 播放并解码靠近尾部画面与音频。**缺口**：真实平台站点与真实平台多格式元数据/选档未测（最新指令停止实站；回环 generic 元数据无 vcodec/尺寸/大小，不构成平台选档证据）；真实 yt-dlp 经产品受限代理下载未测（策略阻止回环且未改）；未在真机浏览器/手机播放（家服无浏览器；以 HTTP Range + 真实 FFmpeg 解码分段验收）；30 分钟长下载未触发 10 分钟超时限制（校验 6.3 s）；受控模拟平台覆盖见前两轮与本次补查回归。
+
+### 本机执行结果（测试 SHA 626b0ef 干净工作树）
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm run verify:quick` / `npm run lint` | 退出 0 |
+| 独立 `tests/platform.qa.test.mjs`（FFmpeg N-118350-…） | **28/28 通过**（含补查 6 项与 JS 运行时回归） |
+| 独立 `tests/platform.qa.test.mjs`（无 FFmpeg） | **26/26 通过**，20.47 s，0 跳过 |
+| 无 FFmpeg 定向（`archive.qa` + `archive-video.qa` + `quality.qa` + 开发 `archive.test`） | **103/103 通过**（28+17+20+38），61.42 s |
+| 全量 `npm test`（FFmpeg N-118350-…） | 319 项：**316 通过 / 0 失败 / 3 Linux R32 跳过**，204.22 s |
+| 全量 `npm run test:browser`（FFmpeg N-118350-…） | **61/61 通过 / 0 失败 / 0 跳过**，84.20 s（首轮 60/61 为既有 `archive.qa.browser.cjs:635` 8 s waitFor 瞬态；单文件 8/8 通过后完整复跑通过，记 O-P3） |
+| 测试 SHA `626b0ef` 干净 `pack:release` | 1377 文件，packageSha256 `f354c29f633143f8a34c6772d8823268d650d8b5b3d4ba967f7f9c19851b8b39`，manifestSha256 `3fbbcc2a1f87a5d006773a789114cb1d4ee4752bf4b1fd56c8515380e409840a`，revision `626b0ef`；`verify:release` 通过 |
+| 家服隔离离线验收 | 上述全部通过；私有临时目录已清理，现网/生产库未改 |
+
+日志（`C:/Users/Lenovo/AppData/Local/Temp/opencode/`）：`qa-002-platform-jsruntime1.log`、`qa-002-platform-recheck2.log`、`qa-002-platform-recheck-noffmpeg.log`、`qa-002-platform-recheck-dev.log`、`qa-002-platform-final-full-api.log`、`qa-002-platform-final-full-browser.log`、`qa-002-platform-final-full-browser2.log`、`qa-002-platform-final-archive-browser.log`、`qa-002-platform-final-noffmpeg.log`、`qa-002-platform-final-noffmpeg-targeted.log`、`qa-002-platform-final-quick.log`、`qa-002-platform-final-lint.log`、`qa-002-platform-final-pack.log`、`qa-002-platform-final-verify-release.log`、`qa-home-offline-run1.log`、`qa-002-home-evidence/`（seed-result、verify-1/2/3、ytdlp-metadata、ytdlp-download、脚本副本）。
+
+### 观察与非阻断项
+
+- **O-P1（保留）**：FFmpeg 6.1.1 对单帧封面样例报 `out_time_us=0` 导致 `video_incomplete` 而非 `video_cover_only`（仍失败、不发布）；主轴 FFmpeg 上精确原因码通过。
+- **O-P2（保留）**：开发自检取消用例固定 20 ms 时序波动；QA 取消/超时用例使用启动 marker 同步。
+- **O-P3（本轮瞬态）**：本机并行全量运行出现两次既有非平台用例瞬态：`isolation.test.mjs:320` 一次 `fetch failed`（单文件 13/13 通过；后续全量 316 通过）；`archive.qa.browser.cjs:635` 一次 8 s `waitFor` 超时（单文件 8/8 与完整浏览器 61/61 通过）。均与本次平台补查/JS 运行时改动无直接关系，记非阻断环境时序观察。
+- **实站未测**：按最新指令停止所有实站尝试；授权实站目标不写入仓库，未访问真实站点/平台、未运行真实平台提取；真实 yt-dlp 工具链只在回环临时源离线验证（见上），不计实站通过。
