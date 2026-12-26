@@ -454,3 +454,41 @@
 - 家服：应用进程已停止，无残留；私有临时目录 `qa-platform-fff4bd3-56f11ab1` 已删除；`validation/` 仅剩原有 `code`/`tmp`；`current` 仍 `e925c7a7c77335fe`；未改现网/服务/生产库/网络/SSH/全局/工具/用户登录文件（仅应用只读复制使用，不改源文件）；未访问 9090，未绕过站点验证或反爬，未重复重试下载；样片地址未写入仓库/回执。
 - 未测/阻塞：实际成片下载/大小/音轨、断源重启读取、片尾拖动、原文回放均因 `too_large` 未验；真实选档后续下载未完成；家服无浏览器/真机播放。
 - 下一步：由 Codex/用户决定是否按有界建议调整平台字节上限/合并临时预算（当前保留现有限额）；新 SHA 后 QA 再按同隔离路径复验完整下载与播放；保持 Draft PR #21，不合并、不上线。
+
+## 002-A 第三包 9715979 独立复验（2 GiB/图片 20-80 MiB/平台峰值/128 MiB 元数据投影）· 2026-12-26（PASS：本机 + 家服实站；GitHub Actions/真机待核）
+
+### 版本、范围与结论
+
+- 产品：`9715979d8ee59e37d2d5b0851f02b28deeb6b161`（分支 `claude/002-archive`，父 `fff4bd35793b4234dbbdcddddf2c7898db698c1f`，工作树干净）。相对父仅 14 文件 +698/-129：`archive-platform-adapter.mjs`（元数据改为 `--print` 仅输出必要 INFO/FORMATS/PLAYLIST 投影字段、128 MiB 独立上限、增量严格 UTF-8、分轨/临时峰值核算与 4 GiB 峰值/2 GiB 分轨/2 GiB 成片分类）、`archive-fetch.mjs`（2 GiB 视频、32 GiB 配额、2 GiB 留空、20/80 MiB 图片、60 min 任务/20 min 校验/30 s 探测）、`archive.mjs`（平台预算字段/2 GiB 终检、新限制传递）、`archive-platform.mjs`（投影字段长度边界/DRM）、`archive-store.mjs`（20 MiB 快照图读取）、`api.mjs`/`images.mjs`/`local.mjs`/`client/app.js`（图片 20/80 MiB 与 512 KiB 编码开销、SQL/归档读回；`vault.mjs` 未改动，经共享 `MAX_IMAGE_SIZE` 统一 20 MiB）、`archive-video.mjs`、`README.md`/`docs/`、`tests/archive.test.mjs`；未新增 ARCH/依赖/CI/权限/发布清单，未改现网/网络/SSH/全局/登录文件/生产库；样片地址未入库。
+- QA：沿用 `qa/002-archive` 合并 `9715979`（merge `11b876b4b148a4ef19847008c0dd4719bfe33a7b`，保留历史）；新增独立测试并更新因新需求失效的旧断言后，测试 SHA `e0be5e1cd9ccd4a09f30d50d49cec9d0d7a371f0`；本回执单独提交。QA 未改产品代码。
+- **结论：PASS（本机 + 家服隔离应用指定授权长视频实站；未发现阻断缺陷）**。上轮 256 MiB 平台预算失败已关闭：新版 2 GiB 成片/分轨、4 GiB 合并峰值下，家服真实路径提交 201、约 179.6 s 保存成功，成片 1280×720 H.264+AAC、28.2 分钟、**129,247,352 B（约 123.3 MiB）**；断源式本地副本读取（重启同一隔离 Vault）全量/HEAD/首尾 Range/416 与完整解码、片尾帧与 3 s 音轨均通过。
+
+### 本机独立检查与回归（测试 SHA e0be5e1 干净工作树）
+
+- `npm ci`、`npm --prefix tests ci`、`npm run verify:quick`、`npm run lint` 均退出 0。
+- 新增 `tests/limits.qa.test.mjs`（4 项）**4/4 通过**（2.51 s）；独立 `tests/platform.qa.test.mjs` **50/50 通过**（30.65 s；新增“平台元数据投影与 128 MiB”和“视频 2 GiB/分轨 2 GiB/峰值 4 GiB/磁盘预算”两项独立回归）；`tests/supplement.test.mjs` 4/4、`tests/supplement.browser.cjs` 4/4、`tests/archive-video.qa.test.mjs` 20/20、`tests/archive.qa.test.mjs` 28/28 单独复跑通过。
+- 全量 API **358 项：355 通过 / 0 失败 / 3 Linux R32 跳过**（186.81 s；含开发 `archive.test.mjs` 51/51）。
+- 全量浏览器 **61/61 通过 / 0 失败 / 0 跳过**（83.06 s；墙钟 84.48 s）。
+- 测试 SHA `e0be5e1` 干净 `pack:release`：1377 文件，packageSha256 `7d4daa8a5cdab2a52efcef15e084c1d344bd6fa008b0c5c5db4bfc537257a805`，manifestSha256 `a8b8bfe60b176fbad8d4efd5bfc8983b88f1bae28132faf09dadb060a8ef2022`，revision `e0be5e1cd9ccd4a09f30d50d49cec9d0d7a371f0`；`verify:release`（sqlite/vault/R34/R41）通过。
+
+### 新增/更新的独立验收覆盖
+
+- **视频默认值与边界**：`ARCHIVE_LIMITS` 为 2 GiB 最终/分轨、4 GiB 合并峰值、32 GiB 归档配额、2 GiB 保留空间、2 h 时长、60 min 任务、20 min 校验、30 s 探测；`videoStorageBudget` 精确 2 GiB 通过、2 GiB+1/配额或余量不足拒绝；纯函数与边界选档 7200 s/2 GiB 含边界通过、+1 ms/+1 B 拒绝；直链 `Content-Length` 2 GiB+1 拒绝 `too_large`；归档最终产物超 2 GiB（小阈值注入）失败不发布且暂存清空；归档向适配器传入 `byteLimit/trackLimit/peakLimit` 与硬限制字段。
+- **平台临时峰值**：`classifyPlatformWorkFiles` 正确区分 `media.mp4`/`media.temp.mp4` 成片输出与分轨/临时文件，`measurePlatformWork` 不计 `cookies` 目录；2 GiB 分轨+2 GiB 临时合并峰值恰 4 GiB 通过、+1 拒绝；真实子进程注入小文件验证合并期分轨+临时输出峰值不被重复计为成片：峰值内成功、分轨/峰值超存储余量 `storage_full` 可重试、超硬限制 `too_large` 不可重试，均终止子进程并清暂存。
+- **平台元数据投影**：真实子进程参数仅含 `--print` 的 `playlist:PLAYLIST`/`video:INFO`/`video:FORMATS` 三模板，无 `--dump-single-json`，模板仅列必要字段（无 description/thumbnail/url/http_headers）；5 MiB 长 UTF-8 标题投影元数据（>旧 4 MiB）在 128 MiB 默认上限下成功选档，长字段与签名/请求头不进入结果；纯函数与分块子进程覆盖投影标签解析、CRLF/空行、严格字节边界与跨块 UTF-8、+1 字节立即终止并报 `platform_metadata_too_large`（不可重试、无下载、清暂存）、上限 0 回退默认、非法/尾部坏 UTF-8 与非法 JSON 仍 `platform_invalid_metadata` 且不泄露，重复 INFO/FORMATS 与 PLAYLIST 报 `platform_unsupported_target`，直播 `is_upcoming`/DRM（投影标志与工具 stderr）报预期失败；下载 stdout 100 KiB 不终止、stderr 200 KiB 有界且登录分类保持。
+- **真实 yt-dlp 离线投影核对**：在家服临时私有目录用同版本 `yt-dlp 2026.12.12` 对合成 `--load-info-json`（无网络、无登录文件、无真实 URL）执行与产品相同的三模板，退出 0、stdout 498 字节、真实制表符 `INFO\t`+`FORMATS\t`、无 PLAYLIST 行，字段仅投影字段；随后清理临时目录。
+- **图片 20/80 MiB**：`MAX_IMAGE_SIZE=20 MiB`、`MAX_TOTAL_IMAGE_SIZE=80 MiB`、`MAX_IMAGE_REQUEST_OVERHEAD=512 KiB`、消息 6 张；纯函数含边界/+1/数量/空值；API 纯文字请求 20 MiB+1 拒绝及含图上限请求 80 MiB+512 KiB+1 拒绝；真实 SQLite 本机服务上传 20 MiB 图片成功并逐字节读回、20 MiB+1 返回 413 `/20 MiB/`、4×20 MiB=80 MiB 成功且 4 张读回字节/长度一致；Vault 直接保存/读回 20 MiB 图片字节一致；正文配图 20 MiB 归档抓取、快照保存与 `/api/archives/{id}/images/0` 读回字节一致（旧 8 MiB 读回限制关闭）；浏览器界面 20 MiB 含边界可添加/移除、20 MiB+1 提示 `/20 MB/`、4×20 MiB+1 提示 `/80 MB/`，拒绝后草稿原文保留。
+- **旧断言按新需求更新**：`archive-video.qa.test.mjs`/`archive.qa.test.mjs` 更新图片、视频、超时与磁盘预留默认常量（64 MiB→2 GiB 等），`supplement.test.mjs`/`supplement.browser.cjs` 更新单张/合计为 20/80 MiB；均为需求变化后的断言同步，未削弱安全与失败清理断言；`tests/package.json` 将 `limits.qa.test.mjs` 接入 `test:api`。
+
+### 家服隔离应用实站验收（真实工具链 + 专用登录文件只读注入）
+
+- 环境：`home-server` Debian 13 x86_64，真实 `yt-dlp 2026.12.12`、`ffmpeg/ffprobe N-130785-g19653953bc-20261225`、`runtime/bin/node v24.23.0`；测试 SHA `e0be5e1` 干净交付包（1377 文件、package/manifest 摘要见上）；全新私有临时 Vault 与私有临时目录；仅应用启动时注入 `JOURNAL_YOUTUBE_COOKIES`（QA 未手工查看/打印/下载/复制/修改专用登录文件，仅产品按已审核逻辑只读复制使用）、`JOURNAL_VIDEO_MIHOMO=1` 与工具路径；未访问 9090、未绕过站点验证/反爬、未改现网/服务/生产库/网络/SSH/全局/工具/登录文件；样片地址不写入仓库/回执。
+- **应用路径结果**：HTTP 提交指定授权长视频回执 201；后台真实路径约 **179,619 ms** 后 `status=saved`、`kind=video`，生成 1 个快照；成片 **129,247,352 B（约 123.3 MiB）**、`durationMs=1,692,550`（28.2 min；ffprobe 容器时长 1692.548934 s）、**1280×720**、`h264` 视频 + `aac` 音轨（44,100 Hz 双声道）、`hasAudio=true`、文件 SHA-256 `67a38043112ad17bce45283c504809ebf2ce8ef8beeae4829e9254ffa5a9a02e`；原文、附言与链接保留（`storedTextMatches=true`、`storedTextHasLink=true`，长度 40）；上轮元数据诊断的候选/最接近 720p 选择（`136+140-0`、1280×720、估算约 122.9 MiB）与实际 720p 成片一致，新投影元数据下登录与选档/下载/合并/校验全部通过。
+- **本地副本读取与重启**：同一隔离 Vault 首次运行与停止重启后，各执行 10 项核对全部通过（10/10）：搜索定位原消息、原文/原链接保留、活动仍为已保存视频、快照 ID 未变、元数据接口 200、完整 GET 200 字节数与 SHA-256 一致、HEAD 200 无体且 content-length 一致、首段 Range 206（65,536 B）、末段 4 MiB Range 206（4,194,304 B，SHA-256 `98eac05d57851dc07ea412eea0e44caa695a5dd898c51e1199860fdfbe241fdd`）、越界 Range 416；重启前后同一快照 SHA/大小一致（`restart_same_sha=true`）。
+- **真实解码验证**：ffprobe 确认为 H.264 1280×720 + AAC 44.1k 双声道；ffmpeg 解码 1 s 与片尾 1687.55 s 帧各 2,764,800 B，SHA-256 不同（起始 `bf73fd43…`、尾部 `a05b927f…`）；片尾 3 s 音轨 PCM 96,000 B 非空（SHA-256 `cf2c8f10…`）。
+- **清理与资源**：应用进程均停止（死进程确认），私有临时目录已删除；`validation/` 仅剩原有 `code`/`tmp`；`current` 仍 `e925c7a7c77335fe`；暂存 0、快照 1，服务两次运行日志均仅 ready、stderr 0 行、无登录文件路径泄漏。单次实站尝试，无重复下载/重试。
+
+### 未测/下一步
+
+- 家服无浏览器/手机真机播放，未操作手机外放/真实触摸拖动（本机 Edge 61/61 与真实 local.mjs HTTP/Range/FFmpeg 解码已覆盖）；GitHub Actions 实际运行待核；未部署、未合并、不上线。
+- 下一步：交 Codex 复核并运行/核验 PR #21 草稿与 CI；保持 Draft，不合并、不部署。日志（`C:/Users/Lenovo/AppData/Local/Temp/opencode/`，均为脱敏输出）：`qa-002-9715979-platform-target3.log`、`qa-002-9715979-limits-target.log`、`qa-002-9715979-full-api2.log`、`qa-002-9715979-full-browser2.log`、`qa-002-9715979-pack.log`、`qa-002-9715979-verify-release.log`、`qa-002-9715979-live-run.log`、`qa-002-home-evidence-9715979/`（live-result.json、verify-1.json、verify-2.json）。
