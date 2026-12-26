@@ -22,7 +22,8 @@ import {
 import { createRestrictedProxy } from "../archive-network-proxy.mjs";
 import { createPlatformAdapter } from "../archive-platform-adapter.mjs";
 import {
-  normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat, PLATFORM_TARGET_SHORT_SIDE
+  mergePlatformCandidates, normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat,
+  PLATFORM_TARGET_SHORT_SIDE
 } from "../archive-platform.mjs";
 import { openArchive } from "../archive.mjs";
 import { VideoValidationError } from "../archive-video.mjs";
@@ -838,12 +839,19 @@ async function main() {
       setInterval(() => {}, 1000);
       return;
     }
+    const metaExtra = {};
+    if (spec.proxyProbe) {
+      const proxyIndex = args.indexOf("--proxy");
+      const proxyUrl = args[proxyIndex + 1];
+      metaExtra.proxyStatuses = [];
+      for (const authority of spec.proxyProbe) metaExtra.proxyStatuses.push(await probe(proxyUrl, authority));
+    }
     if (spec.exitCode) {
       if (spec.stderr) process.stderr.write(spec.stderr);
-      append({ ...base, exitCode: spec.exitCode });
+      append({ ...base, ...metaExtra, exitCode: spec.exitCode });
       process.exit(spec.exitCode);
     }
-    append({ ...base });
+    append({ ...base, ...metaExtra });
     process.stdout.write(typeof spec.raw === "string" ? spec.raw : JSON.stringify(spec.data));
     process.exit(0);
   }
@@ -2206,6 +2214,489 @@ test("R80/R56 第三包范围：运行时清单与依赖未越界，真实 local
     assert.deepEqual(staging, []);
   } finally {
     await stopService(child, "platform.qa.test local.mjs").catch(() => {});
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-26 补修：混合合格未知尺寸补查与收窄回退（b4f5e8c / b3c5890）
+// ---------------------------------------------------------------------------
+test("R81 补查范围独立边界：混合合格未知尺寸标记、不适用格式不触发、显式超限优先与候选合并", () => {
+  const audio = (over = {}) => ({
+    format_id: "a128", ext: "m4a", vcodec: "none", acodec: "mp4a.40.2", filesize: 500, protocol: "https", ...over
+  });
+  const known360 = (over = {}) => rawFormat("v360", 640, 360, { filesize: 5000, ...over });
+  const unknown720 = (over = {}) => rawFormat("v720", null, null, { filesize: 7000, ...over });
+
+  const allKnown = selectFrom({
+    formats: [known360(), rawFormat("v720", 1280, 720, { filesize: 7000 }), audio()]
+  });
+  assert.equal(allKnown.ok, true);
+  assert.equal(allKnown.videoFormatId, "v720");
+  assert.equal(allKnown.needsSizeRecheck, false);
+
+  const mixed360 = selectFrom({ formats: [known360(), unknown720(), audio()] });
+  assert.equal(mixed360.ok, true);
+  assert.equal(mixed360.videoFormatId, "v360");
+  assert.equal(mixed360.shortSide, 360);
+  assert.equal(mixed360.formatSelector, "v360+a128");
+  assert.equal(mixed360.needsSizeRecheck, true, "合格未知尺寸候选与已知候选并存必须标记补查");
+
+  const mixedKnown720 = selectFrom({
+    formats: [rawFormat("v720", 1280, 720, { filesize: 7000 }), unknown720({ format_id: "v360" }), audio()]
+  });
+  assert.equal(mixedKnown720.ok, true);
+  assert.equal(mixedKnown720.videoFormatId, "v720");
+  assert.equal(mixedKnown720.needsSizeRecheck, true);
+  assert.equal(mixedKnown720.formatSelector, "v720+a128");
+
+  for (const formats of [
+    [known360(), rawFormat("v720", 1280, null, { filesize: 7000 }), audio()],
+    [known360(), rawFormat("v720", 0, 720, { filesize: 7000 }), audio()],
+    [known360(), rawFormat("v720", null, 720, { filesize: 7000 }), audio()]
+  ]) {
+    const partial = selectFrom({ formats });
+    assert.equal(partial.ok, true);
+    assert.equal(partial.videoFormatId, "v360");
+    assert.equal(partial.needsSizeRecheck, true, "缺少任一维尺寸或 0 尺寸均视为未知");
+  }
+
+  const unknownOnly = selectFrom({
+    formats: [unknown720(), audio(), { format_id: "cover", ext: "jpg", vcodec: "mjpeg", acodec: "none", filesize: 10 }]
+  });
+  assert.equal(unknownOnly.ok, false);
+  assert.equal(unknownOnly.code, "size_unknown");
+
+  const inapplicable = selectFrom({
+    formats: [
+      known360(),
+      unknown720({ format_id: "unk_vp9", vcodec: "vp9" }),
+      unknown720({ format_id: "unk_av1", vcodec: "av01.0.05M.08" }),
+      unknown720({ format_id: "unk_webm", ext: "webm" }),
+      unknown720({ format_id: "unk_drm", has_drm: true }),
+      unknown720({ format_id: "unk_thumb", ext: "jpg", vcodec: "mjpeg" }),
+      unknown720({ format_id: "unk_story", ext: "mhtml", format_note: "storyboard", protocol: "mhtml" }),
+      unknown720({ format_id: "unk_mp3", acodec: "mp3" }),
+      { format_id: "unk_opus", ext: "m4a", vcodec: "none", acodec: "opus", filesize: 100 },
+      unknown720({ format_id: "unk_big", filesize: 9 * 1024 * 1024 }),
+      audio()
+    ]
+  });
+  assert.equal(inapplicable.ok, true);
+  assert.equal(inapplicable.videoFormatId, "v360");
+  assert.equal(inapplicable.formatSelector, "v360+a128");
+  assert.equal(inapplicable.needsSizeRecheck, false, "不适用/超限/非音视频未知候选不得触发补查");
+
+  assert.equal(selectFrom({
+    formats: [
+      unknown720({ format_id: "u1", ext: "jpg", vcodec: "mjpeg" }),
+      unknown720({ format_id: "u2", vcodec: "vp9" }),
+      unknown720({ format_id: "u3", has_drm: true })
+    ]
+  }).code, "no_video_format");
+  assert.equal(selectFrom({
+    formats: [
+      known360(),
+      unknown720({ format_id: "unk_opus_v", acodec: "none" }),
+      audio({ format_id: "a_opus", acodec: "opus" })
+    ]
+  }).code, "audio_unavailable");
+
+  // 无可用已知候选时显式超限优先于未知尺寸
+  assert.equal(selectFrom({
+    formats: [known360({ filesize: 9000 }), unknown720({ filesize: 1000 }), audio()]
+  }, { byteLimit: 5000 }).code, "too_large");
+  assert.equal(selectFrom({
+    formats: [known360({ filesize: 9000 }), unknown720({ filesize: 5500 }), audio({ filesize: 500 })]
+  }, { byteLimit: 6000 }).code, "too_large");
+
+  // 候选合并：按 format id 合并，右值已知尺寸/大小优先，未知/null 不覆盖左值已知值，保留左侧部分候选
+  const left = normalizePlatformCandidates({
+    title: "左标题", duration: 10, is_live: false,
+    formats: [rawFormat("v360", 640, 360, { filesize: 5000 }), rawFormat("v720", null, null, { filesize: 7000 }), audio()]
+  });
+  const right = normalizePlatformCandidates({
+    title: "右标题", duration: 12, is_live: false,
+    formats: [
+      rawFormat("v720", 1280, 720, { filesize: 8000 }),
+      audio(),
+      rawFormat("v1080", 1920, 1080, { filesize: 20000 }),
+      { format_id: "bad id", ext: "mp4", vcodec: "avc1", width: 1, height: 1 }
+    ]
+  });
+  const leftCopy = JSON.parse(JSON.stringify(left));
+  const rightCopy = JSON.parse(JSON.stringify(right));
+  const merged = mergePlatformCandidates(left, right);
+  assert.deepEqual(left, leftCopy, "合并不得修改左侧输入");
+  assert.deepEqual(right, rightCopy, "合并不得修改右侧输入");
+  assert.equal(merged.title, "右标题");
+  assert.equal(merged.durationMs, 12000);
+  assert.equal(merged.isPlaylist, false);
+  assert.equal(merged.isLive, false);
+  assert.deepEqual(merged.formats.map(item => item.formatId), ["v360", "v720", "a128", "v1080"]);
+  assert.equal(merged.formats.find(item => item.formatId === "v720").width, 1280);
+  assert.equal(merged.formats.find(item => item.formatId === "v720").height, 720);
+  assert.equal(merged.formats.find(item => item.formatId === "v720").bytes, 8000);
+  assert.equal(merged.formats.find(item => item.formatId === "v360").width, 640);
+  assert.equal(merged.formats.find(item => item.formatId === "v360").bytes, 5000);
+  assert.equal(merged.formats.find(item => item.formatId === "a128").bytes, 500);
+  const mergedSelection = selectPlatformFormat({
+    formats: merged.formats, durationMs: merged.durationMs,
+    maxDurationMs: 3600000, byteLimit: 8 * 1024 * 1024
+  });
+  assert.equal(mergedSelection.ok, true);
+  assert.equal(mergedSelection.videoFormatId, "v720");
+  assert.equal(mergedSelection.formatSelector, "v720+a128");
+
+  // 右侧部分缺失/仍未知：保留左侧已知候选；右侧未知/null 不抹掉左侧已知尺寸/大小
+  const partial = mergePlatformCandidates(left, normalizePlatformCandidates({
+    title: "部分补查", duration: 11, formats: [rawFormat("v720", null, null, { filesize: null })]
+  }));
+  assert.equal(partial.formats.some(item => item.formatId === "v360"), true);
+  assert.equal(partial.formats.find(item => item.formatId === "v720").width, null);
+  assert.equal(partial.formats.find(item => item.formatId === "v720").bytes, 7000);
+  const partialSelection = selectPlatformFormat({
+    formats: partial.formats, durationMs: partial.durationMs, maxDurationMs: 3600000, byteLimit: 8 * 1024 * 1024
+  });
+  assert.equal(partialSelection.ok, true);
+  assert.equal(partialSelection.videoFormatId, "v360");
+  assert.equal(partialSelection.needsSizeRecheck, true);
+
+  const knownLeft = normalizePlatformCandidates({
+    title: "L", duration: 5, is_live: false,
+    formats: [rawFormat("v720", 1280, 720, { filesize: 8000 })]
+  });
+  const unknownRight = mergePlatformCandidates(knownLeft, normalizePlatformCandidates({
+    title: "", duration: null, is_live: true,
+    formats: [rawFormat("v720", null, null, { ext: "webm", filesize: null })]
+  }));
+  const preserved = unknownRight.formats.find(item => item.formatId === "v720");
+  assert.equal(preserved.width, 1280);
+  assert.equal(preserved.height, 720);
+  assert.equal(preserved.bytes, 8000);
+  assert.equal(preserved.ext, "webm");
+  assert.equal(unknownRight.title, "L");
+  assert.equal(unknownRight.durationMs, 5000);
+  assert.equal(unknownRight.isLive, true);
+  assert.equal(unknownRight.isPlaylist, false);
+  assert.equal(mergePlatformCandidates(left, { isPlaylist: true, formats: [] }).isPlaylist, true);
+
+  assert.deepEqual(mergePlatformCandidates(null, right), right);
+  assert.deepEqual(mergePlatformCandidates(left, null), left);
+  assert.equal(mergePlatformCandidates(null, null), null);
+});
+
+test("R81 补查独立回归（真实子进程+真实代理）：混合尺寸补查合并、仍未知取最优已知、可恢复失败回退、取消/阻断/直播/播放列表/超限/不可用停止下载", async t => {
+  const tool = await writeFakeYtdlp(t);
+  const fixtureBytes = fakeMp4("B", 2048).body;
+  const fixturePath = path.join(tool.dir, "recheck-fixture.mp4");
+  await writeFile(fixturePath, fixtureBytes);
+  const fmt = (id, width, height, over = {}) => ({
+    format_id: id, ext: "mp4", vcodec: "avc1", acodec: "none",
+    width, height, fps: 30, tbr: 100, filesize: 5000, protocol: "https", ...over
+  });
+  const aud = (over = {}) => ({
+    format_id: "a128", ext: "m4a", vcodec: "none", acodec: "mp4a.40.2",
+    filesize: 500, protocol: "https", ...over
+  });
+  const adapterMeta = (formats, over = {}) => ({ title: "补查作品", duration: 12, is_live: false, formats, ...over });
+  const mixedMeta = (over = {}) => adapterMeta([
+    fmt("v360", 640, 360, { filesize: 5000 }),
+    fmt("v720", null, null, { filesize: 7000 }),
+    aud()
+  ], over);
+  const runCase = async (name, cfg, { jobOverrides = {}, adapterOptions = {}, configureDownload = true } = {}) => {
+    const staging = await platformStaging(t, "shiji-platform-qa-recheck-" + name + "-");
+    const config = { ...cfg };
+    if (configureDownload && !config.download) config.download = { fixturePath };
+    await tool.configure(config);
+    tool.spawned.length = 0;
+    const adapter = createPlatformAdapter({
+      ytdlpPath: "fake-yt-dlp", spawn: tool.wrapper, monitorIntervalMs: 20, ...adapterOptions
+    });
+    const result = await adapter.download(adapterJob(staging, {
+      deadline: Date.now() + 30000,
+      ...jobOverrides
+    }));
+    return { result, staging, log: await tool.callLog(), spawned: tool.spawned.slice() };
+  };
+
+  await t.test("混合已知 360 + 未知 720 补查一次：补齐 720 选 720（部分元数据合并保留 360）；仍未知取 360；全已知不补查；不适用未知格式不补查", async () => {
+    const filled = await runCase("filled-partial", {
+      metadata: [{ data: mixedMeta() }, { data: adapterMeta([fmt("v720", 1280, 720, { filesize: 7000 }), aud()]) }]
+    });
+    assert.equal(filled.result.status, "staged", JSON.stringify(filled.result));
+    assert.equal(filled.result.metadata.selected.formatSelector, "v720+a128");
+    assert.equal(filled.result.metadata.selected.shortSide, 720);
+    assert.equal(filled.result.metadata.selected.width, 1280);
+    assert.equal(filled.result.metadata.selected.height, 720);
+    assert.equal(filled.result.metadata.selected.estimatedBytes, 7500);
+    assert.deepEqual(await readFile(filled.result.file), fixtureBytes);
+    assert.deepEqual(filled.log.map(item => item.phase), ["meta", "meta", "download"]);
+    assert.equal(filled.log[2].args[filled.log[2].args.indexOf("-f") + 1], "v720+a128");
+    assert.equal(filled.log[2].args.at(-1), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert.deepEqual(await readdir(filled.staging), ["platform.mp4"]);
+
+    const stillUnknown = await runCase("still-unknown", {
+      metadata: [{ data: mixedMeta() }, { data: mixedMeta() }]
+    });
+    assert.equal(stillUnknown.result.status, "staged", JSON.stringify(stillUnknown.result));
+    assert.equal(stillUnknown.result.metadata.selected.formatSelector, "v360+a128");
+    assert.equal(stillUnknown.result.metadata.selected.shortSide, 360);
+    assert.deepEqual(stillUnknown.log.map(item => item.phase), ["meta", "meta", "download"]);
+    assert.equal(stillUnknown.log[2].args[stillUnknown.log[2].args.indexOf("-f") + 1], "v360+a128");
+    assert.deepEqual(await readdir(stillUnknown.staging), ["platform.mp4"]);
+
+    const alreadyKnown = await runCase("all-known", {
+      metadata: [{ data: adapterMeta([
+        fmt("v360", 640, 360, { filesize: 5000 }),
+        fmt("v720", 1280, 720, { filesize: 7000 }),
+        aud()
+      ]) }]
+    });
+    assert.equal(alreadyKnown.result.status, "staged", JSON.stringify(alreadyKnown.result));
+    assert.equal(alreadyKnown.result.metadata.selected.formatSelector, "v720+a128");
+    assert.deepEqual(alreadyKnown.log.map(item => item.phase), ["meta", "download"]);
+    assert.equal(alreadyKnown.spawned.length, 2);
+
+    const inapplicable = await runCase("inapplicable", {
+      metadata: [{ data: adapterMeta([
+        fmt("v360", 640, 360, { filesize: 5000 }),
+        fmt("unkvp9", null, null, { vcodec: "vp9" }),
+        fmt("unkdrm", null, null, { has_drm: true }),
+        { format_id: "unkjpg", ext: "jpg", vcodec: "mjpeg", acodec: "none", width: null, height: null, filesize: 10 },
+        { format_id: "unkopus", ext: "m4a", vcodec: "none", acodec: "opus", width: null, height: null, filesize: 100 },
+        fmt("unkbig", null, null, { filesize: 9 * 1024 * 1024 }),
+        aud()
+      ]) }]
+    });
+    assert.equal(inapplicable.result.status, "staged", JSON.stringify(inapplicable.result));
+    assert.equal(inapplicable.result.metadata.selected.formatSelector, "v360+a128");
+    assert.deepEqual(inapplicable.log.map(item => item.phase), ["meta", "download"]);
+    assert.equal(inapplicable.spawned.length, 2);
+  });
+
+  await t.test("可恢复查询失败仅限 platform_failed / platform_timeout / dns_failed 且旧已知候选有效时回退；无已知候选不回退", async () => {
+    for (const [name, cfg, adapterOptions] of [
+      ["platform-failed", { metadata: [{ data: mixedMeta() }, { exitCode: 1, stderr: "ERROR: network down" }] }, {}],
+      // 同一 metadataTimeoutMs 也覆盖首次元数据；并行全量运行时给子进程启动留足余量。
+      ["platform-timeout", {
+        metadata: [{ data: mixedMeta() }, { hang: true }],
+        marker: path.join(tool.dir, "recheck-timeout.marker")
+      }, { metadataTimeoutMs: 1500 }],
+      ["dns-failed", { metadata: [{ data: mixedMeta() }, { exitCode: 1, stderr: "ERROR: dns down" }] }, {
+        createProxy: async () => ({
+          url: "http://127.0.0.1:9", denials: () => ["dns_failed"], close: async () => {}
+        })
+      }]
+    ]) {
+      const run = await runCase(name, cfg, { adapterOptions });
+      assert.equal(run.result.status, "staged", name + ": " + JSON.stringify(run.result));
+      assert.equal(run.result.metadata.selected.formatSelector, "v360+a128", name);
+      assert.equal(run.result.metadata.selected.shortSide, 360, name);
+      assert.deepEqual(run.log.map(item => item.phase), ["meta", "meta", "download"], name);
+      assert.ok(run.log[2].args.includes("v360+a128"), name);
+      assert.deepEqual(await readdir(run.staging), ["platform.mp4"], name);
+    }
+
+    const unknownOnly = adapterMeta([
+      fmt("v720", null, null, { filesize: 7000 }), aud(),
+      { format_id: "cover", ext: "jpg", vcodec: "mjpeg", acodec: "none", filesize: 10 }
+    ]);
+    const noKnown = await runCase("unknown-only-failed", {
+      metadata: [{ data: unknownOnly }, { exitCode: 1, stderr: "ERROR: network down" }]
+    }, { configureDownload: false });
+    assert.deepEqual(noKnown.result, { status: "failed", reason: "platform_failed", retryable: true });
+    assert.deepEqual(noKnown.log.map(item => item.phase), ["meta", "meta"]);
+    assert.deepEqual(await readdir(noKnown.staging), []);
+  });
+
+  await t.test("补查取消/安全阻断/直播/播放列表/超时长/超字节与盘限/DRM/非 AAC 不可用一律停止下载并如实失败", async t => {
+    const mixedFull = () => adapterMeta([
+      fmt("v360", 640, 360, { filesize: 5000 }),
+      fmt("v720", 1280, 720, { filesize: 7000 }),
+      aud()
+    ]);
+    const diskFirst = () => adapterMeta([
+      fmt("v360", 640, 360, { filesize: 5000 }),
+      fmt("v720", null, null, { filesize: 5500 }),
+      aud()
+    ]);
+    const diskSecond = () => adapterMeta([
+      fmt("v360", 640, 360, { filesize: 9000 }),
+      fmt("v720", null, null, { filesize: 5500 }),
+      aud()
+    ]);
+    const cases = [
+      ["playlist", { metadata: [{ data: mixedMeta() }, { data: { _type: "playlist", entries: [] } }] }, {},
+        { status: "failed", reason: "platform_unsupported_target", retryable: false }],
+      ["live", { metadata: [{ data: mixedMeta() }, { data: { ...mixedFull(), is_live: true } }] }, {},
+        { status: "failed", reason: "platform_live_unsupported", retryable: false }],
+      ["tooLong", { metadata: [{ data: mixedMeta() }, { data: adapterMeta(mixedFull().formats, { duration: 999999 }) }] }, {},
+        { status: "failed", reason: "video_too_long", retryable: false }],
+      ["overBytes", { metadata: [{ data: mixedMeta() }, { data: adapterMeta([
+        fmt("v360", 640, 360, { filesize: 9 * 1024 * 1024 }),
+        fmt("v720", null, null, { filesize: 7000 }),
+        aud()
+      ]) }] }, {}, { status: "failed", reason: "too_large", retryable: false }],
+      ["diskLimited", { metadata: [{ data: diskFirst() }, { data: diskSecond() }] }, {
+        jobOverrides: { byteLimit: 6000, limits: { maxVideoBytes: 8 * 1024 * 1024, maxVideoDurationMs: 3600000 } }
+      }, { status: "failed", reason: "storage_full", retryable: true }],
+      ["drm", { metadata: [{ data: mixedMeta() }, { data: adapterMeta([
+        fmt("v360", 640, 360, { has_drm: true }),
+        fmt("v720", null, null, { filesize: 7000 }),
+        aud()
+      ]) }] }, {}, { status: "failed", reason: "platform_format_unavailable", retryable: false }],
+      ["nonAac", { metadata: [{ data: mixedMeta() }, { data: adapterMeta([
+        fmt("v360", 640, 360, { acodec: "mp3" }),
+        fmt("v720", null, null, { filesize: 7000 }),
+        aud()
+      ]) }] }, {}, { status: "failed", reason: "platform_format_unavailable", retryable: false }]
+    ];
+    for (const [name, cfg, options, expected] of cases) {
+      const run = await runCase("stop-" + name, cfg, { ...options, configureDownload: false });
+      assert.deepEqual(run.result, expected, name);
+      assert.deepEqual(run.log.map(item => item.phase), ["meta", "meta"], name + " 不得启动下载");
+      assert.deepEqual(await readdir(run.staging), [], name);
+    }
+
+    // 真实受限代理阻断：补查元数据发起私网 CONNECT 被拒绝，按 blocked_address 停止而非回退旧格式
+    const blocked = await runCase("blocked", {
+      metadata: [{
+        data: mixedMeta()
+      }, {
+        proxyProbe: ["private.qatopic.dev:443"], exitCode: 4, stderr: "ERROR: blocked by proxy"
+      }]
+    }, {
+      configureDownload: false,
+      adapterOptions: {
+        lookup: async host => host === "private.qatopic.dev"
+          ? [{ address: "10.0.0.5", family: 4 }] : [{ address: "93.184.216.34", family: 4 }]
+      }
+    });
+    assert.deepEqual(blocked.result, { status: "failed", reason: "blocked_address", retryable: false });
+    assert.deepEqual(blocked.log.map(item => item.phase), ["meta", "meta"]);
+    assert.deepEqual(blocked.log[1].proxyStatuses, ["HTTP/1.1 403 Forbidden"]);
+    assert.deepEqual(await readdir(blocked.staging), []);
+
+    // 取消发生在补查元数据阶段：不下载、清理暂存
+    const cancelStaging = await platformStaging(t, "shiji-platform-qa-recheck-cancel-");
+    const marker = path.join(tool.dir, "recheck-cancel.marker");
+    await tool.configure({ metadata: [{ data: mixedMeta() }, { hang: true }], marker });
+    tool.spawned.length = 0;
+    const controller = new AbortController();
+    const promise = createPlatformAdapter({ ytdlpPath: "fake-yt-dlp", spawn: tool.wrapper })
+      .download(adapterJob(cancelStaging, { signal: controller.signal }));
+    const waitMarker = Date.now() + 4000;
+    while (Date.now() < waitMarker) {
+      try { await lstat(marker); break; } catch { await sleep(15); }
+    }
+    await lstat(marker);
+    await sleep(30);
+    controller.abort();
+    const cancelled = await promise;
+    assert.deepEqual(cancelled, { status: "failed", reason: "aborted", retryable: true });
+    assert.deepEqual((await tool.callLog()).map(item => item.phase), ["meta", "meta"]);
+    assert.deepEqual(await readdir(cancelStaging), []);
+  });
+});
+
+test("R81/R72/R78 补查回归经归档全链路（真实适配器 + 受控 yt-dlp 子进程 + 真实本地代理）：混合尺寸补查到 720 保存；补查直播/阻断不发布且旧副本保留", async t => {
+  const tool = await writeFakeYtdlp(t);
+  const fixture = synthVideo("K", { size: 4096, width: 1280, height: 720, durationMs: 3000, frameCount: 30 });
+  const fixturePath = path.join(tool.dir, "archive-fixture.mp4");
+  await writeFile(fixturePath, fixture.body);
+  const fmt = (id, width, height, over = {}) => ({
+    format_id: id, ext: "mp4", vcodec: "avc1", acodec: "none",
+    width, height, fps: 30, tbr: 100, filesize: 5000, protocol: "https", ...over
+  });
+  const aud = () => ({
+    format_id: "a128", ext: "m4a", vcodec: "none", acodec: "mp4a.40.2", filesize: 500, protocol: "https"
+  });
+  const adapterMeta = (formats, over = {}) => ({ title: "补查归档作品", duration: 12, is_live: false, formats, ...over });
+  const mixedMeta = () => adapterMeta([
+    fmt("v360", 640, 360, { filesize: 5000 }),
+    fmt("v720", null, null, { filesize: 7000 }),
+    aud()
+  ]);
+  const adapter = createPlatformAdapter({
+    ytdlpPath: "fake-yt-dlp", ffmpegPath: "ffmpeg", spawn: tool.wrapper, monitorIntervalMs: 20,
+    lookup: async host => host === "private.qatopic.dev"
+      ? [{ address: "10.0.0.5", family: 4 }] : [{ address: "93.184.216.34", family: 4 }]
+  });
+  const dir = await tempDir(t, "shiji-platform-qa-recheck-e2e-");
+  const { archive, env } = await openTestArchive(t, { dir, platformAdapter: adapter });
+  try {
+    await tool.configure({
+      metadata: [
+        { data: mixedMeta() },
+        { data: adapterMeta([fmt("v720", 1280, 720, { filesize: 7000 }), aud()]) }
+      ],
+      download: { fixturePath }
+    });
+    const id1 = randomUUID();
+    assert.equal((await sendMessage(env, {
+      id: id1, text: "补查归档 https://www.youtube.com/watch?v=recheck720x&list=PLKEEP"
+    })).status, 201);
+    const saved = await waitLink(env, id1, 0, link => link.status === "saved", { timeout: 10000 });
+    assert.equal(saved.links[0].kind, "video");
+    assert.equal(saved.links[0].video.width, 1280);
+    assert.equal(saved.links[0].video.height, 720);
+    assert.equal(saved.links[0].video.hasAudio, true);
+    const snapshotId = saved.links[0].snapshotId;
+    assert.deepEqual((await apiRaw(env, "/api/archives/" + snapshotId + "/video")).body, fixture.body);
+    const calls1 = await tool.callLog();
+    assert.deepEqual(calls1.map(item => item.phase), ["meta", "meta", "download"]);
+    assert.equal(calls1[2].args[calls1[2].args.indexOf("-f") + 1], "v720+a128");
+    assert.equal(calls1[2].args.at(-1), "https://www.youtube.com/watch?v=recheck720x");
+    assert.equal(calls1.some(item => item.args?.some(arg => String(arg).includes("PLKEEP"))), false);
+    const manifestRaw = await readFile(path.join(dir, "archives", "snapshots", snapshotId, "manifest.json"), "utf8");
+    assert.equal(manifestRaw.includes("PLKEEP"), false);
+    assert.deepEqual(await stageEntries(dir), []);
+    assert.equal((await snapshotEntries(dir)).length, 1);
+
+    // 补查元数据为直播：如实失败、不下载、不发布、旧副本保留
+    await tool.configure({
+      metadata: [
+        { data: mixedMeta() },
+        { data: adapterMeta([fmt("v360", 640, 360), fmt("v720", 1280, 720, { filesize: 7000 }), aud()], { is_live: true }) }
+      ]
+    });
+    const id2 = randomUUID();
+    assert.equal((await sendMessage(env, {
+      id: id2, text: "补查直播 https://www.youtube.com/watch?v=rrrliveaaaa"
+    })).status, 201);
+    const live = await waitLink(env, id2, 0, link => link.status === "failed", { timeout: 10000 });
+    assert.equal(live.links[0].errorCode, "platform_live_unsupported");
+    assert.equal(live.links[0].reason, "暂不支持归档直播或首播。");
+    assert.equal(live.links[0].canRetry, true);
+    assert.deepEqual((await tool.callLog()).map(item => item.phase), ["meta", "meta"]);
+    assert.deepEqual(await stageEntries(dir), []);
+    assert.equal((await snapshotEntries(dir)).length, 1);
+    assert.deepEqual((await apiRaw(env, "/api/archives/" + snapshotId + "/video")).body, fixture.body);
+
+    // 补查元数据经真实受限代理访问私网被阻断：如实失败、不回退旧格式、不发布
+    await tool.configure({
+      metadata: [
+        { data: mixedMeta() },
+        { proxyProbe: ["private.qatopic.dev:443"], exitCode: 4, stderr: "ERROR: blocked" }
+      ]
+    });
+    const id3 = randomUUID();
+    assert.equal((await sendMessage(env, {
+      id: id3, text: "补查阻断 https://www.youtube.com/watch?v=rrrblockaaa"
+    })).status, 201);
+    const blocked = await waitLink(env, id3, 0, link => link.status === "failed", { timeout: 10000 });
+    assert.equal(blocked.links[0].errorCode, "blocked_address");
+    assert.equal(blocked.links[0].reason, "不是可访问的公网地址。");
+    assert.equal(blocked.links[0].canRetry, true);
+    const blockedLog = await tool.callLog();
+    assert.deepEqual(blockedLog.map(item => item.phase), ["meta", "meta"]);
+    assert.deepEqual(blockedLog[1].proxyStatuses, ["HTTP/1.1 403 Forbidden"]);
+    assert.deepEqual(await stageEntries(dir), []);
+    assert.equal((await snapshotEntries(dir)).length, 1);
+    assert.deepEqual((await apiRaw(env, "/api/archives/" + snapshotId + "/video")).body, fixture.body);
+  } finally {
+    await archive.close();
   }
 });
 
