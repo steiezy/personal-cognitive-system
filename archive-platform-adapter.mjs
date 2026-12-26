@@ -1,10 +1,11 @@
 import { spawn as nodeSpawn } from "node:child_process";
-import { chmod, lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { createRestrictedProxy } from "./archive-network-proxy.mjs";
 import {
   mergePlatformCandidates, normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat,
-  PLATFORM_TARGET_SHORT_SIDE
+  validateYouTubeCookieText, PLATFORM_TARGET_SHORT_SIDE, YOUTUBE_COOKIES_MAX_BYTES
 } from "./archive-platform.mjs";
 
 export const PLATFORM_ADAPTER_LIMITS = Object.freeze({
@@ -85,7 +86,7 @@ function jsRuntimeArgs(jsRuntime) {
   return [];
 }
 
-function metadataArgs(url, proxyUrl, jsRuntime) {
+function metadataArgs(url, proxyUrl, jsRuntime, cookiesFile) {
   return [
     "--ignore-config",
     "--no-playlist",
@@ -98,12 +99,13 @@ function metadataArgs(url, proxyUrl, jsRuntime) {
     "--socket-timeout", "15",
     "--retries", "2",
     "--fragment-retries", "2",
+    ...(cookiesFile ? ["--cookies", cookiesFile] : []),
     ...jsRuntimeArgs(jsRuntime),
     url
   ];
 }
 
-function downloadArgs({ url, proxyUrl, formatSelector, outputTemplate, byteLimit, ffmpegPath, jsRuntime }) {
+function downloadArgs({ url, proxyUrl, formatSelector, outputTemplate, byteLimit, ffmpegPath, jsRuntime, cookiesFile }) {
   const args = [
     "--ignore-config",
     "--no-playlist",
@@ -122,9 +124,66 @@ function downloadArgs({ url, proxyUrl, formatSelector, outputTemplate, byteLimit
   if (typeof ffmpegPath === "string" && ffmpegPath.trim() && ffmpegPath.trim() !== "ffmpeg") {
     args.push("--ffmpeg-location", ffmpegPath.trim());
   }
+  if (cookiesFile) args.push("--cookies", cookiesFile);
   args.push(...jsRuntimeArgs(jsRuntime));
   args.push(url);
   return args;
+}
+
+async function prepareYoutubeCookies(sourcePath, workDir) {
+  if (typeof sourcePath !== "string" || !sourcePath || sourcePath.includes("\0") || !path.isAbsolute(sourcePath)) {
+    return null;
+  }
+  const sourceInfo = await lstat(sourcePath).catch(() => null);
+  if (!sourceInfo?.isFile() || sourceInfo.isSymbolicLink()) return null;
+  if (process.platform !== "win32") {
+    if ((sourceInfo.mode & 0o077) !== 0) return null;
+    if (typeof process.getuid === "function" && sourceInfo.uid !== process.getuid()) return null;
+  }
+  if (sourceInfo.size < 1 || sourceInfo.size > YOUTUBE_COOKIES_MAX_BYTES) return null;
+  let handle = null;
+  let outHandle = null;
+  try {
+    handle = await open(sourcePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const info = await handle.stat();
+    if (!info.isFile() || info.size < 1 || info.size > YOUTUBE_COOKIES_MAX_BYTES) return null;
+    if (process.platform !== "win32") {
+      if ((info.mode & 0o077) !== 0) return null;
+      if (typeof process.getuid === "function" && info.uid !== process.getuid()) return null;
+    }
+    const buffer = Buffer.alloc(info.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, Math.min(buffer.length - offset, 16384), null);
+      if (!bytesRead) break;
+      offset += bytesRead;
+      if (offset > YOUTUBE_COOKIES_MAX_BYTES) return null;
+    }
+    const data = buffer.subarray(0, offset);
+    let cookieText;
+    try {
+      cookieText = new TextDecoder("utf-8", { fatal: true }).decode(data);
+    } catch {
+      return null;
+    }
+    if (!validateYouTubeCookieText(cookieText).ok) return null;
+    const cookieDir = path.join(workDir, "cookies");
+    await mkdir(cookieDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") await chmod(cookieDir, 0o700).catch(() => {});
+    const cookieFile = path.join(cookieDir, "cookies.txt");
+    outHandle = await open(cookieFile, "wx", 0o600);
+    await outHandle.writeFile(data);
+    await outHandle.sync?.();
+    await outHandle.close();
+    outHandle = null;
+    if (process.platform !== "win32") await chmod(cookieFile, 0o600).catch(() => {});
+    return cookieFile;
+  } catch {
+    return null;
+  } finally {
+    await outHandle?.close().catch(() => {});
+    await handle?.close().catch(() => {});
+  }
 }
 
 async function treeBytes(directory) {
@@ -149,10 +208,19 @@ function mapSelectionFailure(code, byteLimit, maxVideoBytes) {
   return failed("platform_format_unavailable", false);
 }
 
-function classifyToolFailure(stderr, proxy) {
+function looksLikeCookieFileError(text) {
+  return /does not look like (?:a )?netscape|cookies? (?:file|jar)[^\n]{0,80}(?:invalid|failed to load|unable to|could not|no such file)|failed to (?:load|read|open)[^\n]{0,40}cookies?|invalid cookies? file|netscape format cookies file/iu.test(text);
+}
+
+function looksLikeYoutubeLoginRequired(text) {
+  return /(?:sign in to confirm|please sign in|sign[- ]in required|login required|authentication (?:is )?required|use --cookies(?:-from-browser)?|members[- ]only|confirm your age|not a bot)/iu.test(text);
+}
+
+function classifyToolFailure(stderr, proxy, { platform = "", cookiesConfigured = false } = {}) {
   const denials = typeof proxy?.denials === "function" ? proxy.denials() : [];
   if (denials.length) {
     for (const code of denials) {
+      if (code === "mihomo_unavailable") return failed("platform_isolation_unavailable", true);
       if (DENIAL_PASSTHROUGH.has(code)) return failed(code, false);
     }
     return failed("blocked_address", false);
@@ -160,6 +228,12 @@ function classifyToolFailure(stderr, proxy) {
   const text = String(stderr ?? "");
   if (/ffmpeg[^\n]{0,120}(?:not found|not installed|no such file|not recognized|cannot find)|(?:no such file|not found)[^\n]{0,120}ffmpeg/iu.test(text)) {
     return failed("platform_tool_unavailable", true);
+  }
+  if (cookiesConfigured && looksLikeCookieFileError(text)) {
+    return failed("youtube_cookies_invalid", false);
+  }
+  if (platform === "youtube" && looksLikeYoutubeLoginRequired(text)) {
+    return failed("youtube_login_required", true);
   }
   if (/(?:requested )?formats? (?:is |are )?not available|format .* not available/iu.test(text)) {
     return failed("platform_format_unavailable", false);
@@ -175,6 +249,8 @@ export function createPlatformAdapter({
   ytdlpPath = process.env.JOURNAL_YTDLP || "yt-dlp",
   ffmpegPath = process.env.JOURNAL_FFMPEG || "ffmpeg",
   jsRuntime = process.env.JOURNAL_JS_RUNTIME || "",
+  videoMihomo = process.env.JOURNAL_VIDEO_MIHOMO === "1",
+  youtubeCookies = process.env.JOURNAL_YOUTUBE_COOKIES || "",
   spawn = nodeSpawn,
   lookup,
   connect,
@@ -328,11 +404,13 @@ export function createPlatformAdapter({
 
     let proxy = null;
     let workDir = null;
+    let cookieDir = null;
     try {
       try {
         proxy = await createProxy({
           ...(lookup ? { lookup } : {}),
-          ...(connect ? { connect } : {})
+          ...(connect ? { connect } : {}),
+          ...(videoMihomo ? { mihomo: true } : {})
         });
       } catch {
         return failed("platform_isolation_unavailable", true);
@@ -341,11 +419,18 @@ export function createPlatformAdapter({
       await mkdir(path.join(workDir, "home"), { recursive: true, mode: 0o700 });
       await mkdir(path.join(workDir, "tmp"), { recursive: true, mode: 0o700 });
       const env = toolEnvironment(workDir, proxy.url);
+      let cookiesFile = null;
+      if (recognized.platform === "youtube" && typeof youtubeCookies === "string" && youtubeCookies) {
+        cookiesFile = await prepareYoutubeCookies(youtubeCookies, workDir);
+        if (!cookiesFile) return failed("youtube_cookies_invalid", false);
+        cookieDir = path.dirname(cookiesFile);
+      }
+      const failureContext = { platform: recognized.platform, cookiesConfigured: Boolean(cookiesFile) };
 
       const fetchMetadata = async () => {
         const timeoutMs = Math.min(remainingMs(), metadataTimeoutMs);
         if (timeoutMs <= 0) return { failure: failed("platform_timeout", true) };
-        const outcome = await runChild(executable, metadataArgs(url, proxy.url, jsRuntime), {
+        const outcome = await runChild(executable, metadataArgs(url, proxy.url, jsRuntime, cookiesFile), {
           env, cwd: workDir, signal, timeoutMs,
           stdoutLimit: PLATFORM_ADAPTER_LIMITS.stdoutLimitBytes,
           stderrLimit: PLATFORM_ADAPTER_LIMITS.stderrLimitBytes,
@@ -360,12 +445,18 @@ export function createPlatformAdapter({
             : { failure: failed("platform_failed", true) };
         }
         if (outcome.kind !== "exit" || outcome.code !== 0) {
-          return { failure: classifyToolFailure(outcome.stderr, proxy) };
+          return { failure: classifyToolFailure(outcome.stderr, proxy, failureContext) };
         }
         let metadata;
         try {
           metadata = JSON.parse(String(outcome.stdout ?? "").trim());
         } catch {
+          if (recognized.platform === "youtube" && looksLikeYoutubeLoginRequired(outcome.stderr)) {
+            return { failure: failed("youtube_login_required", true) };
+          }
+          if (failureContext.cookiesConfigured && looksLikeCookieFileError(outcome.stderr)) {
+            return { failure: failed("youtube_cookies_invalid", false) };
+          }
           return { failure: failed("platform_invalid_metadata", false) };
         }
         if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
@@ -415,7 +506,7 @@ export function createPlatformAdapter({
       }
       const outputTemplate = path.join(workDir, "media.%(ext)s");
       const args = downloadArgs({
-        url, proxyUrl: proxy.url, formatSelector, outputTemplate, byteLimit, ffmpegPath: ffmpeg, jsRuntime
+        url, proxyUrl: proxy.url, formatSelector, outputTemplate, byteLimit, ffmpegPath: ffmpeg, jsRuntime, cookiesFile
       });
 
       let activeControl = null;
@@ -460,7 +551,7 @@ export function createPlatformAdapter({
           : failed("platform_failed", true);
       }
       if (outcome.kind !== "exit" || outcome.code !== 0) {
-        return classifyToolFailure(outcome.stderr, proxy);
+        return classifyToolFailure(outcome.stderr, proxy, failureContext);
       }
 
       const outputPath = path.join(workDir, "media.mp4");
@@ -509,6 +600,7 @@ export function createPlatformAdapter({
       };
     } finally {
       if (proxy) await Promise.resolve(proxy.close?.()).catch(() => {});
+      if (cookieDir) await rm(cookieDir, { recursive: true, force: true }).catch(() => {});
       if (workDir) await rm(workDir, { recursive: true, force: true }).catch(() => {});
     }
   }

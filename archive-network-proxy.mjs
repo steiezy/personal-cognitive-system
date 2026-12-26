@@ -1,13 +1,17 @@
 import http from "node:http";
 import net from "node:net";
-import { lookup as dnsLookup } from "node:dns/promises";
+import { Resolver, lookup as dnsLookup } from "node:dns/promises";
 import { isPublicAddress, validateUrlSyntax } from "./archive-policy.mjs";
+
+export const MIHOMO_DNS_SERVERS = Object.freeze(["127.0.0.1:1053"]);
+export const MIHOMO_UPSTREAM = Object.freeze({ host: "127.0.0.1", port: 7890 });
 
 const ALLOWED_PORTS = Object.freeze(new Set([80, 443]));
 const DENIAL_CODES = Object.freeze(new Set([
   "blocked_address", "blocked_hostname", "credentials_url", "invalid_url",
-  "unsupported_protocol", "dns_failed"
+  "unsupported_protocol", "dns_failed", "mihomo_unavailable"
 ]));
+const UPSTREAM_HEADER_LIMIT = 16 * 1024;
 
 function denialCode(code) {
   return DENIAL_CODES.has(code) ? code : "blocked_address";
@@ -36,15 +40,75 @@ function parseAuthority(authority) {
   return Number.isInteger(port) ? { host, port } : null;
 }
 
+function targetAuthority(address, port) {
+  return `${address.includes(":") ? `[${address}]` : address}:${port}`;
+}
+
+function isNoDataError(code) {
+  return code === "ENOTFOUND" || code === "ENODATA";
+}
+
+async function resolveViaMihomoDns(servers, hostname, timeoutMs) {
+  const resolver = new Resolver();
+  resolver.setServers(servers);
+  let timer = null;
+  const query = async () => {
+    const records = [];
+    const errors = [];
+    for (const [method, family] of [["resolve4", 4], ["resolve6", 6]]) {
+      try {
+        const addresses = await resolver[method](hostname);
+        for (const address of addresses ?? []) records.push({ address, family });
+      } catch (error) {
+        errors.push(error?.code ?? "ERROR");
+      }
+    }
+    if (errors.some(code => !isNoDataError(code))) {
+      throw Object.assign(new Error("mihomo_dns_unavailable"), { code: "MIHOMO_UNAVAILABLE" });
+    }
+    return records;
+  };
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try { resolver.cancel(); } catch {}
+      reject(Object.assign(new Error("mihomo_dns_timeout"), { code: "MIHOMO_UNAVAILABLE" }));
+    }, Math.max(1, timeoutMs));
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([query(), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Local restricted HTTP/CONNECT proxy for the platform downloader child.
 // Every target is checked against the public-address policy and connected by
 // the validated address; loopback, private, link-local and internal names are
-// refused before any socket is opened.
+// refused before any socket is opened. Optional mihomo mode resolves through a
+// fixed loopback DNS server and sends only validated IP:port targets to a
+// fixed loopback HTTP CONNECT upstream, with no direct fallback.
 export async function createRestrictedProxy({
   lookup = dnsLookup,
   connect = options => net.connect(options),
-  timeoutMs = 15000
+  timeoutMs = 15000,
+  mihomo = null
 } = {}) {
+  const mihomoConfig = mihomo
+    ? {
+        dnsServers: Array.isArray(mihomo?.dnsServers) && mihomo.dnsServers.length > 0
+          ? mihomo.dnsServers.slice()
+          : MIHOMO_DNS_SERVERS,
+        upstream: mihomo?.upstream && typeof mihomo.upstream === "object"
+          ? { host: String(mihomo.upstream.host ?? MIHOMO_UPSTREAM.host), port: Number(mihomo.upstream.port ?? MIHOMO_UPSTREAM.port) }
+          : MIHOMO_UPSTREAM,
+        resolve: typeof mihomo?.resolve === "function" ? mihomo.resolve : null,
+        connectUpstream: typeof mihomo?.connect === "function"
+          ? mihomo.connect
+          : options => net.connect(options)
+      }
+    : null;
+  const dnsTimeoutMs = Math.max(1, Math.min(timeoutMs, 5000));
   const denials = [];
   const sockets = new Set();
   const track = socket => {
@@ -78,10 +142,21 @@ export async function createRestrictedProxy({
       };
     }
     let records;
-    try {
-      records = await lookup(checked.host, { all: true, verbatim: true });
-    } catch {
-      return { code: "dns_failed" };
+    if (mihomoConfig) {
+      try {
+        records = mihomoConfig.resolve
+          ? await mihomoConfig.resolve(checked.host, { all: true, verbatim: true })
+          : await resolveViaMihomoDns(mihomoConfig.dnsServers, checked.host, dnsTimeoutMs);
+      } catch (error) {
+        if (isNoDataError(error?.code)) records = [];
+        else return { code: "mihomo_unavailable" };
+      }
+    } else {
+      try {
+        records = await lookup(checked.host, { all: true, verbatim: true });
+      } catch {
+        return { code: "dns_failed" };
+      }
     }
     const list = Array.isArray(records) ? records : records ? [records] : [];
     if (!list.length) return { code: "dns_failed" };
@@ -100,6 +175,97 @@ export async function createRestrictedProxy({
     };
   }
 
+  function openUpstreamTunnel(target, clientSocket) {
+    return new Promise((resolve, reject) => {
+      if (clientSocket?.destroyed) {
+        reject(Object.assign(new Error("client_closed"), { code: "CLIENT_CLOSED" }));
+        return;
+      }
+      let settled = false;
+      let socket = null;
+      let timer = null;
+      let buffer = Buffer.alloc(0);
+      const authority = targetAuthority(target.address, target.port);
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        clientSocket?.removeListener?.("close", onClientClose);
+        clientSocket?.removeListener?.("end", onClientClose);
+        clientSocket?.removeListener?.("error", onClientClose);
+      };
+      const fail = code => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { socket?.destroy?.(); } catch {}
+        reject(Object.assign(new Error(code), { code }));
+      };
+      const onClientClose = () => fail("CLIENT_CLOSED");
+      const succeed = leftover => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        socket.removeListener?.("data", onData);
+        socket.removeListener?.("error", onSocketError);
+        socket.removeListener?.("close", onSocketClose);
+        resolve({ socket, leftover });
+      };
+      const onSocketError = () => fail("MIHOMO_UNAVAILABLE");
+      const onSocketClose = () => fail("MIHOMO_UNAVAILABLE");
+      const onData = chunk => {
+        buffer = Buffer.concat([buffer, chunk]);
+        if (buffer.length > UPSTREAM_HEADER_LIMIT) {
+          fail("MIHOMO_UNAVAILABLE");
+          return;
+        }
+        const end = buffer.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        const header = buffer.subarray(0, end).toString("latin1");
+        const statusLine = header.split("\r\n")[0] ?? "";
+        if (!/^HTTP\/1\.[01] 200(?:\s|$)/u.test(statusLine)) {
+          fail("MIHOMO_UNAVAILABLE");
+          return;
+        }
+        succeed(buffer.subarray(end + 4));
+      };
+      timer = setTimeout(() => fail("MIHOMO_UNAVAILABLE"), Math.max(1, timeoutMs));
+      timer.unref?.();
+      clientSocket?.once?.("close", onClientClose);
+      clientSocket?.once?.("end", onClientClose);
+      clientSocket?.once?.("error", onClientClose);
+      try {
+        socket = mihomoConfig.connectUpstream({
+          host: mihomoConfig.upstream.host,
+          port: mihomoConfig.upstream.port
+        });
+      } catch {
+        fail("MIHOMO_UNAVAILABLE");
+        return;
+      }
+      track(socket);
+      socket.once?.("error", onSocketError);
+      socket.once?.("close", onSocketClose);
+      socket.once?.("connect", () => {
+        if (settled) return;
+        try {
+          socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\nProxy-Connection: close\r\n\r\n`);
+        } catch {
+          fail("MIHOMO_UNAVAILABLE");
+        }
+      });
+      socket.on?.("data", onData);
+      if (socket.connecting === false && socket.readyState === "open") {
+        try {
+          socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\nProxy-Connection: close\r\n\r\n`);
+        } catch {
+          fail("MIHOMO_UNAVAILABLE");
+        }
+      }
+    });
+  }
+
   const server = http.createServer();
   server.on("connection", track);
 
@@ -110,13 +276,47 @@ export async function createRestrictedProxy({
       denySocket(clientSocket, "invalid_url");
       return;
     }
-    resolveTarget(authority.host, authority.port).then(target => {
+    resolveTarget(authority.host, authority.port).then(async target => {
       if (target.code) {
-        denySocket(clientSocket, target.code);
+        denySocket(clientSocket, target.code, target.code === "mihomo_unavailable" ? "502 Bad Gateway" : "403 Forbidden");
         return;
       }
       if (clientSocket.destroyed) return;
       let upstream;
+      let leftover = null;
+      if (mihomoConfig) {
+        try {
+          const tunnel = await openUpstreamTunnel(target, clientSocket);
+          upstream = tunnel.socket;
+          leftover = tunnel.leftover;
+        } catch (error) {
+          if (error?.code === "CLIENT_CLOSED" || clientSocket.destroyed) {
+            try { clientSocket.destroy(); } catch {}
+            return;
+          }
+          denySocket(clientSocket, "mihomo_unavailable", "502 Bad Gateway");
+          return;
+        }
+        if (clientSocket.destroyed) {
+          try { upstream.destroy?.(); } catch {}
+          return;
+        }
+        try {
+          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (leftover && leftover.length) clientSocket.write(leftover);
+          if (head && head.length) upstream.write(head);
+          upstream.pipe(clientSocket);
+          clientSocket.pipe(upstream);
+        } catch {
+          try { clientSocket.destroy(); } catch {}
+          try { upstream.destroy?.(); } catch {}
+        }
+        clientSocket.once?.("error", () => { try { upstream.destroy?.(); } catch {} });
+        clientSocket.once?.("close", () => { try { upstream.destroy?.(); } catch {} });
+        upstream.once?.("error", () => { try { clientSocket.destroy(); } catch {} });
+        upstream.once?.("close", () => { try { clientSocket.destroy(); } catch {} });
+        return;
+      }
       try {
         upstream = connect({ host: target.address, port: target.port, family: target.family });
       } catch {
@@ -202,14 +402,71 @@ export async function createRestrictedProxy({
       ? url.hostname.slice(1, -1)
       : url.hostname;
     const port = url.port ? Number(url.port) : 80;
-    resolveTarget(host, port).then(target => {
+    resolveTarget(host, port).then(async target => {
       if (target.code) {
         recordDenial(target.code);
-        response.writeHead(403, { "content-type": "text/plain" }).end();
+        response.writeHead(target.code === "mihomo_unavailable" ? 502 : 403, { "content-type": "text/plain" }).end();
         return;
       }
       const headers = { ...request.headers, host: url.host, connection: "close" };
       delete headers["proxy-connection"];
+      if (mihomoConfig) {
+        let tunnel;
+        try {
+          tunnel = await openUpstreamTunnel(target, request.socket);
+        } catch (error) {
+          if (error?.code === "CLIENT_CLOSED" || request.socket?.destroyed || response.destroyed) return;
+          recordDenial("mihomo_unavailable");
+          response.writeHead(502, { "content-type": "text/plain" }).end();
+          return;
+        }
+        if (request.socket?.destroyed || response.destroyed) {
+          try { tunnel.socket.destroy(); } catch {}
+          return;
+        }
+        const agent = new http.Agent({ keepAlive: false });
+        agent.createConnection = () => tunnel.socket;
+        const upstreamRequest = http.request({
+          method: request.method,
+          path: url.pathname + url.search,
+          headers,
+          agent,
+          timeout: Math.max(1, timeoutMs)
+        }, upstreamResponse => {
+          upstreamResponse.on("error", () => {
+            cleanupTunnel();
+            try { response.destroy(); } catch {}
+          });
+          response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers);
+          upstreamResponse.pipe(response);
+          upstreamResponse.once("end", () => {
+            try { tunnel.socket.destroy(); } catch {}
+            agent.destroy();
+          });
+        });
+        const cleanupTunnel = () => {
+          try { tunnel.socket.destroy(); } catch {}
+          try { upstreamRequest.destroy(); } catch {}
+          agent.destroy();
+        };
+        upstreamRequest.on("timeout", () => {
+          cleanupTunnel();
+          if (!response.headersSent) response.writeHead(504, { "content-type": "text/plain" });
+          response.end();
+        });
+        upstreamRequest.on("error", () => {
+          cleanupTunnel();
+          if (!response.headersSent) response.writeHead(502, { "content-type": "text/plain" });
+          response.end();
+        });
+        request.once("aborted", cleanupTunnel);
+        response.once("error", cleanupTunnel);
+        response.once("close", () => {
+          if (!response.writableFinished) cleanupTunnel();
+        });
+        request.pipe(upstreamRequest);
+        return;
+      }
       const upstreamRequest = http.request({
         host: target.address,
         port: target.port,

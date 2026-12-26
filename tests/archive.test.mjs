@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import net from 'node:net';
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -17,10 +18,13 @@ import {
   ARCHIVE_LIMITS, ArchiveFetchError, fetchArticlePage, fetchImageResource, fetchPublicResource, resolveShortLinkUrl
 } from '../archive-fetch.mjs';
 import { extractMessageLinks } from '../archive-links.mjs';
-import { createRestrictedProxy } from '../archive-network-proxy.mjs';
+import {
+  MIHOMO_DNS_SERVERS, MIHOMO_UPSTREAM, createRestrictedProxy
+} from '../archive-network-proxy.mjs';
 import { createPlatformAdapter } from '../archive-platform-adapter.mjs';
 import {
-  normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat
+  isYoutubeCookieDomain, normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat,
+  validateYouTubeCookieText, YOUTUBE_COOKIES_MAX_BYTES
 } from '../archive-platform.mjs';
 import { displayUrl, isPublicAddress, validateUrlSyntax } from '../archive-policy.mjs';
 import { openArchive, videoStorageBudget } from '../archive.mjs';
@@ -3800,6 +3804,701 @@ test('平台视频：直链占用视频名额时平台作品排队等待，取�
     assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
   } finally {
     releaseDirect();
+    await archive.close();
+  }
+});
+
+function startFakeConnectUpstream(onConnect) {
+  const sockets = new Set();
+  const connects = [];
+  const ends = [];
+  const closes = [];
+  const server = http.createServer();
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  server.on('connect', (request, clientSocket, head) => {
+    sockets.add(clientSocket);
+    clientSocket.once('close', () => {
+      sockets.delete(clientSocket);
+      closes.push(request.url);
+    });
+    clientSocket.once('end', () => ends.push(request.url));
+    clientSocket.once('error', () => {});
+    connects.push({ authority: request.url, headers: request.headers });
+    onConnect?.({ request, clientSocket, head, connects });
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      resolve({
+        port,
+        connects,
+        ends,
+        closes,
+        sockets,
+        async close() {
+          for (const socket of sockets) {
+            try { socket.destroy(); } catch {}
+          }
+          sockets.clear();
+          await new Promise(done => {
+            try { server.close(() => done()); } catch { done(); }
+          });
+        }
+      });
+    });
+  });
+}
+
+function openProxyConnect(proxyUrl, authority) {
+  return new Promise((resolve, reject) => {
+    const port = Number(new URL(proxyUrl).port);
+    const socket = net.connect(port, '127.0.0.1', () => {
+      socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+    });
+    let buffer = Buffer.alloc(0);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(new Error('proxy connect timeout'));
+    }, 3000);
+    timer.unref?.();
+    const onData = chunk => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const end = buffer.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.removeListener('data', onData);
+      const header = buffer.subarray(0, end).toString('latin1');
+      resolve({
+        socket,
+        header,
+        statusLine: header.split('\r\n')[0] ?? '',
+        rest: buffer.subarray(end + 4)
+      });
+    };
+    socket.on('data', onData);
+    socket.once('error', error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+async function expectProxyStatus(proxyUrl, authority, statusLine) {
+  const result = await openProxyConnect(proxyUrl, authority);
+  result.socket.destroy();
+  assert.equal(result.statusLine, statusLine);
+}
+
+function startMockDns(handler) {
+  return new Promise((resolve, reject) => {
+    const socket = dgram.createSocket('udp4');
+    socket.on('message', (message, rinfo) => {
+      try {
+        const id = message.subarray(0, 2);
+        let offset = 12;
+        const labels = [];
+        while (offset < message.length && message[offset] !== 0) {
+          const length = message[offset];
+          labels.push(message.subarray(offset + 1, offset + 1 + length).toString('ascii'));
+          offset += 1 + length;
+        }
+        offset += 1;
+        const qtype = message.readUInt16BE(offset);
+        const question = message.subarray(12, offset + 4);
+        const host = labels.join('.').toLowerCase();
+        const result = handler(host, qtype) ?? {};
+        const rcode = Number.isInteger(result.rcode) ? result.rcode : 0;
+        const header = Buffer.alloc(12);
+        id.copy(header, 0);
+        header.writeUInt16BE(0x8180 | rcode, 2);
+        header.writeUInt16BE(1, 4);
+        const answers = qtype === 1 && Array.isArray(result.addresses) ? result.addresses : [];
+        const encoded = [];
+        for (const address of answers) {
+          const octets = String(address).split('.').map(Number);
+          if (octets.length !== 4 || octets.some(value => !Number.isInteger(value) || value < 0 || value > 255)) continue;
+          const answer = Buffer.alloc(16);
+          answer.writeUInt16BE(0xc00c, 0);
+          answer.writeUInt16BE(1, 2);
+          answer.writeUInt16BE(1, 4);
+          answer.writeUInt32BE(60, 6);
+          answer.writeUInt16BE(4, 10);
+          for (let index = 0; index < 4; index++) answer[12 + index] = octets[index];
+          encoded.push(answer);
+        }
+        header.writeUInt16BE(encoded.length, 6);
+        socket.send(Buffer.concat([header, question, ...encoded]), rinfo.port, rinfo.address);
+      } catch {}
+    });
+    socket.once('error', reject);
+    socket.bind(0, '127.0.0.1', () => resolve({
+      port: socket.address().port,
+      close: () => new Promise(done => {
+        try { socket.close(() => done()); } catch { done(); }
+      })
+    }));
+  });
+}
+
+test('平台受限代理 mihomo 模式：固定回环 DNS 与上游 CONNECT、校验全部地址、保留 Host/SNI、失败不降级与清理', async t => {
+  assert.deepEqual([...MIHOMO_DNS_SERVERS], ['127.0.0.1:1053']);
+  assert.deepEqual({ ...MIHOMO_UPSTREAM }, { host: '127.0.0.1', port: 7890 });
+  assert.equal(JSON.stringify({ MIHOMO_DNS_SERVERS, MIHOMO_UPSTREAM }).includes('9090'), false);
+
+  await t.test('HTTPS 与 HTTP 均经上游 CONNECT 且仅发送校验 IP:port，保留 SNI 与 Host，不触发直连', async t => {
+    const rawRequests = [];
+    const upstream = await startFakeConnectUpstream(({ request, clientSocket, head }) => {
+      if (request.url.endsWith(':80')) {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        let data = head?.length ? head.toString('latin1') : '';
+        const maybeRespond = () => {
+          if (!data.includes('\r\n\r\n')) return;
+          rawRequests.push(data);
+          clientSocket.write('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+          clientSocket.end();
+        };
+        clientSocket.on('data', chunk => {
+          data += chunk.toString('latin1');
+          maybeRespond();
+        });
+        maybeRespond();
+        return;
+      }
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) clientSocket.write(head);
+      clientSocket.on('data', chunk => clientSocket.write(chunk));
+    });
+    t.after(() => upstream.close());
+    const lookups = [];
+    const directConnects = [];
+    const proxy = await createRestrictedProxy({
+      lookup: async () => { throw new Error('system lookup must not run'); },
+      connect: () => { directConnects.push('direct'); throw new Error('direct connect must not run'); },
+      timeoutMs: 1000,
+      mihomo: {
+        resolve: async host => {
+          lookups.push(host);
+          if (host === 'allowed.qatopic.dev' || host === 'www.youtube.com') {
+            return [{ address: '93.184.216.34', family: 4 }];
+          }
+          return [];
+        },
+        upstream: { host: '127.0.0.1', port: upstream.port }
+      }
+    });
+    t.after(() => proxy.close());
+
+    const tunnel = await openProxyConnect(proxy.url, 'allowed.qatopic.dev:443');
+    assert.equal(tunnel.statusLine, 'HTTP/1.1 200 Connection Established');
+    tunnel.socket.write(Buffer.from('TLS-CLIENT-HELLO-SNI', 'latin1'));
+    const echoed = await new Promise((resolve, reject) => {
+      let data = '';
+      const timer = setTimeout(() => reject(new Error('echo timeout')), 1500);
+      tunnel.socket.on('data', chunk => {
+        data += chunk.toString('latin1');
+        if (data.includes('TLS-CLIENT-HELLO-SNI')) {
+          clearTimeout(timer);
+          resolve(data);
+        }
+      });
+      tunnel.socket.once('error', error => {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    assert.equal(echoed, 'TLS-CLIENT-HELLO-SNI');
+    tunnel.socket.destroy();
+    assert.equal(upstream.connects[0].authority, '93.184.216.34:443');
+    assert.equal(upstream.connects[0].headers.host, '93.184.216.34:443');
+
+    const httpResponse = await new Promise((resolve, reject) => {
+      const request = http.request({
+        host: '127.0.0.1',
+        port: Number(new URL(proxy.url).port),
+        method: 'GET',
+        path: 'http://www.youtube.com/watch?v=abc',
+        headers: { host: 'www.youtube.com' }
+      }, response => {
+        let body = '';
+        response.on('data', chunk => { body += chunk; });
+        response.on('end', () => resolve({ status: response.statusCode, body }));
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    assert.deepEqual(httpResponse, { status: 200, body: 'ok' });
+    assert.ok(upstream.connects.some(item => item.authority === '93.184.216.34:80'));
+    assert.equal(rawRequests.length, 1);
+    assert.match(rawRequests[0], /^GET \/watch\?v=abc HTTP\/1\.1\r\n/u);
+    assert.match(rawRequests[0], /\r\nhost: www\.youtube\.com\r\n/iu);
+    assert.deepEqual(lookups, ['allowed.qatopic.dev', 'www.youtube.com']);
+    assert.deepEqual(directConnects, []);
+  });
+
+  await t.test('校验失败、上游拒绝、超时与客户端取消均失败不降级并收干净', async t => {
+    const echo = await startFakeConnectUpstream(({ clientSocket }) => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      clientSocket.on('data', chunk => clientSocket.write(chunk));
+    });
+    t.after(() => echo.close());
+    const directLookups = [];
+    const directConnects = [];
+    const proxy = await createRestrictedProxy({
+      lookup: async () => { directLookups.push('lookup'); return [{ address: '93.184.216.34', family: 4 }]; },
+      connect: () => { directConnects.push('connect'); return new PassThrough(); },
+      timeoutMs: 600,
+      mihomo: {
+        resolve: async host => {
+          if (host === 'mixed.qatopic.dev') return [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.5', family: 4 }];
+          if (host === 'private.qatopic.dev') return [{ address: '10.0.0.5', family: 4 }];
+          if (host === 'empty.qatopic.dev') return [];
+          if (host === 'nxdomain.qatopic.dev') throw Object.assign(new Error('nx'), { code: 'ENOTFOUND' });
+          if (host === 'dnsdown.qatopic.dev') throw Object.assign(new Error('down'), { code: 'ECONNREFUSED' });
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        upstream: { host: '127.0.0.1', port: echo.port }
+      }
+    });
+    t.after(() => proxy.close());
+    await expectProxyStatus(proxy.url, 'mixed.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'private.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'empty.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'nxdomain.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'dnsdown.qatopic.dev:443', 'HTTP/1.1 502 Bad Gateway');
+    assert.equal(echo.connects.length, 0);
+    const denials = proxy.denials();
+    assert.ok(denials.includes('blocked_address'));
+    assert.ok(denials.includes('dns_failed'));
+    assert.ok(denials.includes('mihomo_unavailable'));
+    assert.deepEqual(directLookups, []);
+    assert.deepEqual(directConnects, []);
+
+    const reject = await startFakeConnectUpstream(({ clientSocket }) => {
+      clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    });
+    t.after(() => reject.close());
+    const rejectProxy = await createRestrictedProxy({
+      timeoutMs: 600,
+      mihomo: {
+        resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        upstream: { host: '127.0.0.1', port: reject.port }
+      }
+    });
+    t.after(() => rejectProxy.close());
+    await expectProxyStatus(rejectProxy.url, 'www.youtube.com:443', 'HTTP/1.1 502 Bad Gateway');
+    assert.ok(rejectProxy.denials().includes('mihomo_unavailable'));
+    const failedHttp = await new Promise((resolve, reject) => {
+      const request = http.request({
+        host: '127.0.0.1', port: Number(new URL(rejectProxy.url).port), method: 'GET',
+        path: 'http://www.youtube.com/x', headers: { host: 'www.youtube.com' }
+      }, response => {
+        response.resume();
+        response.on('end', () => resolve(response.statusCode));
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    assert.equal(failedHttp, 502);
+
+    const hang = await startFakeConnectUpstream(({ clientSocket }) => { clientSocket.resume(); });
+    t.after(() => hang.close());
+    const hangProxy = await createRestrictedProxy({
+      timeoutMs: 120,
+      mihomo: {
+        resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        upstream: { host: '127.0.0.1', port: hang.port }
+      }
+    });
+    t.after(() => hangProxy.close());
+    await expectProxyStatus(hangProxy.url, 'www.youtube.com:443', 'HTTP/1.1 502 Bad Gateway');
+    assert.ok(hangProxy.denials().includes('mihomo_unavailable'));
+    const hangEndDeadline = Date.now() + 1000;
+    while (hang.ends.length + hang.closes.length === 0 && Date.now() < hangEndDeadline) await sleep(10);
+    assert.equal(hang.ends.length + hang.closes.length, 1);
+
+    const cancelHang = await startFakeConnectUpstream(({ clientSocket }) => { clientSocket.resume(); });
+    t.after(() => cancelHang.close());
+    const cancelProxy = await createRestrictedProxy({
+      timeoutMs: 1500,
+      mihomo: {
+        resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        upstream: { host: '127.0.0.1', port: cancelHang.port }
+      }
+    });
+    t.after(() => cancelProxy.close());
+    const port = Number(new URL(cancelProxy.url).port);
+    await new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1', () => {
+        socket.write('CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n');
+      });
+      const deadline = Date.now() + 1500;
+      const timer = setInterval(() => {
+        if (cancelHang.connects.length > 0) {
+          clearInterval(timer);
+          socket.destroy();
+          resolve();
+        } else if (Date.now() > deadline) {
+          clearInterval(timer);
+          socket.destroy();
+          reject(new Error('upstream connect not observed'));
+        }
+      }, 10);
+      socket.on('error', () => {});
+    });
+    await sleep(80);
+    const cancelEndDeadline = Date.now() + 1000;
+    while (cancelHang.ends.length + cancelHang.closes.length === 0 && Date.now() < cancelEndDeadline) await sleep(10);
+    assert.equal(cancelHang.ends.length + cancelHang.closes.length, 1);
+    assert.equal(cancelProxy.denials().length, 0);
+  });
+
+  await t.test('未注入解析器时使用指定回环 DNS 服务器查询 A/AAAA 并校验全部地址', async t => {
+    const answers = new Map([
+      ['allowed.qatopic.dev', ['93.184.216.34']],
+      ['private.qatopic.dev', ['10.0.0.5']],
+      ['mixed.qatopic.dev', ['93.184.216.34', '10.0.0.5']]
+    ]);
+    const dns = await startMockDns(host => {
+      if (host === 'missing.qatopic.dev') return { rcode: 3 };
+      return { addresses: answers.get(host) ?? [] };
+    });
+    t.after(() => dns.close());
+    const upstream = await startFakeConnectUpstream(({ clientSocket }) => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    });
+    t.after(() => upstream.close());
+    const proxy = await createRestrictedProxy({
+      lookup: async () => { throw new Error('system lookup must not run'); },
+      connect: () => { throw new Error('direct connect must not run'); },
+      timeoutMs: 800,
+      mihomo: {
+        dnsServers: [`127.0.0.1:${dns.port}`],
+        upstream: { host: '127.0.0.1', port: upstream.port }
+      }
+    });
+    t.after(() => proxy.close());
+    const tunnel = await openProxyConnect(proxy.url, 'allowed.qatopic.dev:443');
+    assert.equal(tunnel.statusLine, 'HTTP/1.1 200 Connection Established');
+    tunnel.socket.destroy();
+    assert.equal(upstream.connects[0].authority, '93.184.216.34:443');
+    await expectProxyStatus(proxy.url, 'private.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'mixed.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'missing.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    assert.ok(proxy.denials().includes('blocked_address'));
+    assert.ok(proxy.denials().includes('dns_failed'));
+
+    await dns.close();
+    const downProxy = await createRestrictedProxy({
+      timeoutMs: 220,
+      mihomo: {
+        dnsServers: [`127.0.0.1:${dns.port}`],
+        upstream: { host: '127.0.0.1', port: upstream.port }
+      }
+    });
+    t.after(() => downProxy.close());
+    await expectProxyStatus(downProxy.url, 'allowed.qatopic.dev:443', 'HTTP/1.1 502 Bad Gateway');
+    assert.ok(downProxy.denials().includes('mihomo_unavailable'));
+  });
+});
+
+const SYNTH_COOKIE_TEXT = [
+  '# Netscape HTTP Cookie File',
+  '.youtube.com\tTRUE\t/\tTRUE\t1800000000\tSYNTH_SID\tSYNTH_VALUE_123',
+  '#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSID\tSYNTH_VALUE_456',
+  ''
+].join('\n');
+
+async function writeCookieSource(t, content, { mode = 0o600 } = {}) {
+  const dir = await tempDir(t, 'shiji-cookie-source-');
+  const file = path.join(dir, 'cookies.txt');
+  await writeFile(file, content, { mode });
+  try { await chmod(file, mode); } catch {}
+  return { dir, file };
+}
+
+test('YouTube 登录文件纯校验：Netscape 格式、域范围、大小与拒绝任意域/过宽域', () => {
+  assert.equal(YOUTUBE_COOKIES_MAX_BYTES, 64 * 1024);
+  assert.equal(isYoutubeCookieDomain('youtube.com'), true);
+  assert.equal(isYoutubeCookieDomain('.youtube.com'), true);
+  assert.equal(isYoutubeCookieDomain('www.youtube.com'), true);
+  assert.equal(isYoutubeCookieDomain('.m.youtube.com'), true);
+  assert.equal(isYoutubeCookieDomain('#HttpOnly_.youtube.com'), true);
+  for (const rejected of [
+    '.google.com', '.com', 'com', 'youtube.com.evil.com', 'evil-youtube.com', 'notyoutube.com',
+    'youtu.be', '*.youtube.com', '127.0.0.1', '[::1]', '', '.', '..youtube.com', 'youtube..com',
+    'youtube.com.', ' youtube.com ', '.youtube.com.evil', '#HttpOnly_evil.com'
+  ]) {
+    assert.equal(isYoutubeCookieDomain(rejected), false, rejected);
+  }
+  assert.deepEqual(validateYouTubeCookieText(SYNTH_COOKIE_TEXT), { ok: true, count: 2 });
+  const bomAndCrlf = '﻿# Netscape HTTP Cookie File\r\n\r\n# comment\r\nwww.youtube.com\tTRUE\t/\tFALSE\t0\tA\t1\r\nm.youtube.com\tfalse\t/feed\tfalse\t123\tB\t2\r\n';
+  assert.deepEqual(validateYouTubeCookieText(bomAndCrlf), { ok: true, count: 2 });
+  assert.deepEqual(validateYouTubeCookieText(''), { ok: false, reason: 'empty' });
+  assert.deepEqual(validateYouTubeCookieText('# Netscape HTTP Cookie File\n# only comment\n\n'), { ok: false, reason: 'empty' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tvalue\textra\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tSID\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tYES\t/\tTRUE\t0\tSID\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tYES\t0\tSID\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\tfeed\tTRUE\t0\tSID\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t-1\tSID\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\t\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tBAD NAME\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText(`.youtube.com\tTRUE\t/\tTRUE\t0\tSID\t${'a'.repeat(4097)}\n`), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0000ue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText(`.youtube.com\tTRUE\t/\tTRUE\t0\tSID\t${'a'.repeat(YOUTUBE_COOKIES_MAX_BYTES)}\n`), { ok: false, reason: 'size' });
+  assert.deepEqual(validateYouTubeCookieText('.google.com\tTRUE\t/\tTRUE\t0\tSID\tx\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\ty\n'), { ok: false, reason: 'domain' });
+  assert.deepEqual(validateYouTubeCookieText('.com\tTRUE\t/\tTRUE\t0\tSID\tx\n'), { ok: false, reason: 'domain' });
+});
+
+test('YouTube 专用登录文件：合成有效文件只读复制到私有临时目录并清理，非 YouTube 不读取', async t => {
+  const source = await writeCookieSource(t, SYNTH_COOKIE_TEXT);
+  const staging = await makePlatformStaging(t, 'shiji-platform-cookie-ok-');
+  const stagingReal = await realpath(staging);
+  const fakeBody = fakeMp4Bytes('C', 2048);
+  const observed = [];
+  const tool = createFakePlatformTool({
+    metadataSequence: [async ({ invocation }) => {
+      observed.push({ phase: 'metadata', args: [...invocation.args] });
+      return platformMetadataFor();
+    }],
+    download: async ({ invocation, template, close }) => {
+      observed.push({ phase: 'download', args: [...invocation.args] });
+      const cookieIndex = invocation.args.indexOf('--cookies');
+      assert.ok(cookieIndex >= 0);
+      const copyPath = invocation.args[cookieIndex + 1];
+      assert.notEqual(copyPath, source.file);
+      assert.ok(copyPath.startsWith(path.join(stagingReal, 'work') + path.sep));
+      assert.equal(await readFile(copyPath, 'utf8'), SYNTH_COOKIE_TEXT);
+      await writeFile(template, fakeBody);
+      close(0, null);
+    }
+  });
+  const result = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: tool.spawn, youtubeCookies: source.file
+  }).download(platformAdapterJob(staging));
+  assert.equal(result.status, 'staged', JSON.stringify(result));
+  assert.equal(observed.length, 2);
+  for (const call of observed) {
+    const cookieIndex = call.args.indexOf('--cookies');
+    assert.ok(cookieIndex >= 0);
+    assert.ok(call.args[cookieIndex + 1].startsWith(path.join(stagingReal, 'work') + path.sep));
+    assert.equal(call.args.includes(source.file), false);
+  }
+  const copyPath = observed[0].args[observed[0].args.indexOf('--cookies') + 1];
+  assert.equal(await lstat(copyPath).catch(() => null), null);
+  assert.equal(JSON.stringify(result).includes(source.file), false);
+  assert.equal(JSON.stringify(result).includes('SYNTH_VALUE'), false);
+  assert.equal(JSON.stringify(result).includes('Netscape'), false);
+  assert.equal(await readFile(source.file, 'utf8'), SYNTH_COOKIE_TEXT);
+  assert.deepEqual(await readdir(staging), ['platform.mp4']);
+
+  const douyinStaging = await makePlatformStaging(t, 'shiji-platform-cookie-douyin-');
+  const douyinTool = createFakePlatformTool({
+    metadataSequence: [platformMetadataFor()],
+    download: async ({ invocation, template, close }) => {
+      assert.equal(invocation.args.includes('--cookies'), false);
+      await writeFile(template, fakeMp4Bytes('Y', 1024));
+      close(0, null);
+    }
+  });
+  const douyinResult = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp',
+    spawn: douyinTool.spawn,
+    youtubeCookies: path.join(stagingReal, 'missing-cookies.txt')
+  }).download(platformAdapterJob(douyinStaging, {
+    url: 'https://www.douyin.com/video/7300000000000000001',
+    platform: 'douyin',
+    workId: '7300000000000000001',
+    originalUrl: 'https://www.douyin.com/video/7300000000000000001'
+  }));
+  assert.equal(douyinResult.status, 'staged', JSON.stringify(douyinResult));
+  for (const call of douyinTool.invocations) assert.equal(call.args.includes('--cookies'), false);
+  assert.deepEqual(await readdir(douyinStaging), ['platform.mp4']);
+});
+
+test('YouTube 登录文件校验失败安全失败：路径、缺失、目录、权限、大小、符号链接、格式与域范围', async t => {
+  const valid = await writeCookieSource(t, SYNTH_COOKIE_TEXT);
+  const invalidCases = [
+    { name: 'relative', value: 'cookies.txt' },
+    { name: 'missing', value: path.join(await tempDir(t, 'shiji-cookie-missing-'), 'nope.txt') },
+    { name: 'directory', value: await tempDir(t, 'shiji-cookie-dir-') },
+    { name: 'format', value: (await writeCookieSource(t, 'not a netscape cookie file\n')).file },
+    { name: 'foreign', value: (await writeCookieSource(t, '.google.com\tTRUE\t/\tTRUE\t0\tSID\tx\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\ty\n')).file },
+    { name: 'broad', value: (await writeCookieSource(t, '.com\tTRUE\t/\tTRUE\t0\tSID\tx\n')).file },
+    { name: 'oversize', value: (await writeCookieSource(t, `.youtube.com\tTRUE\t/\tTRUE\t0\tSID\t${'a'.repeat(YOUTUBE_COOKIES_MAX_BYTES)}\n`)).file },
+    { name: 'nul', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0000ue\n')).file }
+  ];
+  const linkPath = path.join(await tempDir(t, 'shiji-cookie-link-'), 'link.txt');
+  try {
+    await symlink(valid.file, linkPath);
+    invalidCases.push({ name: 'symlink', value: linkPath });
+  } catch {}
+  if (process.platform !== 'win32') {
+    const open = await writeCookieSource(t, SYNTH_COOKIE_TEXT, { mode: 0o644 });
+    invalidCases.push({ name: 'permissions', value: open.file });
+  }
+  for (const item of invalidCases) {
+    const staging = await makePlatformStaging(t, `shiji-platform-cookie-invalid-${item.name}-`);
+    const tool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download: async ({ template, close }) => {
+        await writeFile(template, fakeMp4Bytes('I', 1024));
+        close(0, null);
+      }
+    });
+    const result = await createPlatformAdapter({
+      ytdlpPath: 'fake-yt-dlp', spawn: tool.spawn, youtubeCookies: item.value
+    }).download(platformAdapterJob(staging));
+    assert.deepEqual(result, { status: 'failed', reason: 'youtube_cookies_invalid', retryable: false }, item.name);
+    assert.equal(tool.invocations.length, 0, item.name);
+    assert.deepEqual(await readdir(staging), [], item.name);
+    assert.equal(JSON.stringify(result).includes(item.value), false, item.name);
+  }
+});
+
+test('YouTube 登录验证与登录文件错误分类：匿名可重试提示、无效安全失败、不泄露路径与 stderr', async t => {
+  const loginStderr = 'ERROR: [youtube] abc: Sign in to confirm you\'re not a bot. Use --cookies-from-browser or --cookies for the authentication.\n';
+  const stagingAnon = await makePlatformStaging(t, 'shiji-platform-login-anon-');
+  const toolAnon = createFakePlatformTool({ metadataSequence: [{ exitCode: 1, stderr: loginStderr }] });
+  const anonymous = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: toolAnon.spawn })
+    .download(platformAdapterJob(stagingAnon));
+  assert.deepEqual(anonymous, { status: 'failed', reason: 'youtube_login_required', retryable: true });
+  assert.equal(JSON.stringify(anonymous).includes('Sign in'), false);
+  assert.equal(JSON.stringify(anonymous).includes('cookies-from-browser'), false);
+  assert.equal(toolAnon.invocations.length, 1);
+  assert.deepEqual(await readdir(stagingAnon), []);
+
+  const source = await writeCookieSource(t, SYNTH_COOKIE_TEXT);
+  const stagingExpired = await makePlatformStaging(t, 'shiji-platform-login-expired-');
+  const toolExpired = createFakePlatformTool({ metadataSequence: [{ exitCode: 1, stderr: loginStderr }] });
+  const expired = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: toolExpired.spawn, youtubeCookies: source.file
+  }).download(platformAdapterJob(stagingExpired));
+  assert.deepEqual(expired, { status: 'failed', reason: 'youtube_login_required', retryable: true });
+  assert.equal(JSON.stringify(expired).includes(source.file), false);
+  assert.equal(JSON.stringify(expired).includes('SYNTH_VALUE'), false);
+  assert.equal(toolExpired.invocations.length, 1);
+  assert.deepEqual(await readdir(stagingExpired), []);
+
+  const stagingDownload = await makePlatformStaging(t, 'shiji-platform-login-download-');
+  const toolDownload = createFakePlatformTool({
+    metadataSequence: [platformMetadataFor()],
+    download: async ({ child, close }) => {
+      child.stderr.emit('data', Buffer.from(loginStderr));
+      close(1, null);
+    }
+  });
+  const downloadLogin = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: toolDownload.spawn })
+    .download(platformAdapterJob(stagingDownload));
+  assert.deepEqual(downloadLogin, { status: 'failed', reason: 'youtube_login_required', retryable: true });
+  assert.equal(toolDownload.invocations.length, 2);
+  assert.deepEqual(await readdir(stagingDownload), []);
+
+  const stagingCookieError = await makePlatformStaging(t, 'shiji-platform-cookie-tool-error-');
+  const cookieErrorStderr = 'ERROR: does not look like a Netscape format cookies file\n';
+  const toolCookieError = createFakePlatformTool({ metadataSequence: [{ exitCode: 1, stderr: cookieErrorStderr }] });
+  const cookieError = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: toolCookieError.spawn, youtubeCookies: source.file
+  }).download(platformAdapterJob(stagingCookieError));
+  assert.deepEqual(cookieError, { status: 'failed', reason: 'youtube_cookies_invalid', retryable: false });
+  assert.equal(JSON.stringify(cookieError).includes(source.file), false);
+  assert.equal(JSON.stringify(cookieError).includes('Netscape'), false);
+  assert.deepEqual(await readdir(stagingCookieError), []);
+
+  const stagingDouyin = await makePlatformStaging(t, 'shiji-platform-login-douyin-');
+  const toolDouyin = createFakePlatformTool({ metadataSequence: [{ exitCode: 1, stderr: loginStderr }] });
+  const douyinLogin = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: toolDouyin.spawn })
+    .download(platformAdapterJob(stagingDouyin, {
+      url: 'https://www.douyin.com/video/7300000000000000001',
+      platform: 'douyin',
+      workId: '7300000000000000001',
+      originalUrl: 'https://www.douyin.com/video/7300000000000000001'
+    }));
+  assert.deepEqual(douyinLogin, { status: 'failed', reason: 'platform_failed', retryable: true });
+  assert.deepEqual(await readdir(stagingDouyin), []);
+});
+
+test('平台适配器视频出口开关：仅显式开启时向受限代理传递 mihomo，默认不变', async t => {
+  const captured = [];
+  const fakeProxy = { url: 'http://127.0.0.1:1', denials: () => [], close: async () => {} };
+  const runWith = async (videoMihomo, prefix) => {
+    const staging = await makePlatformStaging(t, prefix);
+    const tool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download: async ({ template, close }) => {
+        await writeFile(template, fakeMp4Bytes('M', 1024));
+        close(0, null);
+      }
+    });
+    const result = await createPlatformAdapter({
+      ytdlpPath: 'fake-yt-dlp',
+      spawn: tool.spawn,
+      videoMihomo,
+      createProxy: async options => {
+        captured.push(options);
+        return fakeProxy;
+      }
+    }).download(platformAdapterJob(staging));
+    assert.equal(result.status, 'staged', JSON.stringify(result));
+  };
+  await runWith(true, 'shiji-platform-mihomo-on-');
+  assert.equal(captured.at(-1).mihomo, true);
+  await runWith(false, 'shiji-platform-mihomo-off-');
+  assert.equal(Object.hasOwn(captured.at(-1), 'mihomo'), false);
+  const previous = process.env.JOURNAL_VIDEO_MIHOMO;
+  process.env.JOURNAL_VIDEO_MIHOMO = '1';
+  try {
+    await runWith(undefined, 'shiji-platform-mihomo-env-');
+    assert.equal(captured.at(-1).mihomo, true);
+  } finally {
+    if (previous === undefined) delete process.env.JOURNAL_VIDEO_MIHOMO;
+    else process.env.JOURNAL_VIDEO_MIHOMO = previous;
+  }
+});
+
+test('平台视频：YouTube 登录相关失败原因码经活动接口准确返回且不泄露路径或内容', async t => {
+  const vaultDir = await tempDir(t, 'shiji-platform-login-reason-');
+  const vault = await openVault(vaultDir);
+  const adapter = createFakePlatformAdapter(async job => {
+    if (job.workId === 'yyyyyyyyyyy') return { status: 'failed', reason: 'youtube_login_required', retryable: true };
+    return { status: 'failed', reason: 'youtube_cookies_invalid', retryable: false };
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    validateVideo: validatePlatformVideo,
+    platformAdapter: adapter
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const id = crypto.randomUUID();
+    const posted = await sendMessage(env, {
+      id,
+      text: '登录 https://www.youtube.com/watch?v=yyyyyyyyyyy 文件 https://www.youtube.com/watch?v=zzzzzzzzzzz'
+    });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    const failed = await waitForLink(env, id, link => link.status === 'failed', 5000);
+    const login = failed.links.find(link => link.linkIndex === 0);
+    const invalid = failed.links.find(link => link.linkIndex === 1);
+    assert.equal(login.errorCode, 'youtube_login_required');
+    assert.match(login.reason, /登录验证/u);
+    assert.match(login.reason, /重试/u);
+    assert.equal(login.canRetry, true);
+    assert.equal(invalid.errorCode, 'youtube_cookies_invalid');
+    assert.match(invalid.reason, /登录文件不可用/u);
+    assert.equal(JSON.stringify(failed).includes('/home/'), false);
+    assert.equal(JSON.stringify(failed).includes('cookies.txt'), false);
+  } finally {
     await archive.close();
   }
 });
