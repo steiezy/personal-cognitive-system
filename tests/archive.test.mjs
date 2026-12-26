@@ -2650,6 +2650,14 @@ test('平台识别与 R81 选档：单作品主机路径、六组清晰度、竖
   assert.equal(mixedKnown360.ok, true);
   assert.equal(mixedKnown360.videoFormatId, 'v360');
   assert.equal(mixedKnown360.needsSizeRecheck, true);
+  const overLimitMixed = selectFromMetadata(platformMetadataFor({
+    formats: [
+      platformFormatInfo('v360', 640, 360, { filesize: 9000 }),
+      { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 1000 },
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+    ]
+  }), { byteLimit: 5000 });
+  assert.equal(overLimitMixed.code, 'too_large');
 
   assert.equal(selectFromMetadata({
     formats: [
@@ -2945,6 +2953,137 @@ test('平台适配器：固定参数与隔离环境、R81 精确格式下载、�
     assert.equal(noRecheck.result.status, 'staged', JSON.stringify(noRecheck.result));
     assert.equal(noRecheck.result.metadata.selected.formatSelector, 'v360+a140');
     assert.equal(noRecheck.tool.invocations.length, 2);
+  });
+
+  await t.test('混合已知未知补查失败时保留取消安全阻断与明确不可用超限结果，禁止继续下载', async t => {
+    const mixedMetadata = platformMetadataFor({
+      formats: [
+        platformFormatInfo('v360', 640, 360, { filesize: 5000 }),
+        { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 7000 },
+        { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+      ]
+    });
+    const runCase = async (prefix, metadataSequence, { jobOverrides = {}, adapterOptions = {} } = {}) => {
+      const staging = await makePlatformStaging(t, prefix);
+      const tool = createFakePlatformTool({
+        metadataSequence,
+        download: async ({ template, close }) => {
+          await writeFile(template, fakeMp4Bytes('N', 2048));
+          close(0, null);
+        }
+      });
+      const result = await createPlatformAdapter({
+        ytdlpPath: 'fake-yt-dlp',
+        spawn: tool.spawn,
+        ...adapterOptions
+      }).download(platformAdapterJob(staging, jobOverrides));
+      return { result, tool, staging };
+    };
+
+    const playlist = await runCase('shiji-platform-adapter-recheck-playlist-', [
+      mixedMetadata,
+      { _type: 'playlist', entries: [platformMetadataFor()] }
+    ]);
+    assert.deepEqual(playlist.result, { status: 'failed', reason: 'platform_unsupported_target', retryable: false });
+    assert.equal(playlist.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(playlist.staging), []);
+
+    const live = await runCase('shiji-platform-adapter-recheck-live-', [
+      mixedMetadata,
+      platformMetadataFor({ is_live: true })
+    ]);
+    assert.deepEqual(live.result, { status: 'failed', reason: 'platform_live_unsupported', retryable: false });
+    assert.equal(live.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(live.staging), []);
+
+    const tooLong = await runCase('shiji-platform-adapter-recheck-toolong-', [
+      mixedMetadata,
+      platformMetadataFor({ duration: 999999 })
+    ]);
+    assert.deepEqual(tooLong.result, { status: 'failed', reason: 'video_too_long', retryable: false });
+    assert.equal(tooLong.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(tooLong.staging), []);
+
+    const overBytes = await runCase('shiji-platform-adapter-recheck-overbytes-', [
+      mixedMetadata,
+      platformMetadataFor({
+        formats: [
+          platformFormatInfo('v360', 640, 360, { filesize: 9 * 1024 * 1024 }),
+          { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 7000 },
+          { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+        ]
+      })
+    ]);
+    assert.deepEqual(overBytes.result, { status: 'failed', reason: 'too_large', retryable: false });
+    assert.equal(overBytes.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(overBytes.staging), []);
+
+    const diskMixedMetadata = platformMetadataFor({
+      formats: [
+        platformFormatInfo('v360', 640, 360, { filesize: 5000 }),
+        { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 5500 },
+        { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+      ]
+    });
+    const diskLimited = await runCase('shiji-platform-adapter-recheck-disk-limited-', [
+      diskMixedMetadata,
+      platformMetadataFor({
+        formats: [
+          platformFormatInfo('v360', 640, 360, { filesize: 9000 }),
+          { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 5500 },
+          { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+        ]
+      })
+    ], { jobOverrides: { byteLimit: 6000, limits: { maxVideoBytes: 8 * 1024 * 1024, maxVideoDurationMs: 3600000 } } });
+    assert.deepEqual(diskLimited.result, { status: 'failed', reason: 'storage_full', retryable: true });
+    assert.equal(diskLimited.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(diskLimited.staging), []);
+
+    const unavailable = await runCase('shiji-platform-adapter-recheck-unavailable-', [
+      mixedMetadata,
+      platformMetadataFor({
+        formats: [
+          platformFormatInfo('v360', 640, 360, { filesize: 5000, has_drm: true }),
+          { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 7000 },
+          { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+        ]
+      })
+    ]);
+    assert.deepEqual(unavailable.result, { status: 'failed', reason: 'platform_format_unavailable', retryable: false });
+    assert.equal(unavailable.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(unavailable.staging), []);
+
+    const blocked = await runCase('shiji-platform-adapter-recheck-blocked-', [
+      mixedMetadata,
+      { exitCode: 1, stderr: 'ERROR: network blocked' }
+    ], {
+      adapterOptions: {
+        createProxy: async () => ({
+          url: 'http://127.0.0.1:1',
+          denials: () => ['blocked_address'],
+          close: async () => {}
+        })
+      }
+    });
+    assert.deepEqual(blocked.result, { status: 'failed', reason: 'blocked_address', retryable: false });
+    assert.equal(blocked.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(blocked.staging), []);
+
+    const cancelStaging = await makePlatformStaging(t, 'shiji-platform-adapter-recheck-cancel-');
+    const cancelTool = createFakePlatformTool({ metadataSequence: [mixedMetadata, { hang: true }] });
+    const controller = new AbortController();
+    const cancelPromise = createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: cancelTool.spawn })
+      .download(platformAdapterJob(cancelStaging, { signal: controller.signal }));
+    const recheckDeadline = Date.now() + 2000;
+    while (cancelTool.invocations.length < 2 && Date.now() < recheckDeadline) await sleep(10);
+    assert.equal(cancelTool.invocations.length, 2);
+    controller.abort();
+    const cancelled = await cancelPromise;
+    assert.equal(cancelled.status, 'failed');
+    assert.equal(cancelled.reason, 'aborted');
+    assert.equal(cancelTool.invocations.length, 2);
+    assert.equal(cancelTool.invocations[1].child.killed, true);
+    assert.deepEqual(await readdir(cancelStaging), []);
   });
 
   await t.test('工具缺失、取消、超时、退出失败、缺失产物与超限均明确失败并清理暂存', async t => {

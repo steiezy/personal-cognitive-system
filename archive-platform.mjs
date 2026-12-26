@@ -347,8 +347,8 @@ export function selectPlatformFormat({
   }
 
   if (!eligible.length) {
-    if (unknownSize) return { ok: false, code: "size_unknown" };
     if (tooLarge) return { ok: false, code: "too_large" };
+    if (unknownSize) return { ok: false, code: "size_unknown" };
     if (audioMissing) return { ok: false, code: "audio_unavailable" };
     return { ok: false, code: "no_video_format" };
   }

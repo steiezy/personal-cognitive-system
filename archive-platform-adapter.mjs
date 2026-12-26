@@ -18,6 +18,12 @@ const DENIAL_PASSTHROUGH = Object.freeze(new Set([
   "blocked_address", "blocked_hostname", "credentials_url", "invalid_url",
   "unsupported_protocol", "dns_failed"
 ]));
+// A metadata re-check may fall back to an already valid known-size selection
+// only for transient query failures. Cancellation, safety blocks, explicit
+// unavailability and limit results must stop before downloading.
+const RECHECK_FALLBACK_REASONS = Object.freeze(new Set([
+  "platform_failed", "platform_timeout", "dns_failed"
+]));
 
 function failed(reason, retryable = true) {
   return { status: "failed", reason, retryable };
@@ -366,14 +372,12 @@ export function createPlatformAdapter({
       if (needsRecheck) {
         const recheck = await fetchMetadata();
         if (recheck.failure) {
-          if (!selection.ok) return recheck.failure;
+          const fallbackAllowed = selection.ok && RECHECK_FALLBACK_REASONS.has(recheck.failure.reason);
+          if (!fallbackAllowed) return recheck.failure;
         } else {
           const merged = mergePlatformCandidates(normalized, recheck.metadata);
-          const mergedSelection = selectFor(merged);
-          if (mergedSelection.ok || !selection.ok) {
-            normalized = merged;
-            selection = mergedSelection;
-          }
+          normalized = merged;
+          selection = selectFor(merged);
         }
       }
       if (!selection.ok) return mapSelectionFailure(selection.code, byteLimit, maxVideoBytes);
