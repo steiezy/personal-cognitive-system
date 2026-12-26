@@ -10,10 +10,61 @@ import {
 
 export const PLATFORM_ADAPTER_LIMITS = Object.freeze({
   metadataTimeoutMs: 60000,
-  metadataStdoutLimitBytes: 32 * 1024 * 1024,
+  metadataStdoutLimitBytes: 128 * 1024 * 1024,
   stderrLimitBytes: 64 * 1024,
   downloadOutputLimitBytes: 64 * 1024
 });
+
+const METADATA_PLAYLIST_TAG = "PLAYLIST\t";
+const METADATA_INFO_TAG = "INFO\t";
+const METADATA_FORMATS_TAG = "FORMATS\t";
+const METADATA_PLAYLIST_FIELDS = "_type,title,playlist_count";
+const METADATA_INFO_FIELDS = "_type,title,duration,is_live,live_status";
+const METADATA_FORMAT_FIELDS = "format_id,ext,vcodec,acodec,width,height,fps,tbr,filesize,filesize_approx,protocol,format_note,has_drm";
+
+// Parse the compact, labeled JSON lines printed by metadataArgs. Multiple
+// INFO/FORMATS blocks or an explicit playlist marker mean the URL resolved to
+// more than one work and must stop before any download.
+export function parsePlatformMetadataOutput(stdout) {
+  let info = null;
+  let formats = null;
+  for (const line of String(stdout ?? "").split(/\r?\n/u)) {
+    if (!line) continue;
+    if (line.startsWith(METADATA_PLAYLIST_TAG)) return { ok: false, code: "unsupported_target" };
+    if (line.startsWith(METADATA_INFO_TAG)) {
+      if (info) return { ok: false, code: "unsupported_target" };
+      let parsed;
+      try {
+        parsed = JSON.parse(line.slice(METADATA_INFO_TAG.length));
+      } catch {
+        return { ok: false, code: "invalid" };
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false, code: "invalid" };
+      }
+      if (parsed._type === "playlist" || Array.isArray(parsed.entries)) {
+        return { ok: false, code: "unsupported_target" };
+      }
+      info = parsed;
+      continue;
+    }
+    if (line.startsWith(METADATA_FORMATS_TAG)) {
+      if (formats) return { ok: false, code: "unsupported_target" };
+      let parsed;
+      try {
+        parsed = JSON.parse(line.slice(METADATA_FORMATS_TAG.length));
+      } catch {
+        return { ok: false, code: "invalid" };
+      }
+      if (!Array.isArray(parsed)) return { ok: false, code: "invalid" };
+      formats = parsed;
+      continue;
+    }
+    return { ok: false, code: "invalid" };
+  }
+  if (!info || !formats) return { ok: false, code: "invalid" };
+  return { ok: true, metadata: { ...info, formats } };
+}
 
 const DENIAL_PASSTHROUGH = Object.freeze(new Set([
   "blocked_address", "blocked_hostname", "credentials_url", "invalid_url",
@@ -94,7 +145,9 @@ function metadataArgs(url, proxyUrl, jsRuntime, cookiesFile) {
     "--no-cache-dir",
     "--no-mtime",
     "--skip-download",
-    "--dump-single-json",
+    "--print", "playlist:" + METADATA_PLAYLIST_TAG + `%(.{${METADATA_PLAYLIST_FIELDS}})j`,
+    "--print", "video:" + METADATA_INFO_TAG + `%(.{${METADATA_INFO_FIELDS}})j`,
+    "--print", "video:" + METADATA_FORMATS_TAG + `%(formats.:.{${METADATA_FORMAT_FIELDS}})j`,
     "--proxy", proxyUrl,
     "--socket-timeout", "15",
     "--retries", "2",
@@ -186,17 +239,55 @@ async function prepareYoutubeCookies(sourcePath, workDir) {
   }
 }
 
-async function treeBytes(directory) {
-  let total = 0;
+async function collectWorkFiles(directory, relative, files) {
   const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     const full = path.join(directory, entry.name);
+    const rel = relative ? `${relative}/${entry.name}` : entry.name;
     const info = await lstat(full).catch(() => null);
     if (!info || info.isSymbolicLink()) continue;
-    if (info.isDirectory()) total += await treeBytes(full);
-    else if (info.isFile()) total += info.size;
+    if (info.isDirectory()) {
+      if (!relative && entry.name === "cookies") continue;
+      await collectWorkFiles(full, rel, files);
+    } else if (info.isFile()) {
+      files.push({ relative: rel, size: info.size });
+    }
   }
-  return total;
+  return files;
+}
+
+export function classifyPlatformWorkFiles(files) {
+  let trackBytes = 0;
+  let outputBytes = 0;
+  for (const file of Array.isArray(files) ? files : []) {
+    const size = Number.isSafeInteger(file?.size) && file.size >= 0 ? file.size : 0;
+    const relative = typeof file?.relative === "string" ? file.relative : "";
+    if (relative === "media.mp4" || relative === "media.temp.mp4") outputBytes += size;
+    else trackBytes += size;
+  }
+  return { trackBytes, outputBytes, peakBytes: trackBytes + outputBytes };
+}
+
+export async function measurePlatformWork(workDir) {
+  return classifyPlatformWorkFiles(await collectWorkFiles(workDir, "", []));
+}
+
+export function platformUsageViolation(usage, limits = {}) {
+  const numberOr = (value, fallback) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+  const maxVideo = numberOr(limits.maxVideoBytes, Infinity);
+  const maxTrack = numberOr(limits.maxPlatformTrackBytes, maxVideo);
+  const maxPeak = numberOr(limits.maxPlatformMergePeakBytes,
+    Number.isFinite(maxVideo) && Number.isFinite(maxTrack) ? maxVideo + maxTrack : Infinity);
+  const finalLimit = numberOr(limits.byteLimit, maxVideo);
+  const trackLimit = numberOr(limits.trackLimit, Math.min(maxTrack, finalLimit));
+  const peakLimit = numberOr(limits.peakLimit, maxPeak);
+  const track = numberOr(usage?.trackBytes, 0);
+  const output = numberOr(usage?.outputBytes, 0);
+  const peak = numberOr(usage?.peakBytes, track + output);
+  if (output > maxVideo || track > maxTrack || peak > maxPeak) return "too_large";
+  if (output > finalLimit || track > trackLimit || peak > peakLimit) return "storage_full";
+  return null;
 }
 
 function mapSelectionFailure(code, byteLimit, maxVideoBytes) {
@@ -234,6 +325,9 @@ function classifyToolFailure(stderr, proxy, { platform = "", cookiesConfigured =
   }
   if (platform === "youtube" && looksLikeYoutubeLoginRequired(text)) {
     return failed("youtube_login_required", true);
+  }
+  if (/drm protected|has_drm/iu.test(text)) {
+    return failed("platform_format_unavailable", false);
   }
   if (/(?:requested )?formats? (?:is |are )?not available|format .* not available/iu.test(text)) {
     return failed("platform_format_unavailable", false);
@@ -302,17 +396,32 @@ export function createPlatformAdapter({
       let killedReason = null;
       let stdoutBytes = 0;
       let stdoutOverflow = false;
-      const stdoutChunks = [];
+      let stdoutDecodeFailed = false;
+      const stdoutDecoder = new TextDecoder("utf-8", { fatal: true });
+      const stdoutParts = [];
       let stderrBytes = 0;
       const stderrChunks = [];
-      const decodeChunks = (chunks, bytes, fatal) => {
-        if (bytes < 1) return "";
-        const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bytes);
-        try {
-          return new TextDecoder("utf-8", { fatal }).decode(combined);
-        } catch {
+      const finishStdout = () => {
+        if (stdoutOverflow || stdoutDecodeFailed) {
+          stdoutParts.length = 0;
           return null;
         }
+        try {
+          const tail = stdoutDecoder.decode();
+          if (tail) stdoutParts.push(tail);
+          const text = stdoutParts.length === 1 ? stdoutParts[0] : stdoutParts.join("");
+          stdoutParts.length = 0;
+          return text;
+        } catch {
+          stdoutParts.length = 0;
+          return null;
+        }
+      };
+      const decodeStderr = () => {
+        if (stderrBytes < 1) return "";
+        const combined = stderrChunks.length === 1 ? stderrChunks[0] : Buffer.concat(stderrChunks, stderrBytes);
+        stderrChunks.length = 0;
+        return new TextDecoder("utf-8").decode(combined);
       };
       const finish = outcome => {
         if (settled) return;
@@ -371,13 +480,22 @@ export function createPlatformAdapter({
       };
       collect(child.stdout, buffer => {
         if (settled || killedReason || stdoutOverflow) return;
-        if (stdoutBytes + buffer.length > stdoutLimit) {
+        const nextBytes = stdoutBytes + buffer.length;
+        if (nextBytes > stdoutLimit) {
           stdoutOverflow = true;
+          stdoutParts.length = 0;
           if (enforceStdoutLimit) terminate("output_limit");
           return;
         }
-        stdoutChunks.push(buffer);
-        stdoutBytes += buffer.length;
+        stdoutBytes = nextBytes;
+        if (stdoutDecodeFailed) return;
+        try {
+          const text = stdoutDecoder.decode(buffer, { stream: true });
+          if (text) stdoutParts.push(text);
+        } catch {
+          stdoutDecodeFailed = true;
+          stdoutParts.length = 0;
+        }
       });
       collect(child.stderr, buffer => {
         if (settled || killedReason || stderrBytes >= stderrLimit) return;
@@ -403,8 +521,8 @@ export function createPlatformAdapter({
             kind: "exit",
             code: code ?? -1,
             signal: childSignal ?? null,
-            stdout: stdoutOverflow ? null : decodeChunks(stdoutChunks, stdoutBytes, true),
-            stderr: decodeChunks(stderrChunks, stderrBytes, false)
+            stdout: finishStdout(),
+            stderr: decodeStderr()
           });
         }
       });
@@ -426,13 +544,28 @@ export function createPlatformAdapter({
     if (!stagingRoot) return failed("platform_invalid_output", false);
     const signal = job.signal;
     if (signal?.aborted) return failed("aborted", true);
-    const deadline = Number.isFinite(job.deadline) ? job.deadline : now() + 10 * 60 * 1000;
+    const deadline = Number.isFinite(job.deadline) ? job.deadline : now() + 60 * 60 * 1000;
     if (deadline <= now()) return failed("platform_timeout", true);
     const maxVideoBytes = Number.isFinite(job.limits?.maxVideoBytes)
       ? job.limits.maxVideoBytes : Number.POSITIVE_INFINITY;
     const maxDurationMs = Number.isFinite(job.limits?.maxVideoDurationMs)
       ? job.limits.maxVideoDurationMs : Infinity;
     const byteLimit = Math.min(job.byteLimit, maxVideoBytes);
+    const maxTrackBytes = Number.isFinite(job.limits?.maxPlatformTrackBytes)
+      ? job.limits.maxPlatformTrackBytes : maxVideoBytes;
+    const maxPeakBytes = Number.isFinite(job.limits?.maxPlatformMergePeakBytes)
+      ? job.limits.maxPlatformMergePeakBytes
+      : (Number.isFinite(maxVideoBytes) && Number.isFinite(maxTrackBytes) ? maxVideoBytes + maxTrackBytes : Infinity);
+    const usageLimits = {
+      maxVideoBytes,
+      maxPlatformTrackBytes: maxTrackBytes,
+      maxPlatformMergePeakBytes: maxPeakBytes,
+      byteLimit,
+      trackLimit: Number.isFinite(job.trackLimit)
+        ? Math.min(job.trackLimit, maxTrackBytes) : Math.min(maxTrackBytes, byteLimit),
+      peakLimit: Number.isFinite(job.peakLimit)
+        ? Math.min(job.peakLimit, maxPeakBytes) : maxPeakBytes
+    };
     const remainingMs = () => deadline - now();
 
     let proxy = null;
@@ -480,10 +613,11 @@ export function createPlatformAdapter({
         if (outcome.kind !== "exit" || outcome.code !== 0) {
           return { failure: classifyToolFailure(outcome.stderr, proxy, failureContext) };
         }
-        let metadata;
-        try {
-          metadata = JSON.parse(String(outcome.stdout ?? "").trim());
-        } catch {
+        const parsed = parsePlatformMetadataOutput(outcome.stdout);
+        if (!parsed.ok) {
+          if (parsed.code === "unsupported_target") {
+            return { failure: failed("platform_unsupported_target", false) };
+          }
           if (recognized.platform === "youtube" && looksLikeYoutubeLoginRequired(outcome.stderr)) {
             return { failure: failed("youtube_login_required", true) };
           }
@@ -492,9 +626,7 @@ export function createPlatformAdapter({
           }
           return { failure: failed("platform_invalid_metadata", false) };
         }
-        if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
-          return { failure: failed("platform_invalid_metadata", false) };
-        }
+        const metadata = parsed.metadata;
         if (metadata._type === "playlist" || Array.isArray(metadata.entries)) {
           return { failure: failed("platform_unsupported_target", false) };
         }
@@ -549,12 +681,10 @@ export function createPlatformAdapter({
         if (checking || budgetExceeded || !activeControl) return;
         checking = true;
         try {
-          const total = await treeBytes(workDir);
-          if (Number.isFinite(maxVideoBytes) && total > maxVideoBytes) {
-            budgetExceeded = "too_large";
-            activeControl?.kill("budget");
-          } else if (total > byteLimit) {
-            budgetExceeded = "storage_full";
+          const usage = await measurePlatformWork(workDir);
+          const violation = platformUsageViolation(usage, usageLimits);
+          if (violation) {
+            budgetExceeded = violation;
             activeControl?.kill("budget");
           }
         } finally {
@@ -576,6 +706,7 @@ export function createPlatformAdapter({
         clearInterval(monitor);
       }
       if (budgetExceeded) return failed(budgetExceeded, budgetExceeded === "storage_full");
+      if (outcome.kind === "budget") return failed("platform_failed", true);
       if (outcome.kind === "aborted") return failed("aborted", true);
       if (outcome.kind === "timeout") return failed("platform_timeout", true);
       if (outcome.kind === "error") {
@@ -594,9 +725,9 @@ export function createPlatformAdapter({
       }
       if (outputInfo.size > maxVideoBytes) return failed("too_large", false);
       if (outputInfo.size > byteLimit) return failed("storage_full", true);
-      const totalWork = await treeBytes(workDir);
-      if (totalWork > maxVideoBytes) return failed("too_large", false);
-      if (totalWork > byteLimit) return failed("storage_full", true);
+      const usage = await measurePlatformWork(workDir);
+      const violation = platformUsageViolation(usage, usageLimits);
+      if (violation) return failed(violation, violation === "storage_full");
       const realWork = await realpath(workDir).catch(() => null);
       const realOutput = await realpath(outputPath).catch(() => null);
       if (!realWork || !realWork.startsWith(stagingRoot + path.sep) ||

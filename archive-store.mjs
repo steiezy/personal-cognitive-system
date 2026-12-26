@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, statfs } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { rasterImageType } from "./images.mjs";
+import { MAX_IMAGE_SIZE, rasterImageType } from "./images.mjs";
 
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const SNAPSHOT_FILE = /^[0-9a-f]{64}\.(?:png|jpg|gif|webp)$/u;
@@ -11,7 +11,6 @@ const SNAPSHOT_VIDEO_FILE = /^[0-9a-f]{64}\.mp4$/u;
 const STAGING_VIDEO_PART = "video.part";
 const STAGING_FILE = /^(?:manifest\.json|[0-9a-f]{64}\.(?:png|jpg|gif|webp|mp4)|video\.part)$/u;
 const STAGING_NAME = /^[0-9a-f-]{36}-\d+-[0-9a-f-]{36}$/u;
-const MAX_IMAGE_FILE = 8 * 1024 * 1024;
 const MAX_MANIFEST_FILE = 4 * 1024 * 1024;
 
 const SCHEMA = `
@@ -831,7 +830,7 @@ export async function openArchiveStore(vaultRoot) {
         throw error;
       });
       if (!info?.isDirectory() || info.isSymbolicLink() || await realpath(directory) !== directory) return null;
-      const buffer = await readPrivateFile(path.join(directory, filename), MAX_IMAGE_FILE);
+      const buffer = await readPrivateFile(path.join(directory, filename), MAX_IMAGE_SIZE);
       if (!buffer) return null;
       const type = rasterImageType(buffer.subarray(0, 32));
       const expected = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" }[filename.split(".")[1]];
