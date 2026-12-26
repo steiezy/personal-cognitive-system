@@ -330,3 +330,51 @@
 - **O-P2（保留）**：开发自检取消用例固定 20 ms 时序波动；QA 取消/超时用例使用启动 marker 同步。
 - **O-P3（本轮瞬态）**：本机并行全量运行出现两次既有非平台用例瞬态：`isolation.test.mjs:320` 一次 `fetch failed`（单文件 13/13 通过；后续全量 316 通过）；`archive.qa.browser.cjs:635` 一次 8 s `waitFor` 超时（单文件 8/8 与完整浏览器 61/61 通过）。均与本次平台补查/JS 运行时改动无直接关系，记非阻断环境时序观察。
 - **实站未测**：按最新指令停止所有实站尝试；授权实站目标不写入仓库，未访问真实站点/平台、未运行真实平台提取；真实 yt-dlp 工具链只在回环临时源离线验证（见上），不计实站通过。
+
+## 002-A 第三包 be86186 独立验收（可选 mihomo 出口 + YouTube 登录文件）· 2026-12-26，FAIL（本机 D-P1；家服匿名实站路径停在登录验证，实站选档/下载阻塞）
+
+### 版本、范围与结论
+
+- 产品：`be8618684df9a6c84d8aff5ae88b756a3619b164`（分支 `claude/002-archive`，父 `adae8b7c2485b657d0627f87036b94ae5dfd5ce8`，链含 `18d0c50`/`b3c5890`/`b4f5e8c`/`47ac611`；工作区干净）。相对 `adae8b7` 改 8 文件 +1151/-28：`archive-network-proxy.mjs`（可选 mihomo 固定 DNS/上游 CONNECT 模式）、`archive-platform-adapter.mjs`（mihomo 开关、YouTube 登录文件临时副本/失败分类/不泄露）、`archive-platform.mjs`（`validateYouTubeCookieText`/`isYoutubeCookieDomain`）、`archive.mjs`（`youtube_login_required`/`youtube_cookies_invalid` 原因码）、`local.mjs`（`JOURNAL_VIDEO_MIHOMO`/`JOURNAL_YOUTUBE_COOKIES`）、`docs/deployment.md`、`docs/tasks/002-memory-recall.md`、`tests/archive.test.mjs`；无新运行时文件/依赖/ARCH/CI/发布清单变更；未写入样例地址。
+- QA：沿用 `qa/002-archive`，合并 `be86186`（merge `4c185cf`，保留既有 QA 历史与回执）；**测试 SHA** `96fe76de29a31718b3ba23a6700a43a7ab9819b7`（含新增 mihomo 与 YouTube 登录文件独立回归、控制字符反例）；本回执单独提交。
+- **结论：FAIL（本机，新阻断缺陷 D-P1）；家服匿名真实应用路径按预期停在 YouTube 登录验证，实站元数据/选档/容量/下载阻塞未测。** 其余 mihomo 开关/代理、YouTube 登录文件其余校验/隔离/失败分类、既有全量回归与发布包通过。按约束未改网络/现网/生产库/工具目录、未读取任何真实 Cookie/登录文件、未访问 9090、未绕过验证或反爬、未部署。
+
+### 阻断缺陷 D-P1：YouTube 登录文件校验接受 cookie 记录中的控制字符
+
+- **要求**：本轮送测与工单增补要求源文件严格 7 字段 Netscape 格式并拒绝格式错误、控制字符（除字段分隔制表符/行分隔外）。当前 `validateYouTubeCookieText` 仅拒绝 NUL（`textValue.includes("\u0000")`），其余 C0/DEL 控制字符在 cookie 值/名称/路径中被接受。
+- **复现 1（纯函数）**：运行 `validateYouTubeCookieText(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0001ue\n")`。预期 `{ok:false, reason:"format"}`；实际 `{ok:true, count:1}`。同族均错误通过：值含 `\u001f`、`\u007f`；名称含 `\u0001`（`SI\u0001D`）；路径含 `\u0001`（`/\u0001`）。
+- **复现 2（适配器）**：将上述任一样例写入临时 0600 合成文件 `cookies.txt`，以 `createPlatformAdapter({ ytdlpPath: "fake-yt-dlp", spawn, youtubeCookies: 该路径 }).download(adapterJob(staging))` 执行。预期 `{ status: "failed", reason: "youtube_cookies_invalid", retryable: false }` 且工具不启动；实际返回 `{ status: "staged", file: ".../staging/platform.mp4", metadata: {...} }`，工具被启动 2 次并把该文件复制到 `work/cookies/cookies.txt` 通过 `--cookies` 传递。
+- **定位**：`archive-platform.mjs` `validateYouTubeCookieText` 只检查 NUL；`COOKIE_NAME`/path/value 未拒绝其他控制字符；`prepareYoutubeCookies` 依赖该纯校验即放行。独立用例：`tests/platform.qa.test.mjs` 的「cookie 控制字符纯校验：值/名称/路径中的 C0 或 DEL 控制字符必须拒绝」与「cookie 控制字符文件经适配器必须安全失败，不得启动工具」（本机 2 子项失败并带出父用例失败）。
+- **建议**：对 cookie 行（非分隔符）拒绝 `[\u0000-\u001f\u007f-\u009f]` 等控制字符（保留 TAB 字段分隔、CR/LF/CRLF 行分隔；注释行可按需限制），并补回归覆盖值/名称/路径及适配器安全失败。修复后需以新产品 SHA 复测。
+
+### 其余独立验证通过项（本机）
+
+- **mihomo 出口**（`R81 mihomo 出口独立回归…`，5 项通过）：`MIHOMO_DNS_SERVERS=["127.0.0.1:1053"]`、`MIHOMO_UPSTREAM={host:"127.0.0.1",port:7890}`，代理/适配器源码无 `9090`；`JOURNAL_VIDEO_MIHOMO` 仅精确 `"1"` 开启，`"true"/"01"/" 1"/"yes"/"0"/"2"/""` 均关闭，显式参数可覆盖；真实子进程 + 真实本地受限代理（mihomo 模式）探针对 `www.youtube.com:443` 得到 200 且上游仅收到 `93.184.216.34:443`，系统 lookup/直连 connect 调用 0；HTTPS 隧道保留客户端 TLS SNI 载荷并回显，HTTP GET 经上游 CONNECT 到 `93.184.216.34:80`，原始请求行为 `GET /page?q=1 HTTP/1.1` 且保留 `Host: www.youtube.com`；公网 IPv6 上游目标为 `[2606:4700:4700::1111]:443`，IP 字面量不触发 DNS；混合公网+私网、私网、私网 IP、未知域、空结果、NXDOMAIN 均 403 且不打开上游，DNS 故障 502 `mihomo_unavailable`；上游 403/挂起超时/超长响应头（>16 KiB）均 502 不降级并关闭上游连接，客户端取消与代理关闭清理上游连接，直连 lookup/connect 始终 0；未注入解析器时真实本地 UDP DNS 收到 A 与 AAAA 查询，解析结果逐地址校验，DNS 关闭后 502 `mihomo_unavailable`；适配器将 `mihomo_unavailable` 映射 `platform_isolation_unavailable`（可重试），私网补查仍 `blocked_address`。
+- **YouTube 登录文件其余项**（`R81 YouTube 登录文件独立回归…` 其余 5 子项通过）：域允许 `youtube.com`/`*.youtube.com`/`#HttpOnly_` 变体并拒绝 `.com`/`.google.com`/`youtu.be`/伪造后缀/锚点/IP/空白/`*.youtube.com`/`#HttpOnly_evil.com` 等；严格 7 字段 Netscape、BOM/CRLF/注释/空值、6/8 字段、空格分隔、错误标志/路径/过期/空名/超长名/超长值/NUL/混合域/超 64 KiB 拒绝；合成有效文件（仅合成 `QA_SID`/`__Secure-QA`）只读复制到 `work/cookies/cookies.txt`，metadata 与 download 均 `--cookies <临时副本>`，副本 SHA-256/大小与原文件一致，临时目录与副本在成功/失败后清理，源文件字节与权限不变，结果/日志无源路径、cookie 值或 stderr 泄漏；仅 YouTube 传递，抖音任务不读取不传 `--cookies`（缺失路径也不影响）；相对/缺失/目录/无效 UTF-8/格式/域/超限/符号链接（以及 Linux 本地 0644 权限）安全失败 `youtube_cookies_invalid`（不可重试）、不启动工具、暂存空；匿名与过期断言登录均 `youtube_login_required`（可重试）且不泄漏 stderr/路径/内容，下载阶段及元数据坏 JSON + 登录 stderr 同样识别，工具拒绝 cookie 文件与坏 JSON + cookie 错误均 `youtube_cookies_invalid`，抖音同 stderr 仍 `platform_failed` 不误判；活动接口返回两个新原因码与中文文案、可重试、无快照无暂存；真实适配器经归档全链路用合成登录文件保存视频成功且无泄漏。
+- **家服 Linux POSIX 登录文件权限/符号链接合成检查**（私有目录内，未读真实文件）：0600 合成文件被接受，工具调用期间临时副本 `work/cookies/cookies.txt` 为 0600（384）、目录 `cookies` 为 0700（448）、内容与 SHA-256 一致，结束后副本/目录删除、源文件不变、结果无泄漏；0644 文件与指向有效文件的符号链接均 `youtube_cookies_invalid` 且工具 0 调用、暂存空。未验证非当前属主文件（无 root/无需切换用户）。
+
+### 家服匿名真实应用路径（可选出入口 + 真实工具链，隔离 Vault）
+
+- 环境：`home-server` Debian 13 x86_64；真实 `yt-dlp 2026.12.12`、`ffmpeg/ffprobe N-130785-g19653953bc-20261225`、`runtime/bin/node v24.23.0`；私有临时目录 `~/.local/share/shiji/tools/validation/qa-platform-be86186-56f11ab1`（0700），解包测试 SHA `96fe76d` 交付包（`files=1377`，packageSha256 `ff08d2391a444a4f3732bff7a78ee6f5c690095aa23ef27b47739aa6a1beb574`，manifestSha256 `601f5868205606d4ccccaba7fbc6b510372991e2b5f8369e5bfaa2d470334283`，revision `96fe76d`；`verify:release` 通过）。
+- 启动解包 `local.mjs`（`PORT=0`、隔离 `JOURNAL_VAULT`、真实工具路径、`JOURNAL_JS_RUNTIME`、`JOURNAL_VIDEO_MIHOMO=1`，未设置/未读取 `JOURNAL_YOUTUBE_COOKIES`，未访问 9090），通过 HTTP 向隔离 Vault 提交上次授权公开作品链接（地址按约定不写入仓库/回执）。消息回执 201，后台约 4.1 s 后失败：`errorCode=youtube_login_required`，`reason=YouTube 要求登录验证，未保存服务器副本；可稍后重试，或配置自己的 YouTube 登录文件。`，`canRetry=true`，无快照、无视频、暂存 0 条；消息原文与链接保留；服务 stdout 仅 `Journal ready at ...`，stderr 仅 `journal_archive_job_error <jobId> youtube_login_required`，无 stderr/路径/凭据泄漏；随后停止服务并确认进程不存在。按约束停在登录验证提示，未继续下载、未读取任何登录文件/Cookie、未绕过验证或反爬。
+- 结论：真实匿名应用路径经 mihomo 出口可达并准确返回登录验证提示（不伪造成功/不落快照）；真实平台元数据规模/清晰度/容量及 256 MiB / 2h / 10min 实际超限仍无法实测（无真实参数），现有限额保留未改；有界建议维持待用户专用文件后确认，本轮未调整默认。待用户提供专用登录文件后另测并核对最接近 720p、实际音轨、断源重启、片尾拖动与原文。
+
+### 本机执行结果（测试 SHA 96fe76d 干净工作树）
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm run verify:quick` / `npm run lint` | 退出 0 |
+| 新独立 mihomo 回归 | **5/5 通过** |
+| 新独立 YouTube 登录文件回归 | 8 项中 **5 通过 / 3 失败计数**（D-P1：纯校验与适配器控制字符两子项及父项失败；其余通过） |
+| 全量 `npm test`（FFmpeg N-118350-…） | 342 项：**336 通过 / 3 失败（均为 D-P1 计数）/ 3 Linux R32 跳过**，167.80 s；开发 `tests/archive.test.mjs` 48/48 通过，其余既有套件通过 |
+| 全量 `npm run test:browser`（FFmpeg N-118350-…） | **61/61 通过 / 0 失败 / 0 跳过**，71.77 s |
+| 测试 SHA `96fe76d` 干净 `pack:release` | 1377 文件，packageSha256 `ff08d2391a444a4f3732bff7a78ee6f5c690095aa23ef27b47739aa6a1beb574`，manifestSha256 `601f5868205606d4ccccaba7fbc6b510372991e2b5f8369e5bfaa2d470334283`，revision `96fe76d`；`verify:release`（sqlite/vault/R34/R41）通过 |
+| 家服匿名应用路径 | 通过（停在登录验证）：4.1 s 返回 `youtube_login_required`，无快照/暂存 0/无泄漏；真实选档/下载/容量阻塞未测 |
+| 家服 POSIX 登录文件合成检查 | 通过：0600 接受/副本 0600+目录 0700/清理/源不变；0644 与符号链接安全失败 0 调用 |
+
+日志（`C:/Users/Lenovo/AppData/Local/Temp/opencode/`）：`qa-002-platform-be86186-own3.log`、`qa-002-be86186-full-api.log`、`qa-002-be86186-full-browser.log`、`qa-002-be86186-quick.log`、`qa-002-be86186-lint.log`、`qa-002-platform-be86186-pack.log`、`qa-002-platform-be86186-verify-release.log`、`qa-002-be86186-home-anon.log`、`qa-002-platform-be86186-release.tar.gz`；家服证据副本 `qa-002-home-evidence-be86186/`（anon-result.json、local-anon.log/err、anon-probe、cookie-posix-result.json、脚本副本）。
+
+### 清理与下一步
+
+- 家服已停止本应用进程，确认无残留进程；删除私有临时目录 `qa-platform-be86186-56f11ab1`；`tools/validation/` 仅保留既有 `code`/`tmp`；`current` 仍 `e925c7a7c77335fe`，未改现网/服务/生产库/网络/SSH/全局配置/工具目录；未写入样例地址到仓库。
+- **下一步**：开发修复 D-P1（控制字符拒绝并补测试）后送新产品 SHA；QA 复测本机缺陷与全量回归后更新回执/PR #21。用户专用 YouTube 登录文件提供后再进行真实站点元数据/选档/下载/超限/断源重启/片尾拖动/原文验收；当前实站选档与下载阻塞未测。保持草稿 PR #21、不合并、不部署。
