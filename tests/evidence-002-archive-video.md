@@ -411,3 +411,46 @@
 
 - 家服未新增写入；此前私有目录已删除、无残留进程、`validation/` 仅原有 `code`/`tmp`、`current` 仍 `e925c7a7c77335fe`；未改现网/服务/生产库/网络/SSH/全局配置/工具目录；样例地址未写入仓库。
 - 下一步：交送测方/Codex 复核草稿 PR #21（产品 `c7e007d`、测试 `d75dd96`、本回执）与 GitHub Actions；用户专用 YouTube 登录文件提供后另测真实站点选档/容量/完整下载/超限/断源重启/片尾拖动/原文。保持 Draft，不合并、不部署。
+
+## 002-A 第三包 fff4bd3 D-P2 修复复测与家服授权长视频实站验收 · 2026-12-26（D-P2 本机 PASS；实站 FAIL：现有 256 MiB 下载/合并预算触发 `too_large`）
+
+### 版本、范围与结论
+
+- 产品：`fff4bd35793b4234dbbdcddddf2c7898db698c1f`（分支 `claude/002-archive`，父 `c7e007db4dbe8f73d2794fec0efd3c9da28c0427`，工作树干净）。相对 `c7e007d` 仅 3 文件 +181/-15：`archive-platform-adapter.mjs`（元数据 stdout 独立上限 32 MiB、按字节有界块收集与严格 UTF-8 解码、超限 `platform_metadata_too_large`，stderr/下载 stdout 仍 64 KiB 有界且下载不终止）、`archive.mjs`（新原因码文案）、`tests/archive.test.mjs`；未改 mihomo/代理/登录文件校验/媒体与磁盘预算/双队列/ARCH/CI/发布清单，未改家服/现网/网络/工具/生产库。
+- QA：沿用 `qa/002-archive` 合并 `fff4bd3`（merge `8773907`，保留历史）；新增独立 D-P2 回归后测试 SHA `74ff3282ba2c050a27a0daace0b7c3a176139a1a`；本回执单独提交。
+- **结论：D-P2 修复本机复验 PASS（旧 4 MiB 截断与误分类关闭）；真实授权长视频经用户专用登录文件已通过登录并成功取得/解析元数据、按 R81 选中 `136+140-0`（1280×720 H.264 + AAC，最短边 720，距离 0），但在下载/合并阶段约 57.5 s 被现有 256 MiB 平台字节预算终止，应用返回 `too_large`（“内容超过保存上限。”），未产生快照。实站完整归档验收 FAIL/阻塞于该限额，实际成片音轨、断源重启、片尾拖动与原文回放未验；现有限额保留未改，附有界建议。**
+
+### D-P2 本机独立回归（全部通过）
+
+- 上限常量：`metadataStdoutLimitBytes=32*1024*1024`、`downloadOutputLimitBytes=64*1024`、`stderrLimitBytes=64*1024`，旧 `stdoutLimitBytes` 名称/常量已移除。
+- 真实子进程 5 MiB 合法元数据（含底部长字段与 UTF-8 中文/emoji 标题）不再被 4 MiB 截断：staged 成功，标题保留、选中 `v720+a128`，仅暂存 `platform.mp4`，长字段不泄漏到结果对象。
+- 确定性跨块 UTF-8/字节边界：JSON 恰等于自定上限且多字节字符跨块时通过；多 1 字节即终止子进程、`{status:"failed",reason:"platform_metadata_too_large",retryable:false}`、无下载且暂存清空；上限配置为 0 时回退默认 32 MiB。
+- 非法/尾部坏 UTF-8 与非法 JSON 仍为 `platform_invalid_metadata`（不可重试），不误报 `platform_metadata_too_large`，不泄露原始输出；默认 32 MiB 溢出即 killed + `platform_metadata_too_large`、无残留；下载 stdout 100 KiB 超限仍不终止并 staged；大 stderr 有界收集且登录提示仍正确识别、结果不泄露 stderr。
+- 归档活动接口区分 `platform_metadata_too_large`（“平台返回的元数据超过大小上限，未保存服务器副本。”）与 `platform_invalid_metadata`（“平台返回的信息无法识别，未保存服务器副本。”），不发布快照、不留暂存。
+
+### 家服隔离应用实站验收（真实工具链 + 专用登录文件只读注入）
+
+- 环境：`home-server` Debian 13 x86_64，真实 `yt-dlp 2026.12.12`、`ffmpeg/ffprobe N-130785-g19653953bc-20261225`、`runtime/bin/node v24.23.0`；复用测试 SHA `74ff328` 干净且 `verify:release` 通过的交付包（1377 文件，packageSha256 `d9619244a747e234d4774d57ec78675abcdfdc8f209abf1619d9859e3ccebed8`，manifestSha256 `dfc9ecd7d39e86868db2b3e3b85e075ef1830e75dfa6299cec0f7c11a4be65e2`，revision `74ff328`）；全新私有临时 Vault 与私有临时目录，仅应用启动时注入 `JOURNAL_YOUTUBE_COOKIES`（用户专用文件仅由产品按已审核逻辑只读复制使用，未手工查看/打印/下载/覆盖）、`JOURNAL_VIDEO_MIHOMO=1` 与工具路径；样片地址不写入仓库/回执。
+- **应用运行结果（本次指定授权长视频）**：HTTP 提交回执 201；后台应用真实路径约 **57,526 ms** 后失败 `errorCode=too_large`（原因“内容超过保存上限。”，可重试），未产生快照/视频；消息原文、附言与链接保留（`storedTextMatches=true`、`storedTextHasLink=true`）；暂存条目 0、快照 0；服务 stdout 仅 ready、stderr 仅 `journal_archive_job_error <jobId> too_large`，无登录文件路径/内容/原始 stderr 泄漏；进程退出后不存在。未出现 `youtube_login_required`/`youtube_cookies_invalid`，说明用户专用登录文件经产品校验后生效并已通过站点登录。
+- **脱敏同路径元数据诊断（仅输出非敏感数值，不下载）**：真实元数据进程 `exitCode=0`、stdout **11,556,280 字节**（小于新 32 MiB 上限，不再被截断）、JSON 解析成功、87 顶层键、115 个候选、非播放列表/非直播；时长 **1,692,000 ms（28.2 分钟）**，小于 2 h。H.264 视频候选含 160(256×144, 7,853,373 B)、133(426×240, 16,394,797 B)、134(640×360, 33,432,068 B)、18(640×360 H.264+AAC, 95,444,581 B)、135(854×480, 59,929,222 B)、136(1280×720, 101,461,747 B)、137(1920×1080, 323,683,594 B)；AAC 音频候选含 140-drc(27,391,440 B) 与 140-0..20(27,392,825 B)。R81 选择 `136+140-0`（最短边 720、距离 0、1280×720、H.264+AAC 分离流需合并、hasAudio true、估算总字节 **128,854,572 B ≈122.9 MiB**），低于 256 MiB。stderr 169 字节、0 error 行、1 warning 行，无 sign-in/cookie/EJS 标记；参数含 `--cookies`/`--js-runtimes`/`--proxy`。
+- **受限阶段与数值**：元数据 11,556,280 B（<32 MiB 上限）与 2 h 时长（28.2 min）均未触限；应用在选档成功后进入下载/合并，约 57.5 s 返回 `too_large`，对应平台 256 MiB（268,435,456 B）字节预算（适配器会监控任务工作目录总字节并检查产物大小；下载源流估算合计约 122.9 MiB，但合并阶段可能同时存在视频流+音频流+合并产物或实际大小高于估算，触发 256 MiB 上限；产品未暴露精确峰值字节，暂存已按设计清理）。`videoJobTimeoutMs=10 min` 未触达。未绕过限额、未修改默认。
+- **有界建议（保留现有限额，待决定）**：将平台 `maxVideoBytes` 有界提高到如 1 GiB（硬上限不超过 2 GiB），或在保持有界归档配额与 64 MiB 磁盘预留前提下仅按最终产物/受控临时峰值计预算并允许视频+音频+合并产物的瞬时双份空间；`maxVideoDurationMs` 2 h 对 28 分钟样例已足够；`videoJobTimeoutMs` 10 min 在 57.5 s 失败时尚有富余，可按真实长片结果再评估 45–60 min。当前未改任何默认值。
+
+### 本机回归与发布包（测试 SHA 74ff328 干净工作树）
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm run verify:quick` / `npm run lint` | 退出 0 |
+| 独立 D-P2 新增回归 | **5/5 通过**（1.67 s） |
+| 全量 `npm test`（FFmpeg N-118350-…） | 348 项：**345 通过 / 0 失败 / 3 Linux R32 跳过**，262.30 s（开发 `archive.test.mjs` 49/49） |
+| 全量 `npm run test:browser`（FFmpeg N-118350-…） | **61/61 通过 / 0 失败 / 0 跳过**，94.37 s |
+| 测试 SHA `74ff328` 干净 `pack:release` | 1377 文件，packageSha256 `d9619244a747e234d4774d57ec78675abcdfdc8f209abf1619d9859e3ccebed8`，manifestSha256 `dfc9ecd7d39e86868db2b3e3b85e075ef1830e75dfa6299cec0f7c11a4be65e2`，revision `74ff3282ba2c050a27a0daace0b7c3a176139a1a`；`verify:release`（sqlite/vault/R34/R41）通过 |
+| 家服实站接受 | FAIL（`too_large`）：登录通过、元数据与选档成功，但下载/合并受 256 MiB 限额终止；无成片，音轨/重启/片尾拖动/原文回放阻塞未测 |
+
+日志（`C:/Users/Lenovo/AppData/Local/Temp/opencode/`，均为脱敏输出）：`qa-002-dp2-own2.log`、`qa-002-dp2-full-api.log`、`qa-002-dp2-full-browser.log`、`qa-002-dp2-quick.log`、`qa-002-dp2-lint.log`、`qa-002-dp2-pack.log`、`qa-002-dp2-verify-release.log`、`qa-002-fff4bd3-live-run.log`、`qa-002-fff4bd3-meta-diag.log`、`qa-002-home-evidence-fff4bd3/`（live-result.json、meta-diag.json，均无样片地址/登录内容/原始日志/签名 URL）。
+
+### 清理、未测与下一步
+
+- 家服：应用进程已停止，无残留；私有临时目录 `qa-platform-fff4bd3-56f11ab1` 已删除；`validation/` 仅剩原有 `code`/`tmp`；`current` 仍 `e925c7a7c77335fe`；未改现网/服务/生产库/网络/SSH/全局/工具/用户登录文件（仅应用只读复制使用，不改源文件）；未访问 9090，未绕过站点验证或反爬，未重复重试下载；样片地址未写入仓库/回执。
+- 未测/阻塞：实际成片下载/大小/音轨、断源重启读取、片尾拖动、原文回放均因 `too_large` 未验；真实选档后续下载未完成；家服无浏览器/真机播放。
+- 下一步：由 Codex/用户决定是否按有界建议调整平台字节上限/合并临时预算（当前保留现有限额）；新 SHA 后 QA 再按同隔离路径复验完整下载与播放；保持 Draft PR #21，不合并、不上线。
