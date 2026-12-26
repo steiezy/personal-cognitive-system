@@ -68,7 +68,9 @@ const REASONS = Object.freeze({
   platform_unsupported_target: "链接未指向单个作品，未下载。",
   platform_failed: "平台视频下载失败，未保存服务器副本。",
   platform_live_unsupported: "暂不支持归档直播或首播。",
-  platform_timeout: "平台视频下载超时，未保存服务器副本。"
+  platform_timeout: "平台视频下载超时，未保存服务器副本。",
+  youtube_login_required: "YouTube 要求登录验证，未保存服务器副本；可稍后重试，或配置自己的 YouTube 登录文件。",
+  youtube_cookies_invalid: "YouTube 登录文件不可用，未保存服务器副本。"
 });
 
 const VIDEO_FILE = /^[0-9a-f]{64}\.mp4$/u;

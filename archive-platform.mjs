@@ -3,6 +3,10 @@
 // offline with plain data.
 
 export const PLATFORM_TARGET_SHORT_SIDE = 720;
+export const YOUTUBE_COOKIES_MAX_BYTES = 64 * 1024;
+
+const COOKIE_DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const COOKIE_NAME = /^\S+$/u;
 
 const YOUTUBE_HOSTS = Object.freeze(new Set([
   "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"
@@ -95,6 +99,57 @@ export function recognizePlatformLink(input) {
 
 function text(value) {
   return typeof value === "string" ? value : "";
+}
+
+function utf8ByteLength(value) {
+  let bytes = 0;
+  for (const character of value) {
+    const code = character.codePointAt(0);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return bytes;
+}
+
+export function isYoutubeCookieDomain(rawDomain) {
+  if (typeof rawDomain !== "string" || rawDomain !== rawDomain.trim()) return false;
+  let domain = rawDomain.toLowerCase();
+  if (domain.startsWith("#httponly_")) domain = domain.slice("#httponly_".length);
+  if (domain.startsWith(".")) domain = domain.slice(1);
+  if (!domain || domain.length > 253 || domain.endsWith(".") || domain.includes("..")) return false;
+  const labels = domain.split(".");
+  if (!labels.every(label => COOKIE_DOMAIN_LABEL.test(label))) return false;
+  return domain === "youtube.com" || domain.endsWith(".youtube.com");
+}
+
+// Validate a user-supplied Netscape cookie file without exposing its contents.
+// Only regular YouTube-domain cookie lines are accepted; any foreign, broad or
+// malformed line rejects the whole file.
+export function validateYouTubeCookieText(textValue) {
+  if (typeof textValue !== "string" || !textValue) return { ok: false, reason: "empty" };
+  if (utf8ByteLength(textValue) > YOUTUBE_COOKIES_MAX_BYTES) return { ok: false, reason: "size" };
+  if (textValue.includes("\u0000")) return { ok: false, reason: "format" };
+  let normalized = textValue;
+  if (normalized.charCodeAt(0) === 0xfeff) normalized = normalized.slice(1);
+  let count = 0;
+  for (const rawLine of normalized.split(/\r\n|\n|\r/u)) {
+    if (!rawLine.trim()) continue;
+    if (rawLine.startsWith("#") && !rawLine.startsWith("#HttpOnly_")) continue;
+    const line = rawLine.startsWith("#HttpOnly_") ? rawLine.slice("#HttpOnly_".length) : rawLine;
+    if (!line) return { ok: false, reason: "format" };
+    const fields = line.split("\t");
+    if (fields.length !== 7) return { ok: false, reason: "format" };
+    const [domain, flag, cookiePath, secure, expiration, name, value] = fields;
+    if (!isYoutubeCookieDomain(domain)) return { ok: false, reason: "domain" };
+    if (!/^(?:TRUE|FALSE)$/iu.test(flag.trim())) return { ok: false, reason: "format" };
+    if (!/^(?:TRUE|FALSE)$/iu.test(secure.trim())) return { ok: false, reason: "format" };
+    if (!cookiePath.startsWith("/")) return { ok: false, reason: "format" };
+    if (!/^\d+$/u.test(expiration.trim())) return { ok: false, reason: "format" };
+    if (!name || name.length > 256 || !COOKIE_NAME.test(name)) return { ok: false, reason: "format" };
+    if (value.length > 4096) return { ok: false, reason: "format" };
+    count++;
+  }
+  if (count === 0) return { ok: false, reason: "empty" };
+  return { ok: true, count };
 }
 
 function positiveInt(value) {
