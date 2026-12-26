@@ -168,7 +168,7 @@ export async function validateVideoFile(filePath, { ffmpegPath, limits, signal }
     "-nostdin", "-hide_banner", "-nostats", "-f", "mov", "-i", filePath
   ], {
     signal,
-    timeoutMs: limits?.videoProbeTimeoutMs ?? 15000,
+    timeoutMs: limits?.videoProbeTimeoutMs ?? 30000,
     stdoutLimit: 1024,
     stderrLimit: PROBE_OUTPUT_LIMIT
   });
@@ -214,7 +214,7 @@ export async function validateVideoFile(filePath, { ffmpegPath, limits, signal }
     "-f", "null", "-"
   ], {
     signal,
-    timeoutMs: limits?.videoValidationTimeoutMs ?? 180000,
+    timeoutMs: limits?.videoValidationTimeoutMs ?? 20 * 60 * 1000,
     stdoutLimit: PROGRESS_OUTPUT_LIMIT,
     stderrLimit: ERROR_OUTPUT_LIMIT
   });

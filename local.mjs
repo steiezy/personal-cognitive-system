@@ -11,6 +11,7 @@ import { migrations } from "./migrations.mjs";
 import { openVault } from "./vault.mjs";
 import { openArchive } from "./archive.mjs";
 import { createPlatformAdapter } from "./archive-platform-adapter.mjs";
+import { MAX_IMAGE_SIZE } from "./images.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const proxyHeader = "x-shiji-proxy-token";
@@ -122,12 +123,22 @@ async function openSqlite(data) {
       await mkdir(path.dirname(target), {recursive:true});
       const temp = target + "." + crypto.randomUUID() + ".tmp";
       try {
-        await writeFile(temp, Buffer.from(await new Response(body).arrayBuffer()), {flag:"wx"});
+        const data = body instanceof ArrayBuffer
+          ? Buffer.from(body)
+          : ArrayBuffer.isView(body)
+            ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+            : Buffer.from(await new Response(body).arrayBuffer());
+        await writeFile(temp, data, {flag:"wx"});
         await rename(temp, target);
       } finally { await rm(temp,{force:true}); }
     },
     async get(key) {
-      try { return {body:await readFile(path.join(data,"images",key))}; }
+      try {
+        const target = path.join(data,"images",key);
+        const info = await lstat(target);
+        if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_IMAGE_SIZE) return null;
+        return {body:await readFile(target)};
+      }
       catch (error) { if (error.code === "ENOENT") return null; throw error; }
     }
   };

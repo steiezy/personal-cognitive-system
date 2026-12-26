@@ -271,7 +271,7 @@ function validVideoMeta(video) {
   const { file, sha256, size, durationMs, width, height, hasAudio } = video;
   if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(sha256)) return null;
   if (typeof file !== "string" || file !== sha256 + ".mp4" || !VIDEO_FILE.test(file)) return null;
-  if (!Number.isSafeInteger(size) || size < 1) return null;
+  if (!Number.isSafeInteger(size) || size < 1 || size > ARCHIVE_LIMITS.maxVideoBytes) return null;
   if (!Number.isSafeInteger(durationMs) || durationMs < 1) return null;
   if (!Number.isSafeInteger(width) || width < 1 || width > 65535) return null;
   if (!Number.isSafeInteger(height) || height < 1 || height > 65535) return null;
@@ -290,7 +290,7 @@ function parseVideoMeta(serialized) {
     const parsed = JSON.parse(serialized);
     if (!parsed || typeof parsed !== "object") return null;
     const { size, durationMs, width, height, hasAudio, audioCodec, videoCodec } = parsed;
-    if (!Number.isSafeInteger(size) || size < 1) return null;
+    if (!Number.isSafeInteger(size) || size < 1 || size > ARCHIVE_LIMITS.maxVideoBytes) return null;
     if (!Number.isSafeInteger(durationMs) || durationMs < 1) return null;
     if (!Number.isSafeInteger(width) || width < 1) return null;
     if (!Number.isSafeInteger(height) || height < 1) return null;
@@ -424,6 +424,10 @@ export async function openArchive({
     ? limits.maxVideoBytes : ARCHIVE_LIMITS.maxVideoBytes;
   const maxVideoDurationMs = Number.isFinite(limits.maxVideoDurationMs)
     ? limits.maxVideoDurationMs : ARCHIVE_LIMITS.maxVideoDurationMs;
+  const maxPlatformTrackBytes = Number.isFinite(limits.maxPlatformTrackBytes)
+    ? limits.maxPlatformTrackBytes : ARCHIVE_LIMITS.maxPlatformTrackBytes;
+  const maxPlatformMergePeakBytes = Number.isFinite(limits.maxPlatformMergePeakBytes)
+    ? limits.maxPlatformMergePeakBytes : ARCHIVE_LIMITS.maxPlatformMergePeakBytes;
   const webQueue = [];
   const videoQueue = [];
   const rerouteCounts = new Map();
@@ -803,8 +807,10 @@ export async function openArchive({
           stagingPath = null;
           throw videoStorageError(error);
         }
-        const byteLimit = Math.max(1, Math.min(maxVideoBytes, budget.freeSlack, budget.archiveSlack));
-        return { stagingPath: directory, byteLimit };
+        const peakLimit = Math.max(1, Math.min(maxPlatformMergePeakBytes, budget.freeSlack, budget.archiveSlack));
+        const byteLimit = Math.max(1, Math.min(maxVideoBytes, peakLimit));
+        const trackLimit = Math.max(1, Math.min(maxPlatformTrackBytes, peakLimit));
+        return { stagingPath: directory, byteLimit, trackLimit, peakLimit };
       }
     };
     return {
@@ -953,7 +959,12 @@ export async function openArchive({
           workId: target.workId,
           quality: { targetShortSide: PLATFORM_TARGET_SHORT_SIDE },
           byteLimit: staging.byteLimit,
-          limits: { maxVideoBytes, maxVideoDurationMs },
+          trackLimit: staging.trackLimit,
+          peakLimit: staging.peakLimit,
+          limits: {
+            maxVideoBytes, maxVideoDurationMs,
+            maxPlatformTrackBytes, maxPlatformMergePeakBytes
+          },
           deadline,
           signal: run.signal,
           stagingDir: staging.stagingPath
@@ -1186,6 +1197,7 @@ export async function openArchive({
             !Number.isSafeInteger(result.size) || result.size < 1) {
           throw new ArchiveFetchError("internal_error");
         }
+        if (result.size > maxVideoBytes) throw new ArchiveFetchError("too_large");
         const filePath = path.join(ctx.stagingPath, result.file);
         const fileInfo = await lstat(filePath).catch(() => null);
         if (!fileInfo?.isFile() || fileInfo.isSymbolicLink() || fileInfo.size !== result.size) {

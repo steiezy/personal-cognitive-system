@@ -1,9 +1,12 @@
 import { rankMessages } from './search.mjs';
 import { sqlJournal } from './sql-journal.mjs';
-import { MAX_IMAGES, MAX_IMAGE_SIZE, rasterImageType, sha256 } from './images.mjs';
+import {
+  imageBatchError, MAX_IMAGES, MAX_IMAGE_REQUEST_OVERHEAD, MAX_TOTAL_IMAGE_SIZE, rasterImageType, sha256
+} from './images.mjs';
 
 const MIB = 1024 * 1024;
 const MAX_REQUEST = 20 * MIB;
+const MAX_IMAGE_REQUEST = MAX_TOTAL_IMAGE_SIZE + MAX_IMAGE_REQUEST_OVERHEAD;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 class InvalidRequest extends Error {
@@ -35,21 +38,31 @@ async function parseForm(request) {
     throw new InvalidRequest(415, '请用消息输入框发送文字或图片。');
   }
   const tooLarge = () => new InvalidRequest(413, '单条消息和图片总大小请控制在 20 MiB 以内。');
-  if (Number(request.headers.get('content-length')) > MAX_REQUEST) throw tooLarge();
+  const imagesTooLarge = () => new InvalidRequest(413, '单条消息中的图片总大小请控制在 80 MiB 以内。');
+  const declared = Number(request.headers.get('content-length'));
+  // Only image-bearing messages may exceed the unchanged 20 MiB text limit,
+  // and their multipart overhead stays within a fixed 512 KiB allowance.
+  if (Number.isFinite(declared) && declared > MAX_IMAGE_REQUEST) throw imagesTooLarge();
   let received = 0;
   const body = request.body.pipeThrough(new TransformStream({
     transform(chunk, controller) {
       received += chunk.byteLength;
-      if (received > MAX_REQUEST) throw tooLarge();
+      if (received > MAX_IMAGE_REQUEST) throw imagesTooLarge();
       controller.enqueue(chunk);
     }
   }));
+  let form;
   try {
-    return await new Response(body, { headers: { 'content-type': type } }).formData();
+    form = await new Response(body, { headers: { 'content-type': type } }).formData();
   } catch {
-    if (received > MAX_REQUEST) throw tooLarge();
+    if (received > MAX_IMAGE_REQUEST) throw imagesTooLarge();
     throw new InvalidRequest(400, '未能读取这条消息，请重新发送。');
   }
+  if (form.getAll('images').length === 0 &&
+      (received > MAX_REQUEST || (Number.isFinite(declared) && declared > MAX_REQUEST))) {
+    throw tooLarge();
+  }
+  return form;
 }
 
 function field(form, key) {
@@ -72,11 +85,14 @@ async function requireAccountScope(request, owner, message) {
 async function attachmentsFor(files, owner) {
   if (files.length > MAX_IMAGES) throw new InvalidRequest(413, '每条消息最多可附 6 张图片。');
   if (!files.length) return [];
+  const batchError = imageBatchError(files.map(file => typeof file === 'string' ? 0 : file.size));
+  if (batchError === 'too_many') throw new InvalidRequest(413, '每条消息最多可附 6 张图片。');
+  if (batchError === 'empty') throw new InvalidRequest(400, '图片为空。');
+  if (batchError === 'too_large') throw new InvalidRequest(413, '每张图片上限为 20 MiB。');
+  if (batchError === 'total_too_large') throw new InvalidRequest(413, '每条消息的图片总大小上限为 80 MiB。');
   const prefix = await sha256(new TextEncoder().encode(owner));
   const attachments = [];
   for (const file of files) {
-    if (typeof file === 'string' || !file.size) throw new InvalidRequest(400, '图片为空。');
-    if (file.size > MAX_IMAGE_SIZE) throw new InvalidRequest(413, '每张图片上限为 8 MiB。');
     const type = rasterImageType(new Uint8Array(await file.slice(0, 32).arrayBuffer()));
     if (!type) throw new InvalidRequest(415, '支持 PNG、JPEG、GIF 和 WebP 图片。');
     const hash = await sha256(await file.arrayBuffer());

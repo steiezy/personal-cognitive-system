@@ -101,6 +101,10 @@ function text(value) {
   return typeof value === "string" ? value : "";
 }
 
+function boundedText(value, max) {
+  return typeof value === "string" ? value.slice(0, max) : "";
+}
+
 function utf8ByteLength(value) {
   let bytes = 0;
   for (const character of value) {
@@ -170,26 +174,35 @@ function positiveNumber(value) {
 }
 
 function sanitizeTitle(value) {
-  const filtered = Array.from(String(value ?? ""))
-    .filter(character => {
-      const code = character.codePointAt(0);
-      return code > 31 && code !== 127;
-    })
-    .join("")
-    .replace(/\s+/gu, " ")
-    .trim();
-  return filtered.slice(0, 300);
+  let output = "";
+  let pendingSpace = false;
+  for (const character of String(value ?? "")) {
+    const code = character.codePointAt(0);
+    if (code <= 31 || code === 127) continue;
+    if (/\s/u.test(character)) {
+      if (output.length > 0) pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace) {
+      output += " ";
+      pendingSpace = false;
+      if (output.length >= 300) break;
+    }
+    output += character;
+    if (output.length >= 300) break;
+  }
+  return output.slice(0, 300);
 }
 
 function normalizeVideoCodec(value) {
-  const codec = text(value).trim().toLowerCase();
+  const codec = boundedText(value, 128).trim().toLowerCase();
   if (!codec || codec === "none") return "none";
   if (codec === "h264" || codec === "avc" || codec.startsWith("avc1") || codec.startsWith("h264")) return "h264";
   return "other";
 }
 
 function normalizeAudioCodec(value) {
-  const codec = text(value).trim().toLowerCase();
+  const codec = boundedText(value, 128).trim().toLowerCase();
   if (!codec || codec === "none") return "none";
   if (codec === "aac" || codec.startsWith("mp4a") || codec.startsWith("aac")) return "aac";
   return "other";
@@ -197,11 +210,12 @@ function normalizeAudioCodec(value) {
 
 function normalizeCandidate(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const formatId = typeof raw.format_id === "string" ? raw.format_id.trim() : "";
+  if (typeof raw.format_id !== "string" || raw.format_id.length > 128) return null;
+  const formatId = raw.format_id.trim();
   if (!FORMAT_ID.test(formatId)) return null;
-  const ext = text(raw.ext).trim().toLowerCase();
-  const protocol = text(raw.protocol).trim().toLowerCase();
-  const note = text(raw.format_note).trim().toLowerCase();
+  const ext = boundedText(raw.ext, 32).trim().toLowerCase();
+  const protocol = boundedText(raw.protocol, 64).trim().toLowerCase();
+  const note = boundedText(raw.format_note, 512).trim().toLowerCase();
   const videoCodec = normalizeVideoCodec(raw.vcodec);
   const audioCodec = normalizeAudioCodec(raw.acodec);
   const width = positiveInt(raw.width);
