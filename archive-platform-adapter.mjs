@@ -61,7 +61,20 @@ function toolEnvironment(workDir, proxyUrl) {
   return env;
 }
 
-function metadataArgs(url, proxyUrl) {
+function jsRuntimeArgs(jsRuntime) {
+  const value = typeof jsRuntime === "string" ? jsRuntime.trim() : "";
+  if (!value) return [];
+  if (/^(?:node|deno|bun|quickjs)(?::.+)?$/u.test(value)) {
+    return ["--js-runtimes", value.includes(":") ? value : "node:" + value];
+  }
+  if (!value.startsWith("-") && !/\s/u.test(value) &&
+      (value.startsWith("/") || value.startsWith(".") || /^[A-Za-z]:[\\/]/u.test(value))) {
+    return ["--js-runtimes", "node:" + value];
+  }
+  return [];
+}
+
+function metadataArgs(url, proxyUrl, jsRuntime) {
   return [
     "--ignore-config",
     "--no-playlist",
@@ -74,11 +87,12 @@ function metadataArgs(url, proxyUrl) {
     "--socket-timeout", "15",
     "--retries", "2",
     "--fragment-retries", "2",
+    ...jsRuntimeArgs(jsRuntime),
     url
   ];
 }
 
-function downloadArgs({ url, proxyUrl, formatSelector, outputTemplate, byteLimit, ffmpegPath }) {
+function downloadArgs({ url, proxyUrl, formatSelector, outputTemplate, byteLimit, ffmpegPath, jsRuntime }) {
   const args = [
     "--ignore-config",
     "--no-playlist",
@@ -97,6 +111,7 @@ function downloadArgs({ url, proxyUrl, formatSelector, outputTemplate, byteLimit
   if (typeof ffmpegPath === "string" && ffmpegPath.trim() && ffmpegPath.trim() !== "ffmpeg") {
     args.push("--ffmpeg-location", ffmpegPath.trim());
   }
+  args.push(...jsRuntimeArgs(jsRuntime));
   args.push(url);
   return args;
 }
@@ -148,6 +163,7 @@ function classifyToolFailure(stderr, proxy) {
 export function createPlatformAdapter({
   ytdlpPath = process.env.JOURNAL_YTDLP || "yt-dlp",
   ffmpegPath = process.env.JOURNAL_FFMPEG || "ffmpeg",
+  jsRuntime = process.env.JOURNAL_JS_RUNTIME || "",
   spawn = nodeSpawn,
   lookup,
   connect,
@@ -318,7 +334,7 @@ export function createPlatformAdapter({
       const fetchMetadata = async () => {
         const timeoutMs = Math.min(remainingMs(), metadataTimeoutMs);
         if (timeoutMs <= 0) return { failure: failed("platform_timeout", true) };
-        const outcome = await runChild(executable, metadataArgs(url, proxy.url), {
+        const outcome = await runChild(executable, metadataArgs(url, proxy.url, jsRuntime), {
           env, cwd: workDir, signal, timeoutMs,
           stdoutLimit: PLATFORM_ADAPTER_LIMITS.stdoutLimitBytes,
           stderrLimit: PLATFORM_ADAPTER_LIMITS.stderrLimitBytes,
@@ -388,7 +404,7 @@ export function createPlatformAdapter({
       }
       const outputTemplate = path.join(workDir, "media.%(ext)s");
       const args = downloadArgs({
-        url, proxyUrl: proxy.url, formatSelector, outputTemplate, byteLimit, ffmpegPath: ffmpeg
+        url, proxyUrl: proxy.url, formatSelector, outputTemplate, byteLimit, ffmpegPath: ffmpeg, jsRuntime
       });
 
       let activeControl = null;

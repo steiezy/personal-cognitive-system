@@ -2826,6 +2826,7 @@ test('平台适配器：固定参数与隔离环境、R81 精确格式下载、�
     assert.match(metadataProxy, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.equal(metadataCall.args.at(-1), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
     assert.equal(metadataCall.args.some(arg => arg.includes('PL123')), false);
+    assert.equal(metadataCall.args.includes('--js-runtimes'), false);
     assert.equal(metadataCall.options.shell, false);
     assert.equal(metadataCall.options.cwd, path.join(stagingReal, 'work'));
     assert.ok(metadataCall.options.env.HOME.startsWith(stagingReal));
@@ -2843,6 +2844,41 @@ test('平台适配器：固定参数与隔离环境、R81 精确格式下载、�
     assert.equal(downloadCall.args[downloadCall.args.indexOf('--max-filesize') + 1], String(8 * 1024 * 1024));
     assert.equal(downloadCall.args[downloadCall.args.indexOf('--ffmpeg-location') + 1], '/opt/tools/ffmpeg');
     assert.equal(downloadCall.args.at(-1), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  });
+
+  await t.test('显式配置 JS 运行时：元数据与下载均传 --js-runtimes 且只接受白名单运行时', async t => {
+    const runWithRuntime = async (prefix, jsRuntime) => {
+      const staging = await makePlatformStaging(t, prefix);
+      const tool = createFakePlatformTool({
+        metadataSequence: [platformMetadataFor()],
+        download: async ({ template, close }) => {
+          await writeFile(template, fakeMp4Bytes('J', 2048));
+          close(0, null);
+        }
+      });
+      const result = await createPlatformAdapter({
+        ytdlpPath: 'fake-yt-dlp', jsRuntime, spawn: tool.spawn
+      }).download(platformAdapterJob(staging));
+      return { result, tool };
+    };
+    const pathRuntime = await runWithRuntime('shiji-platform-adapter-jsruntime-path-',
+      '/home/lxy/.local/share/shiji/runtime/bin/node');
+    assert.equal(pathRuntime.result.status, 'staged', JSON.stringify(pathRuntime.result));
+    for (const call of pathRuntime.tool.invocations) {
+      const index = call.args.indexOf('--js-runtimes');
+      assert.ok(index >= 0);
+      assert.equal(call.args[index + 1], 'node:/home/lxy/.local/share/shiji/runtime/bin/node');
+    }
+    const namedRuntime = await runWithRuntime('shiji-platform-adapter-jsruntime-named-', 'node:/opt/node24/bin/node');
+    assert.equal(namedRuntime.result.status, 'staged', JSON.stringify(namedRuntime.result));
+    for (const call of namedRuntime.tool.invocations) {
+      assert.equal(call.args[call.args.indexOf('--js-runtimes') + 1], 'node:/opt/node24/bin/node');
+    }
+    const invalidRuntime = await runWithRuntime('shiji-platform-adapter-jsruntime-invalid-', '--config-locations=/tmp/x');
+    assert.equal(invalidRuntime.result.status, 'staged', JSON.stringify(invalidRuntime.result));
+    for (const call of invalidRuntime.tool.invocations) {
+      assert.equal(call.args.includes('--js-runtimes'), false);
+    }
   });
 
   await t.test('尺寸缺失时补查一次元数据，仍缺失则失败且不下载', async t => {
