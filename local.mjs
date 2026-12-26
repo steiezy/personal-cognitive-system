@@ -145,7 +145,8 @@ if (env.JOURNAL) {
     ffmpegPath,
     platformAdapter: createPlatformAdapter({
       ytdlpPath: process.env.JOURNAL_YTDLP || "yt-dlp",
-      ffmpegPath
+      ffmpegPath,
+      jsRuntime: process.env.JOURNAL_JS_RUNTIME || ""
     })
   });
   env.ARCHIVE = archive.capability;

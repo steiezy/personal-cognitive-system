@@ -2826,6 +2826,7 @@ test('平台适配器：固定参数与隔离环境、R81 精确格式下载、�
     assert.match(metadataProxy, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.equal(metadataCall.args.at(-1), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
     assert.equal(metadataCall.args.some(arg => arg.includes('PL123')), false);
+    assert.equal(metadataCall.args.includes('--js-runtimes'), false);
     assert.equal(metadataCall.options.shell, false);
     assert.equal(metadataCall.options.cwd, path.join(stagingReal, 'work'));
     assert.ok(metadataCall.options.env.HOME.startsWith(stagingReal));
@@ -2843,6 +2844,43 @@ test('平台适配器：固定参数与隔离环境、R81 精确格式下载、�
     assert.equal(downloadCall.args[downloadCall.args.indexOf('--max-filesize') + 1], String(8 * 1024 * 1024));
     assert.equal(downloadCall.args[downloadCall.args.indexOf('--ffmpeg-location') + 1], '/opt/tools/ffmpeg');
     assert.equal(downloadCall.args.at(-1), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  });
+
+  await t.test('JS 运行时参数：裸名称原样、显式绝对路径原样、裸绝对路径按 node 传入，拒绝未知值与相对路径', async t => {
+    let sequence = 0;
+    const runWithRuntime = async jsRuntime => {
+      const staging = await makePlatformStaging(t, `shiji-platform-adapter-jsruntime-${sequence++}-`);
+      const tool = createFakePlatformTool({
+        metadataSequence: [platformMetadataFor()],
+        download: async ({ template, close }) => {
+          await writeFile(template, fakeMp4Bytes('J', 2048));
+          close(0, null);
+        }
+      });
+      const result = await createPlatformAdapter({
+        ytdlpPath: 'fake-yt-dlp', jsRuntime, spawn: tool.spawn
+      }).download(platformAdapterJob(staging));
+      assert.equal(result.status, 'staged', JSON.stringify(result));
+      return tool.invocations.map(call => {
+        const index = call.args.indexOf('--js-runtimes');
+        return index >= 0 ? call.args[index + 1] : null;
+      });
+    };
+    for (const bare of ['node', 'deno', 'bun', 'quickjs']) {
+      assert.deepEqual(await runWithRuntime(bare), [bare, bare], bare);
+    }
+    assert.deepEqual(await runWithRuntime('/home/lxy/.local/share/shiji/runtime/bin/node'),
+      ['node:/home/lxy/.local/share/shiji/runtime/bin/node', 'node:/home/lxy/.local/share/shiji/runtime/bin/node']);
+    assert.deepEqual(await runWithRuntime('node:/opt/node24/bin/node'),
+      ['node:/opt/node24/bin/node', 'node:/opt/node24/bin/node']);
+    assert.deepEqual(await runWithRuntime('deno:/opt/deno/bin/deno'),
+      ['deno:/opt/deno/bin/deno', 'deno:/opt/deno/bin/deno']);
+    for (const invalid of [
+      '--config-locations=/tmp/x', './node', '../bin/node', 'node:./node', 'node:../node',
+      'runtimes/node', 'node/bin/node', 'python3', ''
+    ]) {
+      assert.deepEqual(await runWithRuntime(invalid), [null, null], invalid);
+    }
   });
 
   await t.test('尺寸缺失时补查一次元数据，仍缺失则失败且不下载', async t => {
