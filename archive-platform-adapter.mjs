@@ -61,14 +61,25 @@ function toolEnvironment(workDir, proxyUrl) {
   return env;
 }
 
+const JS_RUNTIME_NAMES = Object.freeze(new Set(["node", "deno", "bun", "quickjs"]));
+
+function isAbsoluteRuntimePath(value) {
+  return value.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(value);
+}
+
 function jsRuntimeArgs(jsRuntime) {
   const value = typeof jsRuntime === "string" ? jsRuntime.trim() : "";
   if (!value) return [];
-  if (/^(?:node|deno|bun|quickjs)(?::.+)?$/u.test(value)) {
-    return ["--js-runtimes", value.includes(":") ? value : "node:" + value];
+  if (JS_RUNTIME_NAMES.has(value)) return ["--js-runtimes", value];
+  const explicit = /^(node|deno|bun|quickjs):(.+)$/u.exec(value);
+  if (explicit) {
+    const pathValue = explicit[2];
+    if (!/\s/u.test(pathValue) && isAbsoluteRuntimePath(pathValue)) {
+      return ["--js-runtimes", value];
+    }
+    return [];
   }
-  if (!value.startsWith("-") && !/\s/u.test(value) &&
-      (value.startsWith("/") || value.startsWith(".") || /^[A-Za-z]:[\\/]/u.test(value))) {
+  if (!value.startsWith("-") && !/\s/u.test(value) && isAbsoluteRuntimePath(value)) {
     return ["--js-runtimes", "node:" + value];
   }
   return [];

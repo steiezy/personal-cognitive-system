@@ -2846,9 +2846,10 @@ test('平台适配器：固定参数与隔离环境、R81 精确格式下载、�
     assert.equal(downloadCall.args.at(-1), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
   });
 
-  await t.test('显式配置 JS 运行时：元数据与下载均传 --js-runtimes 且只接受白名单运行时', async t => {
-    const runWithRuntime = async (prefix, jsRuntime) => {
-      const staging = await makePlatformStaging(t, prefix);
+  await t.test('JS 运行时参数：裸名称原样、显式绝对路径原样、裸绝对路径按 node 传入，拒绝未知值与相对路径', async t => {
+    let sequence = 0;
+    const runWithRuntime = async jsRuntime => {
+      const staging = await makePlatformStaging(t, `shiji-platform-adapter-jsruntime-${sequence++}-`);
       const tool = createFakePlatformTool({
         metadataSequence: [platformMetadataFor()],
         download: async ({ template, close }) => {
@@ -2859,25 +2860,26 @@ test('平台适配器：固定参数与隔离环境、R81 精确格式下载、�
       const result = await createPlatformAdapter({
         ytdlpPath: 'fake-yt-dlp', jsRuntime, spawn: tool.spawn
       }).download(platformAdapterJob(staging));
-      return { result, tool };
+      assert.equal(result.status, 'staged', JSON.stringify(result));
+      return tool.invocations.map(call => {
+        const index = call.args.indexOf('--js-runtimes');
+        return index >= 0 ? call.args[index + 1] : null;
+      });
     };
-    const pathRuntime = await runWithRuntime('shiji-platform-adapter-jsruntime-path-',
-      '/home/lxy/.local/share/shiji/runtime/bin/node');
-    assert.equal(pathRuntime.result.status, 'staged', JSON.stringify(pathRuntime.result));
-    for (const call of pathRuntime.tool.invocations) {
-      const index = call.args.indexOf('--js-runtimes');
-      assert.ok(index >= 0);
-      assert.equal(call.args[index + 1], 'node:/home/lxy/.local/share/shiji/runtime/bin/node');
+    for (const bare of ['node', 'deno', 'bun', 'quickjs']) {
+      assert.deepEqual(await runWithRuntime(bare), [bare, bare], bare);
     }
-    const namedRuntime = await runWithRuntime('shiji-platform-adapter-jsruntime-named-', 'node:/opt/node24/bin/node');
-    assert.equal(namedRuntime.result.status, 'staged', JSON.stringify(namedRuntime.result));
-    for (const call of namedRuntime.tool.invocations) {
-      assert.equal(call.args[call.args.indexOf('--js-runtimes') + 1], 'node:/opt/node24/bin/node');
-    }
-    const invalidRuntime = await runWithRuntime('shiji-platform-adapter-jsruntime-invalid-', '--config-locations=/tmp/x');
-    assert.equal(invalidRuntime.result.status, 'staged', JSON.stringify(invalidRuntime.result));
-    for (const call of invalidRuntime.tool.invocations) {
-      assert.equal(call.args.includes('--js-runtimes'), false);
+    assert.deepEqual(await runWithRuntime('/home/lxy/.local/share/shiji/runtime/bin/node'),
+      ['node:/home/lxy/.local/share/shiji/runtime/bin/node', 'node:/home/lxy/.local/share/shiji/runtime/bin/node']);
+    assert.deepEqual(await runWithRuntime('node:/opt/node24/bin/node'),
+      ['node:/opt/node24/bin/node', 'node:/opt/node24/bin/node']);
+    assert.deepEqual(await runWithRuntime('deno:/opt/deno/bin/deno'),
+      ['deno:/opt/deno/bin/deno', 'deno:/opt/deno/bin/deno']);
+    for (const invalid of [
+      '--config-locations=/tmp/x', './node', '../bin/node', 'node:./node', 'node:../node',
+      'runtimes/node', 'node/bin/node', 'python3', ''
+    ]) {
+      assert.deepEqual(await runWithRuntime(invalid), [null, null], invalid);
     }
   });
 
