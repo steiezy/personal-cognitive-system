@@ -3405,6 +3405,7 @@ test("R81 YouTube 登录文件独立回归：Netscape 校验域范围、合成�
     const bomCrlf = "\uFEFF# Netscape HTTP Cookie File\r\n\r\n# comment line\r\nwww.youtube.com\tTRUE\t/\tFALSE\t0\tA\t1\r\nm.youtube.com\tfalse\t/feed\tfalse\t123\tB\t2\r\n";
     assert.deepEqual(validateYouTubeCookieText(bomCrlf), { ok: true, count: 2 });
     assert.deepEqual(validateYouTubeCookieText(".youtube.com\tTRUE\t/\tTRUE\t0\tEMPTYVAL\t\n"), { ok: true, count: 1 });
+    assert.deepEqual(validateYouTubeCookieText(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tvälue-汉字\n"), { ok: true, count: 1 });
     for (const [label, content] of [
       ["empty", ""],
       ["comment-only", "# Netscape HTTP Cookie File\n# comment\n\n"],
@@ -3520,8 +3521,13 @@ test("R81 YouTube 登录文件独立回归：Netscape 校验域范围、合成�
     ["value-0x01", ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0001ue\n"],
     ["value-0x1f", ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u001fue\n"],
     ["value-0x7f", ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u007fue\n"],
+    ["value-0x80", ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0080ue\n"],
+    ["value-0x85", ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0085ue\n"],
+    ["value-0x9f", ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u009fue\n"],
     ["name-0x01", ".youtube.com\tTRUE\t/\tTRUE\t0\tSI\u0001D\tvalue\n"],
-    ["path-0x01", ".youtube.com\tTRUE\t/\u0001\tTRUE\t0\tSID\tvalue\n"]
+    ["name-0x80", ".youtube.com\tTRUE\t/\tTRUE\t0\tSI\u0080D\tvalue\n"],
+    ["path-0x01", ".youtube.com\tTRUE\t/\u0001\tTRUE\t0\tSID\tvalue\n"],
+    ["path-0x9f", ".youtube.com\tTRUE\t/\u009f\tTRUE\t0\tSID\tvalue\n"]
   ];
   await t.test("cookie 控制字符纯校验：值/名称/路径中的 C0 或 DEL 控制字符必须拒绝", () => {
     for (const [label, content] of CONTROL_COOKIE_CASES) {
