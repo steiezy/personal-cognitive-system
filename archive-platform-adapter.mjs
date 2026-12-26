@@ -10,7 +10,7 @@ import {
 
 export const PLATFORM_ADAPTER_LIMITS = Object.freeze({
   metadataTimeoutMs: 60000,
-  stdoutLimitBytes: 4 * 1024 * 1024,
+  metadataStdoutLimitBytes: 32 * 1024 * 1024,
   stderrLimitBytes: 64 * 1024,
   downloadOutputLimitBytes: 64 * 1024
 });
@@ -256,11 +256,15 @@ export function createPlatformAdapter({
   connect,
   createProxy = createRestrictedProxy,
   metadataTimeoutMs = PLATFORM_ADAPTER_LIMITS.metadataTimeoutMs,
+  metadataStdoutLimitBytes = PLATFORM_ADAPTER_LIMITS.metadataStdoutLimitBytes,
   monitorIntervalMs = 75,
   now = Date.now
 } = {}) {
   const executable = typeof ytdlpPath === "string" && ytdlpPath.trim() ? ytdlpPath.trim() : "yt-dlp";
   const ffmpeg = typeof ffmpegPath === "string" && ffmpegPath.trim() ? ffmpegPath.trim() : "ffmpeg";
+  const metadataStdoutLimit = Number.isFinite(metadataStdoutLimitBytes) && metadataStdoutLimitBytes > 0
+    ? Math.floor(metadataStdoutLimitBytes)
+    : PLATFORM_ADAPTER_LIMITS.metadataStdoutLimitBytes;
   const realToolProcess = spawn === nodeSpawn;
 
   function killTree(child) {
@@ -297,9 +301,19 @@ export function createPlatformAdapter({
       let killTimer = null;
       let killedReason = null;
       let stdoutBytes = 0;
+      let stdoutOverflow = false;
+      const stdoutChunks = [];
       let stderrBytes = 0;
-      let stdout = "";
-      let stderr = "";
+      const stderrChunks = [];
+      const decodeChunks = (chunks, bytes, fatal) => {
+        if (bytes < 1) return "";
+        const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bytes);
+        try {
+          return new TextDecoder("utf-8", { fatal }).decode(combined);
+        } catch {
+          return null;
+        }
+      };
       const finish = outcome => {
         if (settled) return;
         settled = true;
@@ -356,16 +370,27 @@ export function createPlatformAdapter({
         });
       };
       collect(child.stdout, buffer => {
-        stdoutBytes += buffer.length;
-        if (stdoutBytes <= stdoutLimit) {
-          stdout += buffer.toString("utf8");
-        } else if (enforceStdoutLimit) {
-          terminate("output_limit");
+        if (settled || killedReason || stdoutOverflow) return;
+        if (stdoutBytes + buffer.length > stdoutLimit) {
+          stdoutOverflow = true;
+          if (enforceStdoutLimit) terminate("output_limit");
+          return;
         }
+        stdoutChunks.push(buffer);
+        stdoutBytes += buffer.length;
       });
       collect(child.stderr, buffer => {
+        if (settled || killedReason || stderrBytes >= stderrLimit) return;
+        const remaining = stderrLimit - stderrBytes;
+        if (buffer.length > remaining) {
+          if (remaining > 0) {
+            stderrChunks.push(buffer.subarray(0, remaining));
+            stderrBytes += remaining;
+          }
+          return;
+        }
+        stderrChunks.push(buffer);
         stderrBytes += buffer.length;
-        if (stderrBytes <= stderrLimit) stderr += buffer.toString("utf8");
       });
       child.once?.("error", error => finish({ kind: "error", code: error?.code }));
       child.once?.("close", (code, childSignal) => {
@@ -373,7 +398,15 @@ export function createPlatformAdapter({
         else if (killedReason === "aborted") finish({ kind: "aborted" });
         else if (killedReason === "output_limit") finish({ kind: "output_limit" });
         else if (killedReason === "budget") finish({ kind: "budget" });
-        else finish({ kind: "exit", code: code ?? -1, signal: childSignal ?? null, stdout, stderr });
+        else {
+          finish({
+            kind: "exit",
+            code: code ?? -1,
+            signal: childSignal ?? null,
+            stdout: stdoutOverflow ? null : decodeChunks(stdoutChunks, stdoutBytes, true),
+            stderr: decodeChunks(stderrChunks, stderrBytes, false)
+          });
+        }
       });
     });
   }
@@ -432,13 +465,13 @@ export function createPlatformAdapter({
         if (timeoutMs <= 0) return { failure: failed("platform_timeout", true) };
         const outcome = await runChild(executable, metadataArgs(url, proxy.url, jsRuntime, cookiesFile), {
           env, cwd: workDir, signal, timeoutMs,
-          stdoutLimit: PLATFORM_ADAPTER_LIMITS.stdoutLimitBytes,
+          stdoutLimit: metadataStdoutLimit,
           stderrLimit: PLATFORM_ADAPTER_LIMITS.stderrLimitBytes,
           enforceStdoutLimit: true
         });
         if (outcome.kind === "aborted") return { failure: failed("aborted", true) };
         if (outcome.kind === "timeout") return { failure: failed("platform_timeout", true) };
-        if (outcome.kind === "output_limit") return { failure: failed("platform_invalid_metadata", false) };
+        if (outcome.kind === "output_limit") return { failure: failed("platform_metadata_too_large", false) };
         if (outcome.kind === "error") {
           return outcome.code === "ENOENT" || outcome.code === "ENOTDIR"
             ? { failure: failed("platform_tool_unavailable", true) }

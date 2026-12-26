@@ -21,7 +21,7 @@ import { extractMessageLinks } from '../archive-links.mjs';
 import {
   MIHOMO_DNS_SERVERS, MIHOMO_UPSTREAM, createRestrictedProxy
 } from '../archive-network-proxy.mjs';
-import { createPlatformAdapter } from '../archive-platform-adapter.mjs';
+import { createPlatformAdapter, PLATFORM_ADAPTER_LIMITS } from '../archive-platform-adapter.mjs';
 import {
   isYoutubeCookieDomain, normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat,
   validateYouTubeCookieText, YOUTUBE_COOKIES_MAX_BYTES
@@ -2472,6 +2472,15 @@ function createFakePlatformTool({ metadata = null, metadataSequence = null, down
             close(spec.exitCode, null);
             return;
           }
+          if (spec?.chunks) {
+            for (const chunk of spec.chunks) {
+              if (spec.stopWhenKilled && child.killed) break;
+              child.stdout.emit('data', Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+            }
+            if (spec.stopWhenKilled && child.killed) return;
+            close(0, null);
+            return;
+          }
           const text = typeof spec === 'string' ? spec : JSON.stringify(spec);
           if (text) child.stdout.emit('data', Buffer.from(text));
           close(0, null);
@@ -4484,7 +4493,8 @@ test('平台视频：YouTube 登录相关失败原因码经活动接口准确返
   const vault = await openVault(vaultDir);
   const adapter = createFakePlatformAdapter(async job => {
     if (job.workId === 'yyyyyyyyyyy') return { status: 'failed', reason: 'youtube_login_required', retryable: true };
-    return { status: 'failed', reason: 'youtube_cookies_invalid', retryable: false };
+    if (job.workId === 'zzzzzzzzzzz') return { status: 'failed', reason: 'youtube_cookies_invalid', retryable: false };
+    return { status: 'failed', reason: 'platform_metadata_too_large', retryable: false };
   });
   const archive = await openArchive({
     vault,
@@ -4497,21 +4507,143 @@ test('平台视频：YouTube 登录相关失败原因码经活动接口准确返
     const id = crypto.randomUUID();
     const posted = await sendMessage(env, {
       id,
-      text: '登录 https://www.youtube.com/watch?v=yyyyyyyyyyy 文件 https://www.youtube.com/watch?v=zzzzzzzzzzz'
+      text: '登录 https://www.youtube.com/watch?v=yyyyyyyyyyy 文件 https://www.youtube.com/watch?v=zzzzzzzzzzz 上限 https://www.youtube.com/watch?v=xxxxxxxxxxx'
     });
     assert.equal(posted.status, 201, JSON.stringify(posted.body));
     const failed = await waitForLink(env, id, link => link.status === 'failed', 5000);
     const login = failed.links.find(link => link.linkIndex === 0);
     const invalid = failed.links.find(link => link.linkIndex === 1);
+    const tooLarge = failed.links.find(link => link.linkIndex === 2);
     assert.equal(login.errorCode, 'youtube_login_required');
     assert.match(login.reason, /登录验证/u);
     assert.match(login.reason, /重试/u);
     assert.equal(login.canRetry, true);
     assert.equal(invalid.errorCode, 'youtube_cookies_invalid');
     assert.match(invalid.reason, /登录文件不可用/u);
+    assert.equal(tooLarge.errorCode, 'platform_metadata_too_large');
+    assert.match(tooLarge.reason, /元数据/u);
+    assert.match(tooLarge.reason, /上限/u);
     assert.equal(JSON.stringify(failed).includes('/home/'), false);
     assert.equal(JSON.stringify(failed).includes('cookies.txt'), false);
   } finally {
     await archive.close();
   }
+});
+
+test('平台元数据 stdout 有界处理：32 MiB 独立上限、5 MiB 合成成功、严格字节边界、UTF8 完整与超限/非法 JSON 区分', async t => {
+  assert.equal(PLATFORM_ADAPTER_LIMITS.metadataStdoutLimitBytes, 32 * 1024 * 1024);
+  assert.equal(PLATFORM_ADAPTER_LIMITS.downloadOutputLimitBytes, 64 * 1024);
+  assert.equal(PLATFORM_ADAPTER_LIMITS.stderrLimitBytes, 64 * 1024);
+  assert.equal(Object.hasOwn(PLATFORM_ADAPTER_LIMITS, 'stdoutLimitBytes'), false);
+
+  const largeTitle = '合成标题🎬 尾部';
+  const largeText = JSON.stringify(platformMetadataFor({ title: largeTitle, description: 'x'.repeat(5 * 1024 * 1024) }));
+  const largeBuffer = Buffer.from(largeText, 'utf8');
+  assert.ok(largeBuffer.length > 4 * 1024 * 1024 && largeBuffer.length < 32 * 1024 * 1024);
+  const splitAt = largeBuffer.indexOf(Buffer.from('合', 'utf8')) + 1;
+  assert.ok(splitAt > 0);
+  const largeChunks = [largeBuffer.subarray(0, splitAt), largeBuffer.subarray(splitAt, splitAt + 777)];
+  for (let offset = splitAt + 777; offset < largeBuffer.length; offset += 262144) {
+    largeChunks.push(largeBuffer.subarray(offset, Math.min(largeBuffer.length, offset + 262144)));
+  }
+  const largeStaging = await makePlatformStaging(t, 'shiji-platform-large-metadata-');
+  const largeTool = createFakePlatformTool({
+    metadataSequence: [{ chunks: largeChunks, stopWhenKilled: true }],
+    download: async ({ template, close }) => {
+      await writeFile(template, fakeMp4Bytes('L', 1024));
+      close(0, null);
+    }
+  });
+  const largeResult = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: largeTool.spawn })
+    .download(platformAdapterJob(largeStaging));
+  assert.equal(largeResult.status, 'staged', JSON.stringify(largeResult));
+  assert.equal(largeResult.metadata.title, largeTitle);
+  assert.equal(largeResult.metadata.selected.formatSelector, 'v720+a140');
+  assert.equal(largeTool.invocations.length, 2);
+  assert.deepEqual(await readdir(largeStaging), ['platform.mp4']);
+
+  const boundaryJson = JSON.stringify(platformMetadataFor({ title: '边界标题', description: '' }));
+  const boundaryBuffer = Buffer.from(boundaryJson, 'utf8');
+  const boundaryLimit = boundaryBuffer.length;
+  const boundarySplit = boundaryBuffer.indexOf(Buffer.from('边', 'utf8')) + 1;
+  const boundaryChunks = [boundaryBuffer.subarray(0, boundarySplit), boundaryBuffer.subarray(boundarySplit)];
+  const boundaryStaging = await makePlatformStaging(t, 'shiji-platform-boundary-metadata-');
+  const boundaryTool = createFakePlatformTool({
+    metadataSequence: [{ chunks: boundaryChunks, stopWhenKilled: true }],
+    download: async ({ template, close }) => {
+      await writeFile(template, fakeMp4Bytes('B', 1024));
+      close(0, null);
+    }
+  });
+  const boundaryResult = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: boundaryTool.spawn, metadataStdoutLimitBytes: boundaryLimit
+  }).download(platformAdapterJob(boundaryStaging));
+  assert.equal(boundaryResult.status, 'staged', JSON.stringify(boundaryResult));
+  assert.equal(boundaryResult.metadata.title, '边界标题');
+  assert.deepEqual(await readdir(boundaryStaging), ['platform.mp4']);
+
+  const overshootStaging = await makePlatformStaging(t, 'shiji-platform-overshoot-metadata-');
+  const overshootTool = createFakePlatformTool({
+    metadataSequence: [{ chunks: [...boundaryChunks, Buffer.from(' ')], stopWhenKilled: true }],
+    download: async ({ template, close }) => {
+      await writeFile(template, fakeMp4Bytes('X', 1024));
+      close(0, null);
+    }
+  });
+  const overshootResult = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: overshootTool.spawn, metadataStdoutLimitBytes: boundaryLimit
+  }).download(platformAdapterJob(overshootStaging));
+  assert.deepEqual(overshootResult, { status: 'failed', reason: 'platform_metadata_too_large', retryable: false });
+  assert.equal(overshootTool.invocations.length, 1);
+  assert.equal(overshootTool.invocations[0].child.killed, true);
+  assert.deepEqual(await readdir(overshootStaging), []);
+
+  const block = Buffer.alloc(65536, 0x20);
+  const overflowChunks = Array.from({ length: (32 * 1024 * 1024) / block.length + 1 }, () => block);
+  const overflowStaging = await makePlatformStaging(t, 'shiji-platform-overflow-metadata-');
+  const overflowTool = createFakePlatformTool({
+    metadataSequence: [{ chunks: overflowChunks, stopWhenKilled: true }],
+    download: async ({ template, close }) => {
+      await writeFile(template, fakeMp4Bytes('Z', 1024));
+      close(0, null);
+    }
+  });
+  const overflowResult = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: overflowTool.spawn })
+    .download(platformAdapterJob(overflowStaging));
+  assert.deepEqual(overflowResult, { status: 'failed', reason: 'platform_metadata_too_large', retryable: false });
+  assert.equal(overflowTool.invocations.length, 1);
+  assert.equal(overflowTool.invocations[0].child.killed, true);
+  assert.deepEqual(await readdir(overflowStaging), []);
+
+  const invalidStaging = await makePlatformStaging(t, 'shiji-platform-invalid-json-');
+  const invalidTool = createFakePlatformTool({
+    metadataSequence: ['{"secret_raw_output":"do-not-leak"'],
+    download: async ({ template, close }) => {
+      await writeFile(template, fakeMp4Bytes('I', 1024));
+      close(0, null);
+    }
+  });
+  const invalidResult = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: invalidTool.spawn })
+    .download(platformAdapterJob(invalidStaging));
+  assert.deepEqual(invalidResult, { status: 'failed', reason: 'platform_invalid_metadata', retryable: false });
+  assert.equal(invalidTool.invocations.length, 1);
+  assert.equal(JSON.stringify(invalidResult).includes('do-not-leak'), false);
+  assert.deepEqual(await readdir(invalidStaging), []);
+
+  const downloadStdoutStaging = await makePlatformStaging(t, 'shiji-platform-download-stdout-');
+  const downloadStdoutTool = createFakePlatformTool({
+    metadataSequence: [platformMetadataFor()],
+    download: async ({ child, template, close }) => {
+      for (let index = 0; index < 100; index++) {
+        child.stdout.emit('data', Buffer.alloc(1024, 0x78));
+      }
+      await writeFile(template, fakeMp4Bytes('O', 1024));
+      close(0, null);
+    }
+  });
+  const downloadStdoutResult = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: downloadStdoutTool.spawn
+  }).download(platformAdapterJob(downloadStdoutStaging));
+  assert.equal(downloadStdoutResult.status, 'staged', JSON.stringify(downloadStdoutResult));
+  assert.deepEqual(await readdir(downloadStdoutStaging), ['platform.mp4']);
 });
