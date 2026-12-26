@@ -24,12 +24,15 @@ import {
 import {
   MIHOMO_DNS_SERVERS, MIHOMO_UPSTREAM, createRestrictedProxy
 } from "../archive-network-proxy.mjs";
-import { createPlatformAdapter, PLATFORM_ADAPTER_LIMITS } from "../archive-platform-adapter.mjs";
+import {
+  classifyPlatformWorkFiles, createPlatformAdapter, measurePlatformWork, parsePlatformMetadataOutput,
+  platformUsageViolation, PLATFORM_ADAPTER_LIMITS
+} from "../archive-platform-adapter.mjs";
 import {
   isYoutubeCookieDomain, mergePlatformCandidates, normalizePlatformCandidates, recognizePlatformLink,
   selectPlatformFormat, validateYouTubeCookieText, PLATFORM_TARGET_SHORT_SIDE, YOUTUBE_COOKIES_MAX_BYTES
 } from "../archive-platform.mjs";
-import { openArchive } from "../archive.mjs";
+import { openArchive, videoStorageBudget } from "../archive.mjs";
 import { VideoValidationError } from "../archive-video.mjs";
 import { openVault } from "../vault.mjs";
 import { RUNTIME_ROOT_FILES } from "../scripts/release-manifest.mjs";
@@ -803,11 +806,29 @@ function probe(proxyUrl, authority) {
     setTimeout(() => done("TIMEOUT"), 2500);
   });
 }
+function projectValue(value, fields) {
+  const output = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return output;
+  for (const key of fields) if (Object.hasOwn(value, key)) output[key] = value[key];
+  return output;
+}
+function renderProjected(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return JSON.stringify(data);
+  if (data._type === "playlist" || Array.isArray(data.entries)) {
+    return "PLAYLIST\\t" + JSON.stringify(projectValue(data, ["_type", "title", "playlist_count"])) + "\\n";
+  }
+  const info = projectValue(data, ["_type", "title", "duration", "is_live", "live_status"]);
+  const formats = (Array.isArray(data.formats) ? data.formats : []).map(item => projectValue(item, [
+    "format_id", "ext", "vcodec", "acodec", "width", "height", "fps", "tbr",
+    "filesize", "filesize_approx", "protocol", "format_note", "has_drm"
+  ]));
+  return "INFO\\t" + JSON.stringify(info) + "\\nFORMATS\\t" + JSON.stringify(formats) + "\\n";
+}
 async function main() {
   const cfg = JSON.parse(fs.readFileSync(CFG, "utf8"));
   const args = process.argv.slice(2);
   const prior = readLog();
-  const isMeta = args.includes("--dump-single-json");
+  const isMeta = args.includes("--dump-single-json") || args.includes("--print");
   const base = {
     phase: isMeta ? "meta" : "download",
     args,
@@ -879,7 +900,11 @@ async function main() {
       process.exit(spec.exitCode);
     }
     append({ ...base, ...metaExtra });
-    process.stdout.write(typeof spec.raw === "string" ? spec.raw : JSON.stringify(spec.data));
+    process.stdout.write(typeof spec.raw === "string"
+      ? spec.raw
+      : isMeta && args.includes("--print")
+        ? renderProjected(spec.data)
+        : JSON.stringify(spec.data));
     process.exit(0);
   }
   const extra = {};
@@ -1033,7 +1058,15 @@ test("R81 适配器真实子进程与真实受限代理：固定参数、隔离�
       assert.ok(downloadCall.args.includes(flag), "download " + flag);
     }
     assert.ok(metaCall.args.includes("--skip-download"));
-    assert.ok(metaCall.args.includes("--dump-single-json"));
+    assert.equal(metaCall.args.includes("--dump-single-json"), false);
+    const printTemplates = metaCall.args.filter((arg, index) => metaCall.args[index - 1] === "--print");
+    assert.equal(printTemplates.length, 3);
+    assert.ok(printTemplates[0].startsWith("playlist:PLAYLIST\t"));
+    assert.ok(printTemplates[1].startsWith("video:INFO\t"));
+    assert.ok(printTemplates[2].startsWith("video:FORMATS\t"));
+    assert.match(printTemplates[1], /_type,title,duration,is_live,live_status/u);
+    assert.match(printTemplates[2], /format_id,ext,vcodec,acodec,width,height,fps,tbr,filesize,filesize_approx,protocol,format_note,has_drm/u);
+    assert.equal(printTemplates.some(template => /description|thumbnail|url|http_headers/iu.test(template)), false);
     const metaProxy = metaCall.args[metaCall.args.indexOf("--proxy") + 1];
     assert.match(metaProxy, /^http:\/\/127\.0\.0\.1:\d+$/u);
     assert.equal(metaCall.args.at(-1), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
@@ -1738,7 +1771,7 @@ test("R78/R80/R76 平台视频恢复：存储预算与上限、任务超时重�
       assert.deepEqual(await stageEntries(dir), []);
       assert.equal((await snapshotEntries(dir)).length, 0);
 
-      free = 512 * 1024 * 1024;
+      free = ARCHIVE_LIMITS.minFreeDiskBytes + 64 * 1024 * 1024;
       const retry2 = await apiJson(env, `/api/messages/${id}/archive/retry`, {
         method: "POST", json: { revision: tooBig.revision, linkIndex: 0 }
       });
@@ -3755,107 +3788,200 @@ test("R81 YouTube 登录文件独立回归：Netscape 校验域范围、合成�
   });
 });
 // ---------------------------------------------------------------------------
-// 2026-12-26 fff4bd3：D-P2 元数据 stdout 有界与错误码独立回归
+// 2026-12-26 9715979：平台元数据投影/128 MiB、2 GiB 与分轨/合并峰值独立回归
 // ---------------------------------------------------------------------------
-test("R81 D-P2 元数据 stdout 独立回归：独立 32 MiB 上限、真实子进程大元数据与跨块 UTF-8、严格字节边界、超限新错误码、非法 JSON/UTF-8 区分、下载 stdout 与 stderr 有界行为", async t => {
+const QA_MIB = 1024 * 1024;
+const QA_GIB = 1024 * QA_MIB;
+const QA_METADATA_INFO_FIELDS = ["_type", "title", "duration", "is_live", "live_status"];
+const QA_METADATA_FORMAT_FIELDS = [
+  "format_id", "ext", "vcodec", "acodec", "width", "height", "fps", "tbr",
+  "filesize", "filesize_approx", "protocol", "format_note", "has_drm"
+];
+
+function qaProjectFields(value, fields) {
+  const output = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return output;
+  for (const key of fields) if (Object.hasOwn(value, key)) output[key] = value[key];
+  return output;
+}
+
+function qaProjectedMetadata(data) {
+  if (data && typeof data === "object" && (data._type === "playlist" || Array.isArray(data.entries))) {
+    return "PLAYLIST\t" + JSON.stringify(qaProjectFields(data, ["_type", "title", "playlist_count"])) + "\n";
+  }
+  const info = qaProjectFields(data, QA_METADATA_INFO_FIELDS);
+  const formats = (Array.isArray(data?.formats) ? data.formats : []).map(item => qaProjectFields(item, QA_METADATA_FORMAT_FIELDS));
+  return "INFO\t" + JSON.stringify(info) + "\nFORMATS\t" + JSON.stringify(formats) + "\n";
+}
+
+function qaWaitClose(child) {
+  return new Promise(resolve => {
+    if (child.killed) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(resolve, 500);
+    timer.unref?.();
+    child.once("close", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+function qaControlledTool(fixtureBytes, metaSpec, downloadSpec = {}) {
+  const invocations = [];
+  const spawnFake = (command, args, options) => {
+    const isMeta = args.includes("--print") || args.includes("--dump-single-json");
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.killed = false;
+    child.pid = 91000 + invocations.length;
+    let closed = false;
+    const close = (code = 0, signal = null) => {
+      if (closed) return;
+      closed = true;
+      setImmediate(() => child.emit("close", code, signal));
+    };
+    child.kill = () => {
+      child.killed = true;
+      if (!closed) {
+        closed = true;
+        setImmediate(() => child.emit("close", null, "SIGKILL"));
+      }
+    };
+    invocations.push({ kind: isMeta ? "meta" : "download", args: [...args], options, child });
+    setImmediate(async () => {
+      try {
+        const spec = isMeta ? metaSpec : downloadSpec;
+        for (const chunk of spec?.stderrChunks ?? []) {
+          if (child.killed) return;
+          child.stderr.emit("data", Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        }
+        for (const chunk of spec?.stdoutChunks ?? []) {
+          if (child.killed) return;
+          child.stdout.emit("data", Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          if (spec?.delayMs) await sleep(spec.delayMs);
+          if (child.killed) return;
+        }
+        if (spec?.exitCode) {
+          close(spec.exitCode, null);
+          return;
+        }
+        if (isMeta) {
+          close(0, null);
+          return;
+        }
+        if (downloadSpec.handler) {
+          await downloadSpec.handler({ args, child, close });
+          return;
+        }
+        const outputIndex = args.indexOf("-o");
+        const outputPath = args[outputIndex + 1].replace("%(ext)s", "mp4");
+        await writeFile(outputPath, spec?.body ?? fixtureBytes);
+        close(0, null);
+      } catch (error) {
+        child.stderr.emit("data", Buffer.from(String(error)));
+        close(1, null);
+      }
+    });
+    return child;
+  };
+  return { spawn: spawnFake, invocations };
+}
+
+test("R81 9715979 平台元数据投影与 128 MiB 独立回归：仅必要字段、解析边界、大投影/跨块 UTF-8、严格上限与分类", async t => {
   const fixtureBytes = fakeMp4("M", 2048).body;
 
-  await t.test("上限常量与源码：独立 32 MiB 元数据上限、64 KiB 下载/错误输出，旧 4 MiB 名称不再使用", async () => {
-    assert.equal(PLATFORM_ADAPTER_LIMITS.metadataStdoutLimitBytes, 32 * 1024 * 1024);
+  await t.test("默认上限 128 MiB、下载/错误输出仍 64 KiB，旧 4/32 MiB 与整份元数据字段不再用于参数", async () => {
+    assert.equal(PLATFORM_ADAPTER_LIMITS.metadataStdoutLimitBytes, 128 * QA_MIB);
     assert.equal(PLATFORM_ADAPTER_LIMITS.downloadOutputLimitBytes, 64 * 1024);
     assert.equal(PLATFORM_ADAPTER_LIMITS.stderrLimitBytes, 64 * 1024);
+    assert.equal(PLATFORM_ADAPTER_LIMITS.metadataTimeoutMs, 60000);
     assert.equal(Object.hasOwn(PLATFORM_ADAPTER_LIMITS, "stdoutLimitBytes"), false);
     const adapterSource = await readFile(path.join(projectRoot, "archive-platform-adapter.mjs"), "utf8");
     assert.equal(adapterSource.includes("stdoutLimitBytes"), false, "旧 stdoutLimitBytes 名称应移除");
+    assert.equal(adapterSource.includes("--dump-single-json"), false, "不应回退整份元数据输出");
     const archiveSource = await readFile(path.join(projectRoot, "archive.mjs"), "utf8");
     assert.match(archiveSource, /platform_metadata_too_large:\s*"平台返回的元数据超过大小上限，未保存服务器副本。"/u);
   });
 
-  await t.test("真实子进程 5 MiB 合法元数据（UTF-8 中文/emoji 标题与长字段）不再被 4 MiB 截断，选档与清理正确且不保留/泄露长字段", async t => {
+  await t.test("投影解析纯函数：标签/重复块/播放列表/非法 JSON/非数组/未知行分类准确，允许空行与 CRLF", () => {
+    assert.deepEqual(parsePlatformMetadataOutput(""), { ok: false, code: "invalid" });
+    assert.deepEqual(parsePlatformMetadataOutput("PLAYLIST\t{\"_type\":\"playlist\",\"title\":\"列表\"}\n"),
+      { ok: false, code: "unsupported_target" });
+    assert.deepEqual(parsePlatformMetadataOutput(
+      "INFO\t{\"_type\":\"video\",\"title\":\"A\"}\nFORMATS\t[]\nINFO\t{\"_type\":\"video\",\"title\":\"B\"}\nFORMATS\t[]\n"
+    ), { ok: false, code: "unsupported_target" });
+    assert.deepEqual(parsePlatformMetadataOutput(
+      "INFO\t{\"_type\":\"video\",\"title\":\"A\"}\nFORMATS\t[]\nFORMATS\t[]\n"
+    ), { ok: false, code: "unsupported_target" });
+    assert.deepEqual(parsePlatformMetadataOutput("INFO\t{\"_type\":\"playlist\",\"entries\":[]}\nFORMATS\t[]\n"),
+      { ok: false, code: "unsupported_target" });
+    assert.deepEqual(parsePlatformMetadataOutput("INFO\t{\"title\":\"A\"}\nFORMATS\t["),
+      { ok: false, code: "invalid" });
+    assert.deepEqual(parsePlatformMetadataOutput("INFO\t{\"title\":\"A\"}\nFORMATS\t{}"),
+      { ok: false, code: "invalid" });
+    assert.deepEqual(parsePlatformMetadataOutput("INFO\t[]\nFORMATS\t[]\n"),
+      { ok: false, code: "invalid" });
+    assert.deepEqual(parsePlatformMetadataOutput("UNKNOWN\t{}\nINFO\t{\"title\":\"A\"}\nFORMATS\t[]\n"),
+      { ok: false, code: "invalid" });
+    assert.deepEqual(parsePlatformMetadataOutput("INFO\t{\"title\":\"A\"}\n"), { ok: false, code: "invalid" });
+    const compact = parsePlatformMetadataOutput(
+      "\r\nINFO\t{\"_type\":\"video\",\"title\":\"A\",\"duration\":3}\r\n\r\nFORMATS\t[{\"format_id\":\"v720\",\"width\":1280,\"height\":720}]\r\n"
+    );
+    assert.equal(compact.ok, true);
+    assert.equal(compact.metadata.title, "A");
+    assert.equal(compact.metadata.duration, 3);
+    assert.equal(compact.metadata.formats.length, 1);
+  });
+
+  await t.test("真实子进程 5 MiB 投影元数据（长 UTC-8 标题）超过旧 4 MiB 仍成功；未投影的描述/签名/请求头不进入参数或结果", async t => {
     const tool = await writeFakeYtdlp(t);
-    const fixturePath = path.join(tool.dir, "dp2-large-fixture.mp4");
+    const fixturePath = path.join(tool.dir, "projection-large-fixture.mp4");
     await writeFile(fixturePath, fixtureBytes);
-    const metadata = platformMeta([720], {
-      title: "合成大元数据🎬长标题",
-      description: "LARGE_DESC_SECRET_" + "x".repeat(5 * 1024 * 1024)
-    });
-    const largeBuffer = Buffer.from(JSON.stringify(metadata), "utf8");
-    assert.ok(largeBuffer.length > 4 * 1024 * 1024 && largeBuffer.length < 32 * 1024 * 1024);
-    const rawFile = path.join(tool.dir, "large-metadata.json");
-    await writeFile(rawFile, largeBuffer);
-    const staging = await platformStaging(t, "shiji-platform-qa-dp2-large-");
-    await tool.configure({ metadata: [{ rawFile }], download: { fixturePath } });
+    const base = platformMeta([720]);
+    const largeTitle = "合成大标题🎬" + "中".repeat(Math.ceil((5 * QA_MIB) / 3)) + "尾部";
+    const metadata = {
+      ...base,
+      title: largeTitle,
+      description: "PROJECTION_SECRET_DESC_" + "x".repeat(2 * QA_MIB),
+      thumbnail: "https://signed.qatopic.dev/thumb?token=SECRET_THUMB",
+      formats: base.formats.map(item => ({
+        ...item,
+        url: "https://signed.qatopic.dev/v?token=SECRET_URL",
+        http_headers: { Authorization: "SECRET_HEADER" }
+      }))
+    };
+    const projectedBytes = Buffer.byteLength(qaProjectedMetadata(metadata), "utf8");
+    assert.ok(projectedBytes > 4 * QA_MIB && projectedBytes < 128 * QA_MIB);
+    const staging = await platformStaging(t, "shiji-platform-qa-projection-large-");
+    await tool.configure({ metadata: [{ data: metadata }], download: { fixturePath } });
     tool.spawned.length = 0;
     const result = await createPlatformAdapter({ ytdlpPath: "fake-yt-dlp", spawn: tool.wrapper })
       .download(adapterJob(staging));
     assert.equal(result.status, "staged", JSON.stringify(result));
-    assert.equal(result.metadata.title, "合成大元数据🎬长标题");
+    assert.ok(result.metadata.title.startsWith("合成大标题🎬"));
+    assert.ok(result.metadata.title.length <= 300);
     assert.equal(result.metadata.selected.formatSelector, "v720+a128");
-    assert.equal(JSON.stringify(result).includes("LARGE_DESC_SECRET"), false);
+    assert.equal(JSON.stringify(result).includes("PROJECTION_SECRET"), false);
+    assert.equal(JSON.stringify(result).includes("SECRET_URL"), false);
+    assert.equal(JSON.stringify(result).includes("SECRET_THUMB"), false);
+    assert.equal(JSON.stringify(result).includes("SECRET_HEADER"), false);
     const log = await tool.callLog();
     assert.deepEqual(log.map(item => item.phase), ["meta", "download"]);
-    assert.equal(log[0].rawFileBytes, largeBuffer.length);
+    assert.equal(log[0].args.includes("--dump-single-json"), false);
+    const templates = log[0].args.filter((arg, index) => log[0].args[index - 1] === "--print");
+    assert.equal(templates.length, 3);
+    assert.equal(templates.some(template => /description|thumbnail|http_headers|%\(formats\)|%(url)/iu.test(template)), false);
+    assert.equal(log[0].args.some(arg => arg.includes("PROJECTION_SECRET") || arg.includes("SECRET_URL")), false);
     assert.deepEqual(await readdir(staging), ["platform.mp4"]);
   });
 
-  const buildChunkedTool = (metaSpec, downloadSpec = {}) => {
-    const invocations = [];
-    const spawnFake = (command, args, options) => {
-      const isMeta = args.includes("--dump-single-json");
-      const spec = isMeta ? metaSpec : { body: fixtureBytes, ...downloadSpec };
-      const child = new EventEmitter();
-      child.stdout = new EventEmitter();
-      child.stderr = new EventEmitter();
-      child.killed = false;
-      child.pid = 90000 + invocations.length;
-      let closed = false;
-      const close = (code = 0, signal = null) => {
-        if (closed) return;
-        closed = true;
-        setImmediate(() => child.emit("close", code, signal));
-      };
-      child.kill = () => {
-        child.killed = true;
-        if (!closed) {
-          closed = true;
-          setImmediate(() => child.emit("close", null, "SIGKILL"));
-        }
-      };
-      invocations.push({ kind: isMeta ? "meta" : "download", args: [...args], options, child });
-      setImmediate(async () => {
-        try {
-          for (const chunk of spec?.stderrChunks ?? []) {
-            if (child.killed) return;
-            child.stderr.emit("data", Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-          }
-          for (const chunk of spec?.stdoutChunks ?? []) {
-            if (child.killed) return;
-            child.stdout.emit("data", Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-            if (spec?.delayMs) await sleep(spec.delayMs);
-          }
-          if (child.killed) return;
-          if (spec?.exitCode) {
-            close(spec.exitCode, null);
-            return;
-          }
-          if (!isMeta) {
-            const outputIndex = args.indexOf("-o");
-            const outputPath = args[outputIndex + 1].replace("%(ext)s", "mp4");
-            await writeFile(outputPath, spec?.body ?? fixtureBytes);
-          }
-          close(0, null);
-        } catch (error) {
-          child.stderr.emit("data", Buffer.from(String(error)));
-          close(1, null);
-        }
-      });
-      return child;
-    };
-    return { spawn: spawnFake, invocations };
-  };
   const runChunked = async (name, metaSpec, limit, downloadSpec = {}) => {
-    const staging = await platformStaging(t, "shiji-platform-qa-dp2-" + name + "-");
-    const tool = buildChunkedTool(metaSpec, downloadSpec);
+    const staging = await platformStaging(t, "shiji-platform-qa-projection-" + name + "-");
+    const tool = qaControlledTool(fixtureBytes, metaSpec, downloadSpec);
     const adapter = createPlatformAdapter({
       ytdlpPath: "fake-yt-dlp", spawn: tool.spawn,
       ...(limit !== undefined ? { metadataStdoutLimitBytes: limit } : {})
@@ -3864,9 +3990,9 @@ test("R81 D-P2 元数据 stdout 独立回归：独立 32 MiB 上限、真实子�
     return { result, staging, invocations: tool.invocations };
   };
 
-  await t.test("严格字节边界与跨块 UTF-8：恰好等于上限通过、多 1 字节即终止 platform_metadata_too_large、非法/尾部坏 UTF-8 与非法 JSON 区分且不泄露", async () => {
-    const boundaryJson = JSON.stringify(platformMeta([720], { title: "边界🎬标题" }));
-    const boundaryBuffer = Buffer.from(boundaryJson, "utf8");
+  await t.test("严格字节边界与跨块 UTF-8：恰好等于上限通过、多 1 字节终止 platform_metadata_too_large、非法/尾部坏 UTF-8 与非法 JSON 区分且不泄露", async () => {
+    const boundaryText = qaProjectedMetadata(platformMeta([720], { title: "边界🎬标题" }));
+    const boundaryBuffer = Buffer.from(boundaryText, "utf8");
     const emojiIndex = boundaryBuffer.indexOf(Buffer.from("🎬", "utf8"));
     assert.ok(emojiIndex > 0);
     const splitAt = emojiIndex + 1;
@@ -3892,7 +4018,9 @@ test("R81 D-P2 元数据 stdout 独立回归：独立 32 MiB 上限、真实子�
     assert.equal(fallbackLimit.result.metadata.title, "边界🎬标题");
 
     const invalidUtf8 = await runChunked("invalid-utf8", {
-      stdoutChunks: [Buffer.concat([Buffer.from("{\"title\":\"", "utf8"), Buffer.from([0xff, 0xfe]), Buffer.from("\"}", "utf8")])]
+      stdoutChunks: [Buffer.concat([
+        Buffer.from("INFO\t{\"_type\":\"video\",\"title\":\"", "utf8"), Buffer.from([0xff, 0xfe]), Buffer.from("\"}\nFORMATS\t[]\n", "utf8")
+      ])]
     });
     assert.deepEqual(invalidUtf8.result, { status: "failed", reason: "platform_invalid_metadata", retryable: false });
     assert.equal(invalidUtf8.invocations.length, 1);
@@ -3906,22 +4034,64 @@ test("R81 D-P2 元数据 stdout 独立回归：独立 32 MiB 上限、真实子�
     assert.deepEqual(await readdir(trailingInvalidUtf8.staging), []);
 
     const invalidJson = await runChunked("invalid-json", {
-      stdoutChunks: [Buffer.from("{\"secret_raw_output\":\"DO_NOT_LEAK_RAW", "utf8")]
+      stdoutChunks: [Buffer.from("INFO\t{\"secret_raw_output\":\"DO_NOT_LEAK_RAW", "utf8")]
     });
     assert.deepEqual(invalidJson.result, { status: "failed", reason: "platform_invalid_metadata", retryable: false });
     assert.equal(invalidJson.invocations.length, 1);
     assert.equal(JSON.stringify(invalidJson.result).includes("DO_NOT_LEAK_RAW"), false);
     assert.deepEqual(await readdir(invalidJson.staging), []);
 
-    const defaultOverflowChunks = Array.from({ length: (32 * 1024 * 1024) / 65536 + 1 }, () => Buffer.alloc(65536, 0x20));
-    const defaultOverflow = await runChunked("default-overflow", { stdoutChunks: defaultOverflowChunks });
-    assert.deepEqual(defaultOverflow.result, { status: "failed", reason: "platform_metadata_too_large", retryable: false });
-    assert.equal(defaultOverflow.invocations.length, 1);
-    assert.equal(defaultOverflow.invocations[0].child.killed, true);
-    assert.deepEqual(await readdir(defaultOverflow.staging), []);
+    const duplicate = await runChunked("duplicate", {
+      stdoutChunks: [
+        Buffer.from(qaProjectedMetadata(platformMeta([720])) + qaProjectedMetadata(platformMeta([720])), "utf8")
+      ]
+    });
+    assert.deepEqual(duplicate.result, { status: "failed", reason: "platform_unsupported_target", retryable: false });
+    assert.equal(duplicate.invocations.length, 1);
+    assert.deepEqual(await readdir(duplicate.staging), []);
+
+    const playlist = await runChunked("playlist", {
+      stdoutChunks: [Buffer.from("PLAYLIST\t{\"_type\":\"playlist\",\"title\":\"列表\"}\n", "utf8")]
+    });
+    assert.deepEqual(playlist.result, { status: "failed", reason: "platform_unsupported_target", retryable: false });
+    assert.equal(playlist.invocations.length, 1);
+    assert.deepEqual(await readdir(playlist.staging), []);
+
+    const live = await runChunked("live", {
+      stdoutChunks: [Buffer.from(qaProjectedMetadata(platformMeta([720], { is_live: false, live_status: "is_upcoming" })), "utf8")]
+    });
+    assert.deepEqual(live.result, { status: "failed", reason: "platform_live_unsupported", retryable: false });
+    assert.equal(live.invocations.length, 1);
+    assert.deepEqual(await readdir(live.staging), []);
+
+    const drmOnly = platformMeta([720], { formats: [
+      rawFormat("v720", 1280, 720, { acodec: "mp4a.40.2", has_drm: true })
+    ] });
+    const drm = await runChunked("drm-only", {
+      stdoutChunks: [Buffer.from(qaProjectedMetadata(drmOnly), "utf8")]
+    });
+    assert.deepEqual(drm.result, { status: "failed", reason: "platform_format_unavailable", retryable: false });
+    assert.equal(drm.invocations.length, 1);
+    assert.deepEqual(await readdir(drm.staging), []);
+
+    const drmError = await runChunked("drm-error", {
+      exitCode: 1,
+      stderrChunks: [Buffer.from("ERROR: [generic] x: This video is DRM protected\n", "utf8")]
+    });
+    assert.deepEqual(drmError.result, { status: "failed", reason: "platform_format_unavailable", retryable: false });
+    assert.equal(drmError.invocations.length, 1);
+    assert.deepEqual(await readdir(drmError.staging), []);
+
+    const customOverflow = await runChunked("custom-overflow", {
+      stdoutChunks: [Buffer.alloc(1024, 0x20), Buffer.alloc(1024, 0x20)]
+    }, 1024);
+    assert.deepEqual(customOverflow.result, { status: "failed", reason: "platform_metadata_too_large", retryable: false });
+    assert.equal(customOverflow.invocations.length, 1);
+    assert.equal(customOverflow.invocations[0].child.killed, true);
+    assert.deepEqual(await readdir(customOverflow.staging), []);
 
     const downloadStdout = await runChunked("download-stdout", {
-      stdoutChunks: [Buffer.from(JSON.stringify(platformMeta([720])), "utf8")]
+      stdoutChunks: [Buffer.from(qaProjectedMetadata(platformMeta([720])), "utf8")]
     }, undefined, {
       stdoutChunks: [Buffer.alloc(100 * 1024, 0x78)]
     });
@@ -3942,36 +4112,282 @@ test("R81 D-P2 元数据 stdout 独立回归：独立 32 MiB 上限、真实子�
     assert.equal(JSON.stringify(largeStderr.result).includes("Sign in"), false);
     assert.deepEqual(await readdir(largeStderr.staging), []);
   });
+});
 
-  await t.test("归档活动接口区分 platform_metadata_too_large 与 platform_invalid_metadata：文案准确、不发布、不留暂存、不泄露原始输出", async t => {
-    const dir = await tempDir(t, "shiji-platform-qa-dp2-activity-");
-    const adapter = fakePlatformAdapter(async job => {
-      if (job.workId === "metatoolarg") {
-        return { status: "failed", reason: "platform_metadata_too_large", retryable: false };
-      }
-      return { status: "failed", reason: "platform_invalid_metadata", retryable: false };
+test("R81/R78 9715979 视频 2 GiB、平台分轨 2 GiB/合并峰值 4 GiB 与磁盘预算独立回归：默认值、纯函数、实际峰值与归档参数", async t => {
+  await t.test("默认常量、时长/超时/磁盘预算与 2 GiB/分轨/峰值含边界 +1 分类", () => {
+    assert.equal(ARCHIVE_LIMITS.maxVideoBytes, 2 * QA_GIB);
+    assert.equal(ARCHIVE_LIMITS.maxPlatformTrackBytes, 2 * QA_GIB);
+    assert.equal(ARCHIVE_LIMITS.maxPlatformMergePeakBytes, 4 * QA_GIB);
+    assert.equal(ARCHIVE_LIMITS.maxArchiveDiskBytes, 32 * QA_GIB);
+    assert.equal(ARCHIVE_LIMITS.minFreeDiskBytes, 2 * QA_GIB);
+    assert.equal(ARCHIVE_LIMITS.maxVideoDurationMs, 2 * 60 * 60 * 1000);
+    assert.equal(ARCHIVE_LIMITS.videoJobTimeoutMs, 60 * 60 * 1000);
+    assert.equal(ARCHIVE_LIMITS.videoValidationTimeoutMs, 20 * 60 * 1000);
+    assert.equal(ARCHIVE_LIMITS.videoProbeTimeoutMs, 30 * 1000);
+    assert.equal(ARCHIVE_LIMITS.maxImageBytes, 20 * QA_MIB);
+    assert.equal(ARCHIVE_LIMITS.maxTotalImageBytes, 80 * QA_MIB);
+    assert.equal(ARCHIVE_LIMITS.maxImages, 12);
+
+    const selectionMeta = (duration, videoBytes) => normalizePlatformCandidates(platformMeta([720], {
+      duration,
+      formats: [
+        rawFormat("v720", 1280, 720, { filesize: videoBytes }),
+        audioFormat({ format_id: "a128", filesize: 512 })
+      ]
+    }));
+    const selectBoundary = (duration, videoBytes) => {
+      const metadata = selectionMeta(duration, videoBytes);
+      return selectPlatformFormat({
+        formats: metadata.formats, durationMs: metadata.durationMs,
+        maxDurationMs: ARCHIVE_LIMITS.maxVideoDurationMs, byteLimit: ARCHIVE_LIMITS.maxVideoBytes
+      });
+    };
+    assert.equal(selectBoundary(7200, 2 * QA_GIB - 512).ok, true);
+    assert.equal(selectBoundary(7200.001, 2 * QA_GIB - 512).code, "video_too_long");
+    assert.equal(selectBoundary(60, 2 * QA_GIB - 512).ok, true);
+    assert.equal(selectBoundary(60, 2 * QA_GIB - 511).code, "too_large");
+
+    const minFree = 2 * QA_GIB;
+    const maxArchive = 32 * QA_GIB;
+    assert.deepEqual(videoStorageBudget({
+      freeBytes: minFree + 2 * QA_GIB, usageBytes: 0, minFreeBytes: minFree, maxArchiveBytes: maxArchive,
+      declaredBytes: 2 * QA_GIB
+    }), { freeSlack: 2 * QA_GIB, archiveSlack: maxArchive, required: 2 * QA_GIB });
+    assert.equal(videoStorageBudget({
+      freeBytes: minFree + 2 * QA_GIB, usageBytes: 0, minFreeBytes: minFree, maxArchiveBytes: maxArchive,
+      declaredBytes: 2 * QA_GIB + 1
+    }), null);
+    assert.ok(videoStorageBudget({
+      freeBytes: minFree + 2 * QA_GIB, usageBytes: maxArchive - 2 * QA_GIB,
+      minFreeBytes: minFree, maxArchiveBytes: maxArchive, declaredBytes: 2 * QA_GIB
+    }));
+    assert.equal(videoStorageBudget({
+      freeBytes: minFree + 2 * QA_GIB, usageBytes: maxArchive - 2 * QA_GIB,
+      minFreeBytes: minFree, maxArchiveBytes: maxArchive, declaredBytes: 2 * QA_GIB + 1
+    }), null);
+    assert.deepEqual(videoStorageBudget({
+      freeBytes: minFree + 1024, usageBytes: 0, minFreeBytes: minFree, maxArchiveBytes: maxArchive, declaredBytes: 1024
+    }), { freeSlack: 1024, archiveSlack: maxArchive, required: 1024 });
+    assert.equal(videoStorageBudget({
+      freeBytes: minFree + 1024, usageBytes: 0, minFreeBytes: minFree, maxArchiveBytes: maxArchive, declaredBytes: 1025
+    }), null);
+
+    const defaults = {
+      maxVideoBytes: 2 * QA_GIB, maxPlatformTrackBytes: 2 * QA_GIB, maxPlatformMergePeakBytes: 4 * QA_GIB,
+      byteLimit: 2 * QA_GIB, trackLimit: 2 * QA_GIB, peakLimit: 4 * QA_GIB
+    };
+    const usage = files => classifyPlatformWorkFiles(files);
+    assert.equal(platformUsageViolation(usage([
+      { relative: "media.f137.mp4", size: 2 * QA_GIB - 1024 },
+      { relative: "media.f140.m4a", size: 1024 }
+    ]), defaults), null);
+    assert.equal(platformUsageViolation(usage([
+      { relative: "media.f137.mp4", size: 2 * QA_GIB - 1023 },
+      { relative: "media.f140.m4a", size: 1024 }
+    ]), defaults), "too_large");
+    assert.equal(platformUsageViolation(usage([{ relative: "media.mp4", size: 2 * QA_GIB }]), defaults), null);
+    assert.equal(platformUsageViolation(usage([{ relative: "media.mp4", size: 2 * QA_GIB + 1 }]), defaults), "too_large");
+    assert.equal(platformUsageViolation(usage([
+      { relative: "media.f137.mp4", size: 2 * QA_GIB },
+      { relative: "media.temp.mp4", size: 2 * QA_GIB }
+    ]), defaults), null);
+    assert.equal(platformUsageViolation(usage([
+      { relative: "media.f137.mp4", size: 2 * QA_GIB },
+      { relative: "media.temp.mp4", size: 2 * QA_GIB + 1 }
+    ]), defaults), "too_large");
+    assert.deepEqual(usage([{ relative: "media.f137.mp4", size: 500 }, { relative: "media.temp.mp4", size: 700 }]),
+      { trackBytes: 500, outputBytes: 700, peakBytes: 1200 });
+    const tight = { ...defaults, byteLimit: 3 * QA_GIB, trackLimit: 2 * QA_GIB, peakLimit: 3 * QA_GIB };
+    assert.equal(platformUsageViolation({ trackBytes: 2 * QA_GIB, outputBytes: QA_GIB, peakBytes: 3 * QA_GIB }, tight), null);
+    assert.equal(platformUsageViolation({ trackBytes: 2 * QA_GIB, outputBytes: QA_GIB + 1, peakBytes: 3 * QA_GIB + 1 }, tight),
+      "storage_full");
+    assert.equal(platformUsageViolation({ trackBytes: 2 * QA_GIB + 1, outputBytes: 0, peakBytes: 2 * QA_GIB + 1 }, tight),
+      "too_large");
+    assert.equal(platformUsageViolation({ trackBytes: 1.5 * QA_GIB + 1, outputBytes: 0, peakBytes: 1.5 * QA_GIB + 1 }, {
+      ...defaults, trackLimit: 1.5 * QA_GIB, peakLimit: 4 * QA_GIB
+    }), "storage_full");
+  });
+
+  await t.test("measurePlatformWork 不计 cookies 目录，分轨/临时输出/最终输出分类与真实子进程峰值预算", async t => {
+    const measureDir = await tempDir(t, "shiji-platform-qa-measure-");
+    await mkdir(path.join(measureDir, "cookies"), { recursive: true });
+    await mkdir(path.join(measureDir, "nested"), { recursive: true });
+    await writeFile(path.join(measureDir, "cookies", "cookies.txt"), Buffer.alloc(123, 0x61));
+    await writeFile(path.join(measureDir, "media.f137.mp4"), Buffer.alloc(1000, 0x62));
+    await writeFile(path.join(measureDir, "nested", "fragment.part"), Buffer.alloc(500, 0x63));
+    await writeFile(path.join(measureDir, "media.temp.mp4"), Buffer.alloc(700, 0x64));
+    assert.deepEqual(await measurePlatformWork(measureDir), { trackBytes: 1500, outputBytes: 700, peakBytes: 2200 });
+
+    const fixtureBytes = fakeMp4("M", 2048).body;
+    const metadataText = qaProjectedMetadata(platformMeta([720], { formats: [
+      rawFormat("v720", 1280, 720, { filesize: 2000 }), audioFormat({ filesize: 500 })
+    ] }));
+    const runCase = async (name, jobOverrides, downloadHandler) => {
+      const staging = await platformStaging(t, "shiji-platform-qa-peak-" + name + "-");
+      const combined = qaControlledTool(fixtureBytes, { stdoutChunks: [Buffer.from(metadataText, "utf8")] }, { handler: downloadHandler });
+      const realAdapter = createPlatformAdapter({
+        ytdlpPath: "fake-yt-dlp", spawn: combined.spawn, monitorIntervalMs: 10
+      });
+      const result = await realAdapter.download(adapterJob(staging, {
+        byteLimit: 6000, trackLimit: 6000, peakLimit: 12000,
+        limits: {
+          maxVideoBytes: 8000, maxPlatformTrackBytes: 8000, maxPlatformMergePeakBytes: 16000,
+          maxVideoDurationMs: 3600000
+        },
+        ...jobOverrides
+      }));
+      return { result, staging, combined };
+    };
+
+    let peakObserved = false;
+    const mergeOk = await runCase("merge-ok", {}, async ({ args, child, close }) => {
+      const work = path.dirname(args[args.indexOf("-o") + 1]);
+      await writeFile(path.join(work, "media.f137.mp4"), fakeMp4("T", 4500).body);
+      await writeFile(path.join(work, "media.temp.mp4"), fakeMp4("U", 4500).body);
+      await sleep(80);
+      if (child.killed) return;
+      peakObserved = true;
+      await rm(path.join(work, "media.f137.mp4"), { force: true });
+      await rm(path.join(work, "media.temp.mp4"), { force: true });
+      await writeFile(path.join(work, "media.mp4"), fakeMp4("V", 4500).body);
+      close(0, null);
     });
-    const { archive, env } = await openTestArchive(t, { dir, platformAdapter: adapter });
+    assert.equal(mergeOk.result.status, "staged", JSON.stringify(mergeOk.result));
+    assert.equal(peakObserved, true);
+    assert.equal(mergeOk.combined.invocations[1].child.killed, false);
+    assert.deepEqual(await readdir(mergeOk.staging), ["platform.mp4"]);
+
+    const trackOver = await runCase("track-over", {}, async ({ args, child }) => {
+      const work = path.dirname(args[args.indexOf("-o") + 1]);
+      await writeFile(path.join(work, "media.f137.mp4"), fakeMp4("A", 3500).body);
+      await writeFile(path.join(work, "media.f140.m4a"), fakeMp4("B", 3500).body);
+      await qaWaitClose(child);
+    });
+    assert.deepEqual(trackOver.result, { status: "failed", reason: "storage_full", retryable: true });
+    assert.equal(trackOver.combined.invocations[1].child.killed, true);
+    assert.deepEqual(await readdir(trackOver.staging), []);
+
+    const peakOver = await runCase("peak-over", { peakLimit: 8000 }, async ({ args, child }) => {
+      const work = path.dirname(args[args.indexOf("-o") + 1]);
+      await writeFile(path.join(work, "media.f137.mp4"), fakeMp4("C", 4500).body);
+      await writeFile(path.join(work, "media.temp.mp4"), fakeMp4("D", 4500).body);
+      await qaWaitClose(child);
+    });
+    assert.deepEqual(peakOver.result, { status: "failed", reason: "storage_full", retryable: true });
+    assert.equal(peakOver.combined.invocations[1].child.killed, true);
+    assert.deepEqual(await readdir(peakOver.staging), []);
+
+    const hardTrackOver = await runCase("hard-track-over", {
+      limits: {
+        maxVideoBytes: 8000, maxPlatformTrackBytes: 4000, maxPlatformMergePeakBytes: 16000,
+        maxVideoDurationMs: 3600000
+      }
+    }, async ({ args, child }) => {
+      const work = path.dirname(args[args.indexOf("-o") + 1]);
+      await writeFile(path.join(work, "media.f137.mp4"), fakeMp4("E", 4500).body);
+      await qaWaitClose(child);
+    });
+    assert.deepEqual(hardTrackOver.result, { status: "failed", reason: "too_large", retryable: false });
+    assert.equal(hardTrackOver.combined.invocations[1].child.killed, true);
+    assert.deepEqual(await readdir(hardTrackOver.staging), []);
+
+    const finalOver = await runCase("final-over", {
+      byteLimit: 3000, limits: {
+        maxVideoBytes: 8000, maxPlatformTrackBytes: 8000, maxPlatformMergePeakBytes: 16000,
+        maxVideoDurationMs: 3600000
+      }
+    }, async ({ args, child }) => {
+      const work = path.dirname(args[args.indexOf("-o") + 1]);
+      await writeFile(path.join(work, "media.mp4"), fakeMp4("F", 3500).body);
+      await qaWaitClose(child);
+    });
+    assert.deepEqual(finalOver.result, { status: "failed", reason: "storage_full", retryable: true });
+    assert.equal(finalOver.combined.invocations[1].child.killed, true);
+    assert.deepEqual(await readdir(finalOver.staging), []);
+  });
+
+  await t.test("直链 2 GiB+1 拒绝、归档将磁盘余量映射为 byteLimit/trackLimit/peakLimit 并传硬上限；最终产物超限不发布", async t => {
+    const overTransport = transportRoutes({
+      "/over.mp4": () => ({
+        status: 200,
+        headers: { "content-type": "video/mp4", "content-length": String(2 * QA_GIB + 1) },
+        body: Buffer.from("x")
+      })
+    });
+    await assert.rejects(fetchArticlePage("https://video.qatopic.dev/over.mp4", {
+      lookup: overTransport.lookup, request: overTransport.request
+    }), error => error instanceof ArchiveFetchError && error.code === "too_large");
+
+    const video = synthVideo("B", { size: 2048 });
+    const dir = await tempDir(t, "shiji-platform-qa-budget-fields-");
+    const adapter = fakePlatformAdapter(async job => {
+      await writeFile(path.join(job.stagingDir, "platform.mp4"), video.body);
+      return { status: "staged", file: path.join(job.stagingDir, "platform.mp4"), metadata: { title: "预算字段", expectAudio: true } };
+    });
+    // Add trackLimit/peakLimit to the recorded fake adapter call like production adapter contract.
+    const calls = [];
+    const recordingAdapter = {
+      async download(job) {
+        calls.push({ byteLimit: job.byteLimit, trackLimit: job.trackLimit, peakLimit: job.peakLimit, limits: job.limits });
+        return adapter.download(job);
+      }
+    };
+    const opened = await openTestArchive(t, {
+      dir, platformAdapter: recordingAdapter,
+      limits: {
+        ...ARCHIVE_LIMITS,
+        maxVideoBytes: 8000,
+        maxPlatformTrackBytes: 8000,
+        maxPlatformMergePeakBytes: 16000,
+        maxArchiveDiskBytes: 100000000,
+        minFreeDiskBytes: 0
+      },
+      freeDiskBytes: async () => 12000
+    });
     try {
       const id = randomUUID();
-      assert.equal((await sendMessage(env, {
-        id,
-        text: "元数据超限 https://www.youtube.com/watch?v=metatoolarg 元数据异常 https://www.youtube.com/watch?v=badmeta0001"
+      assert.equal((await sendMessage(opened.env, {
+        id, text: "预算字段 https://www.youtube.com/watch?v=bbbbbbbbbbb"
       })).status, 201);
-      const failed = await waitActivity(env, id, links =>
-        links.length === 2 && links.every(link => link.status === "failed"), { timeout: 6000 });
-      assert.equal(failed.links[0].errorCode, "platform_metadata_too_large");
-      assert.equal(failed.links[0].reason, "平台返回的元数据超过大小上限，未保存服务器副本。");
-      assert.equal(failed.links[0].canRetry, true);
-      assert.equal(failed.links[1].errorCode, "platform_invalid_metadata");
-      assert.equal(failed.links[1].reason, "平台返回的信息无法识别，未保存服务器副本。");
-      assert.equal(failed.links[1].canRetry, true);
-      assert.equal("snapshotId" in failed.links[0], false);
-      assert.equal("snapshotId" in failed.links[1], false);
-      assert.deepEqual(await stageEntries(dir), []);
-      assert.equal((await snapshotEntries(dir)).length, 0);
+      const saved = await waitLink(opened.env, id, 0, link => link.status === "saved", { timeout: 8000 });
+      assert.equal(saved.links[0].kind, "video");
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].byteLimit, 8000);
+      assert.equal(calls[0].trackLimit, 8000);
+      assert.equal(calls[0].peakLimit, 12000);
+      assert.equal(calls[0].limits.maxVideoBytes, 8000);
+      assert.equal(calls[0].limits.maxPlatformTrackBytes, 8000);
+      assert.equal(calls[0].limits.maxPlatformMergePeakBytes, 16000);
     } finally {
-      await archive.close();
+      await opened.archive.close();
+    }
+
+    const overDir = await tempDir(t, "shiji-platform-qa-final-over-");
+    const big = synthVideo("O", { size: 9000 });
+    const overAdapter = fakePlatformAdapter(async job => {
+      await writeFile(path.join(job.stagingDir, "platform.mp4"), big.body);
+      return { status: "staged", file: path.join(job.stagingDir, "platform.mp4"), metadata: { title: "超限", expectAudio: true } };
+    });
+    const overArchive = await openTestArchive(t, {
+      dir: overDir, platformAdapter: overAdapter,
+      limits: { ...ARCHIVE_LIMITS, maxVideoBytes: 8000, maxPlatformTrackBytes: 8000, maxPlatformMergePeakBytes: 16000,
+        maxArchiveDiskBytes: 100000000, minFreeDiskBytes: 0 },
+      freeDiskBytes: async () => 12000
+    });
+    try {
+      const id = randomUUID();
+      assert.equal((await sendMessage(overArchive.env, {
+        id, text: "最终超限 https://www.youtube.com/watch?v=ccccccccccc"
+      })).status, 201);
+      const failed = await waitLink(overArchive.env, id, 0, link => link.status === "failed", { timeout: 8000 });
+      assert.equal(failed.links[0].errorCode, "too_large");
+      assert.equal(failed.links[0].canRetry, true);
+      assert.equal("snapshotId" in failed.links[0], false);
+      assert.deepEqual(await stageEntries(overDir), []);
+      assert.equal((await snapshotEntries(overDir)).length, 0);
+    } finally {
+      await overArchive.archive.close();
     }
   });
 });

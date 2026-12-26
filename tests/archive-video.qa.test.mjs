@@ -246,8 +246,8 @@ test("R79 视频默认上限、运行时清单、本地校验参数约束与 ISO
     requestTimeoutMs: 15000,
     jobTimeoutMs: 25000,
     maxHtmlBytes: 2 * 1024 * 1024,
-    maxImageBytes: 5 * 1024 * 1024,
-    maxTotalImageBytes: 20 * 1024 * 1024,
+    maxImageBytes: 20 * 1024 * 1024,
+    maxTotalImageBytes: 80 * 1024 * 1024,
     maxImages: 12,
     maxTextChars: 200000,
     maxBlocks: 5000
@@ -263,13 +263,13 @@ test("R79 视频默认上限、运行时清单、本地校验参数约束与 ISO
     maxConcurrentJobs: ARCHIVE_LIMITS.maxConcurrentJobs,
     maxConcurrentVideos: ARCHIVE_LIMITS.maxConcurrentVideos
   }, {
-    maxVideoBytes: 256 * 1024 * 1024,
+    maxVideoBytes: 2 * 1024 * 1024 * 1024,
     maxVideoDurationMs: 2 * 60 * 60 * 1000,
-    videoJobTimeoutMs: 10 * 60 * 1000,
-    videoProbeTimeoutMs: 15000,
-    videoValidationTimeoutMs: 180000,
-    maxArchiveDiskBytes: 4 * 1024 * 1024 * 1024,
-    minFreeDiskBytes: 64 * 1024 * 1024,
+    videoJobTimeoutMs: 60 * 60 * 1000,
+    videoProbeTimeoutMs: 30000,
+    videoValidationTimeoutMs: 20 * 60 * 1000,
+    maxArchiveDiskBytes: 32 * 1024 * 1024 * 1024,
+    minFreeDiskBytes: 2 * 1024 * 1024 * 1024,
     maxConcurrentJobs: 3,
     maxConcurrentVideos: 1
   });
@@ -2741,13 +2741,13 @@ test("R72/R83 PR20 双队列回归：三条/五条慢视频排队时文章保存
 });
 
 // ---------------------------------------------------------------------------
-// PR #20 复核修复 2 / R78、R80：未知/已知长度均按同一份磁盘预算写入，不侵占 64 MiB 预留
+// PR #20 复核修复 2 / R78、R80：未知/已知长度均按同一份磁盘预算写入，不侵占 2 GiB 预留
 // ---------------------------------------------------------------------------
-test("R78/R80 PR20 修复：64 MiB 预留 + 1024 B 可用空间下 16,671 B 视频带/不带 Content-Length 均在写前报 storage_full，清理暂存保留旧副本，恢复空间后精确预算重试成功", async t => {
+test("R78/R80 PR20 修复：2 GiB 预留 + 1024 B 可用空间下 16,671 B 视频带/不带 Content-Length 均在写前报 storage_full，清理暂存保留旧副本，恢复空间后精确预算重试成功", async t => {
   const MB = 1024 * 1024;
-  const MIN_FREE = 64 * MB;
+  const MIN_FREE = 2 * 1024 * MB;
   const SIZE = 16671;
-  assert.equal(ARCHIVE_LIMITS.minFreeDiskBytes, MIN_FREE, "默认预留空间应为 64 MiB");
+  assert.equal(ARCHIVE_LIMITS.minFreeDiskBytes, MIN_FREE, "默认预留空间应为 2 GiB");
   assert.equal(videoStorageBudget({
     freeBytes: MIN_FREE + 1024, usageBytes: 0, minFreeBytes: MIN_FREE,
     maxArchiveBytes: 4 * 1024 * MB, declaredBytes: SIZE
@@ -2789,7 +2789,7 @@ test("R78/R80 PR20 修复：64 MiB 预留 + 1024 B 可用空间下 16,671 B 视�
     dir, "archives", "snapshots", oldSnapshotId, oldVideo.sha256 + ".mp4"
   )), oldVideo.body);
 
-  // 模拟可用空间 = 64 MiB 预留 + 1024 B；同一份 16,671 B 视频按 512 B 分块，带与不带长度。
+  // 模拟可用空间 = 2 GiB 预留 + 1024 B；同一份 16,671 B 视频按 512 B 分块，带与不带长度。
   freeBytes = MIN_FREE + 1024;
   const declaredId = randomUUID();
   const declaredText = "带长度磁盘预算 https://media.qatopic.dev/declared.mp4";
