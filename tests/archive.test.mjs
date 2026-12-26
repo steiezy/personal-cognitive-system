@@ -4255,6 +4255,16 @@ test('YouTube 登录文件纯校验：Netscape 格式、域范围、大小与拒
   assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tBAD NAME\tvalue\n'), { ok: false, reason: 'format' });
   assert.deepEqual(validateYouTubeCookieText(`.youtube.com\tTRUE\t/\tTRUE\t0\tSID\t${'a'.repeat(4097)}\n`), { ok: false, reason: 'format' });
   assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0000ue\n'), { ok: false, reason: 'format' });
+  for (const controlSample of [
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0001ue\n',
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u001fue\n',
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u007fue\n',
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0085ue\n',
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSI\u0001D\tvalue\n',
+    '.youtube.com\tTRUE\t/\u0001\tTRUE\t0\tSID\tvalue\n'
+  ]) {
+    assert.deepEqual(validateYouTubeCookieText(controlSample), { ok: false, reason: 'format' }, JSON.stringify(controlSample));
+  }
   assert.deepEqual(validateYouTubeCookieText(`.youtube.com\tTRUE\t/\tTRUE\t0\tSID\t${'a'.repeat(YOUTUBE_COOKIES_MAX_BYTES)}\n`), { ok: false, reason: 'size' });
   assert.deepEqual(validateYouTubeCookieText('.google.com\tTRUE\t/\tTRUE\t0\tSID\tx\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\ty\n'), { ok: false, reason: 'domain' });
   assert.deepEqual(validateYouTubeCookieText('.com\tTRUE\t/\tTRUE\t0\tSID\tx\n'), { ok: false, reason: 'domain' });
@@ -4336,7 +4346,10 @@ test('YouTube 登录文件校验失败安全失败：路径、缺失、目录、
     { name: 'foreign', value: (await writeCookieSource(t, '.google.com\tTRUE\t/\tTRUE\t0\tSID\tx\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\ty\n')).file },
     { name: 'broad', value: (await writeCookieSource(t, '.com\tTRUE\t/\tTRUE\t0\tSID\tx\n')).file },
     { name: 'oversize', value: (await writeCookieSource(t, `.youtube.com\tTRUE\t/\tTRUE\t0\tSID\t${'a'.repeat(YOUTUBE_COOKIES_MAX_BYTES)}\n`)).file },
-    { name: 'nul', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0000ue\n')).file }
+    { name: 'nul', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0000ue\n')).file },
+    { name: 'control-value', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0001ue\n')).file },
+    { name: 'control-name', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\tTRUE\t0\tSI\u0001D\tvalue\n')).file },
+    { name: 'control-path', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\u0001\tTRUE\t0\tSID\tvalue\n')).file }
   ];
   const linkPath = path.join(await tempDir(t, 'shiji-cookie-link-'), 'link.txt');
   try {

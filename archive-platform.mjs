@@ -121,6 +121,14 @@ export function isYoutubeCookieDomain(rawDomain) {
   return domain === "youtube.com" || domain.endsWith(".youtube.com");
 }
 
+function hasControlCharacter(value) {
+  for (const character of value) {
+    const code = character.codePointAt(0);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
 // Validate a user-supplied Netscape cookie file without exposing its contents.
 // Only regular YouTube-domain cookie lines are accepted; any foreign, broad or
 // malformed line rejects the whole file.
@@ -138,6 +146,7 @@ export function validateYouTubeCookieText(textValue) {
     if (!line) return { ok: false, reason: "format" };
     const fields = line.split("\t");
     if (fields.length !== 7) return { ok: false, reason: "format" };
+    if (fields.some(hasControlCharacter)) return { ok: false, reason: "format" };
     const [domain, flag, cookiePath, secure, expiration, name, value] = fields;
     if (!isYoutubeCookieDomain(domain)) return { ok: false, reason: "domain" };
     if (!/^(?:TRUE|FALSE)$/iu.test(flag.trim())) return { ok: false, reason: "format" };
