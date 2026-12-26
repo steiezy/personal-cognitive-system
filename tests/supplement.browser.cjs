@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { mkdtemp, rm } = require("node:fs/promises");
+const { mkdtemp, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
@@ -118,18 +118,35 @@ test("R09 输入边界：草稿在超限/格式错误后保留，改正后可实
   assert.equal(await composer(page).inputValue(), original);
   assert.equal(await page.locator("#draft-images img").count(), 0);
 
-  // 超过 8 MiB 的单张图片
-  const big = Buffer.alloc(8 * 1024 * 1024 + 1, 0);
+  // 单张超过 20 MiB 与 20 MiB 含边界
+  const big = Buffer.alloc(20 * 1024 * 1024 + 1, 0);
   big.set(png.subarray(0, 32), 0);
   await attach(page, [file("太大.png", "image/png", big)]);
-  assert.match(await statusText(page), /8 MB/);
+  assert.match(await statusText(page), /20 MB/);
   assert.equal(await composer(page).inputValue(), original);
   assert.equal(await page.locator("#draft-images img").count(), 0);
+  const twentyMib = Buffer.alloc(20 * 1024 * 1024, 0);
+  twentyMib.set(png.subarray(0, 32), 0);
+  await attach(page, [file("刚好.png", "image/png", twentyMib)]);
+  await page.locator("#draft-images img").waitFor({ state: "visible", timeout: 10000 });
+  assert.equal(await page.locator("#draft-images img").count(), 1);
+  await page.locator("#draft-images button.remove-photo").click();
+  await page.waitForFunction(() => document.querySelectorAll("#draft-images img").length === 0);
 
-  // 超过 20 MiB 的组合
-  const sevenMib = Buffer.alloc(7 * 1024 * 1024, 0);
-  await attach(page, [file("a.png", "image/png", sevenMib), file("b.png", "image/png", sevenMib), file("c.png", "image/png", sevenMib)]);
-  assert.match(await statusText(page), /太大/);
+  // 超过 80 MiB 的组合（4 × 20 MiB + 1 B；用磁盘路径避免 Playwright 单次 50 MB 缓冲上限）
+  const limitDir = await mkdtemp(path.join(tmpdir(), "shiji-image-limits-"));
+  t.after(() => rm(limitDir, { recursive: true, force: true }));
+  const limitPaths = [];
+  for (const name of ["a.png", "b.png", "c.png", "d.png"]) {
+    const target = path.join(limitDir, name);
+    await writeFile(target, twentyMib);
+    limitPaths.push(target);
+  }
+  const tinyPath = path.join(limitDir, "e.png");
+  await writeFile(tinyPath, png.subarray(0, 1));
+  limitPaths.push(tinyPath);
+  await attach(page, limitPaths);
+  assert.match(await statusText(page), /80 MB/);
   assert.equal(await composer(page).inputValue(), original);
   assert.equal(await page.locator("#draft-images img").count(), 0);
 

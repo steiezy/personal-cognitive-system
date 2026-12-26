@@ -130,20 +130,25 @@ test('R09 服务端：空消息与超限、非法图片均被拒绝并给出明�
   assert.equal(seven.status, 413, JSON.stringify(seven.body));
   assert.match(seven.body.error, /6 张/);
 
-  // 单张超过 8 MiB
-  const big = Buffer.alloc(8 * 1024 * 1024 + 1, 0);
+  // 单张超过 20 MiB
+  const big = Buffer.alloc(20 * 1024 * 1024 + 1, 0);
   big.set(png.subarray(0, 32), 0);
   const single = await post(base, { id: id(), images: [['太大.png', big, 'image/png']], headers });
   assert.equal(single.status, 413, JSON.stringify(single.body));
-  assert.match(single.body.error, /8 MiB/);
+  assert.match(single.body.error, /20 MiB/);
 
-  // 组合超过 20 MiB
-  const sevenMib = Buffer.alloc(7 * 1024 * 1024, 0);
+  // 组合超过 80 MiB（4 × 20 MiB + 1 B）
+  const twentyMib = Buffer.alloc(20 * 1024 * 1024, 0);
+  twentyMib.set(png.subarray(0, 32), 0);
+  const oneByte = Buffer.from(png.subarray(0, 1));
   const combined = await post(base, {
-    id: id(), images: [['a.png', sevenMib, 'image/png'], ['b.png', sevenMib, 'image/png'], ['c.png', sevenMib, 'image/png']], headers
+    id: id(), images: [
+      ['a.png', twentyMib, 'image/png'], ['b.png', twentyMib, 'image/png'],
+      ['c.png', twentyMib, 'image/png'], ['d.png', twentyMib, 'image/png'], ['e.png', oneByte, 'image/png']
+    ], headers
   });
   assert.equal(combined.status, 413, JSON.stringify(combined.body));
-  assert.match(combined.body.error, /20 MiB/);
+  assert.match(combined.body.error, /80 MiB/);
 
   // 不支持的格式
   const unsupported = await post(base, { id: id(), images: [['note.txt', Buffer.from('hello'), 'text/plain']], headers });

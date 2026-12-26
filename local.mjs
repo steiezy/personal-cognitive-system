@@ -10,6 +10,8 @@ import worker from "./dist/server/index.js";
 import { migrations } from "./migrations.mjs";
 import { openVault } from "./vault.mjs";
 import { openArchive } from "./archive.mjs";
+import { createPlatformAdapter } from "./archive-platform-adapter.mjs";
+import { MAX_IMAGE_SIZE } from "./images.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const proxyHeader = "x-shiji-proxy-token";
@@ -121,12 +123,22 @@ async function openSqlite(data) {
       await mkdir(path.dirname(target), {recursive:true});
       const temp = target + "." + crypto.randomUUID() + ".tmp";
       try {
-        await writeFile(temp, Buffer.from(await new Response(body).arrayBuffer()), {flag:"wx"});
+        const data = body instanceof ArrayBuffer
+          ? Buffer.from(body)
+          : ArrayBuffer.isView(body)
+            ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+            : Buffer.from(await new Response(body).arrayBuffer());
+        await writeFile(temp, data, {flag:"wx"});
         await rename(temp, target);
       } finally { await rm(temp,{force:true}); }
     },
     async get(key) {
-      try { return {body:await readFile(path.join(data,"images",key))}; }
+      try {
+        const target = path.join(data,"images",key);
+        const info = await lstat(target);
+        if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_IMAGE_SIZE) return null;
+        return {body:await readFile(target)};
+      }
       catch (error) { if (error.code === "ENOENT") return null; throw error; }
     }
   };
@@ -137,10 +149,18 @@ const env = process.env.JOURNAL_VAULT === undefined
   : { JOURNAL: await openVault(process.env.JOURNAL_VAULT) };
 let archive = null;
 if (env.JOURNAL) {
+  const ffmpegPath = process.env.JOURNAL_FFMPEG || "ffmpeg";
   archive = await openArchive({
     vault: env.JOURNAL,
     vaultRoot: env.JOURNAL.rootPath(),
-    ffmpegPath: process.env.JOURNAL_FFMPEG || "ffmpeg"
+    ffmpegPath,
+    platformAdapter: createPlatformAdapter({
+      ytdlpPath: process.env.JOURNAL_YTDLP || "yt-dlp",
+      ffmpegPath,
+      jsRuntime: process.env.JOURNAL_JS_RUNTIME || "",
+      videoMihomo: process.env.JOURNAL_VIDEO_MIHOMO === "1",
+      youtubeCookies: process.env.JOURNAL_YOUTUBE_COOKIES || ""
+    })
   });
   env.ARCHIVE = archive.capability;
   if (archive.initError) {

@@ -15,19 +15,21 @@ export const ARCHIVE_LIMITS = Object.freeze({
   requestTimeoutMs: 15000,
   jobTimeoutMs: 25000,
   maxHtmlBytes: 2 * 1024 * 1024,
-  maxImageBytes: 5 * 1024 * 1024,
-  maxTotalImageBytes: 20 * 1024 * 1024,
+  maxImageBytes: 20 * 1024 * 1024,
+  maxTotalImageBytes: 80 * 1024 * 1024,
   maxImages: 12,
   maxTextChars: 200000,
   maxBlocks: 5000,
   minTextChars: 30,
-  maxVideoBytes: 256 * 1024 * 1024,
+  maxVideoBytes: 2 * 1024 * 1024 * 1024,
   maxVideoDurationMs: 2 * 60 * 60 * 1000,
-  videoJobTimeoutMs: 10 * 60 * 1000,
-  videoProbeTimeoutMs: 15000,
-  videoValidationTimeoutMs: 180000,
-  maxArchiveDiskBytes: 4 * 1024 * 1024 * 1024,
-  minFreeDiskBytes: 64 * 1024 * 1024,
+  videoJobTimeoutMs: 60 * 60 * 1000,
+  videoProbeTimeoutMs: 30 * 1000,
+  videoValidationTimeoutMs: 20 * 60 * 1000,
+  maxArchiveDiskBytes: 32 * 1024 * 1024 * 1024,
+  minFreeDiskBytes: 2 * 1024 * 1024 * 1024,
+  maxPlatformTrackBytes: 2 * 1024 * 1024 * 1024,
+  maxPlatformMergePeakBytes: 4 * 1024 * 1024 * 1024,
   maxConcurrentJobs: 3,
   maxConcurrentVideos: 1
 });
@@ -871,6 +873,21 @@ async function openFinalHop(urlString, options, { deadline, signal }) {
     }
     return { hop, finalUrl: syntax.url };
   }
+}
+
+// Follow each redirect of a platform short link with the same public-address,
+// credential and hop checks as article fetching, then stop after the final
+// response headers without reading a body.
+export async function resolveShortLinkUrl(urlString, options = {}) {
+  const limits = options.limits ?? ARCHIVE_LIMITS;
+  const timeoutMs = options.timeoutMs ?? limits.requestTimeoutMs;
+  const deadline = Date.now() + timeoutMs;
+  const { hop, finalUrl } = await openFinalHop(urlString, options, {
+    deadline, signal: options.signal
+  });
+  try { hop.destroy?.(); } catch {}
+  try { hop.response?.destroy?.(); } catch {}
+  return { finalUrl: finalUrl.href };
 }
 
 async function consumeHandle(handle, expectedType, options, limits, deadline, signal) {
