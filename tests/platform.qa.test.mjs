@@ -2700,3 +2700,92 @@ test("R81/R72/R78 补查回归经归档全链路（真实适配器 + 受控 yt-d
   }
 });
 
+test("R81 JS 运行时参数独立回归：默认不传、裸名称/显式前缀/绝对路径保留、非法值与相对路径忽略、环境变量默认与显式覆盖", async t => {
+  const tool = await writeFakeYtdlp(t);
+  const fixtureBytes = fakeMp4("J", 2048).body;
+  const fixturePath = path.join(tool.dir, "jsruntime-fixture.mp4");
+  await writeFile(fixturePath, fixtureBytes);
+  const previousEnv = process.env.JOURNAL_JS_RUNTIME;
+  t.after(() => {
+    if (previousEnv === undefined) delete process.env.JOURNAL_JS_RUNTIME;
+    else process.env.JOURNAL_JS_RUNTIME = previousEnv;
+  });
+  const runRuntime = async (jsRuntime, envValue) => {
+    const staging = await platformStaging(t, "shiji-platform-qa-jsruntime-");
+    await tool.configure({ metadata: [{ data: platformMeta([720]) }], download: { fixturePath } });
+    tool.spawned.length = 0;
+    if (envValue === undefined) delete process.env.JOURNAL_JS_RUNTIME;
+    else process.env.JOURNAL_JS_RUNTIME = envValue;
+    const adapter = createPlatformAdapter({
+      ytdlpPath: "fake-yt-dlp", spawn: tool.wrapper,
+      ...(jsRuntime !== undefined ? { jsRuntime } : {})
+    });
+    const result = await adapter.download(adapterJob(staging));
+    assert.equal(result.status, "staged", JSON.stringify(result));
+    return await tool.callLog();
+  };
+  const runtimeValues = calls => calls.map(call => {
+    const index = call.args.indexOf("--js-runtimes");
+    return index >= 0 ? call.args[index + 1] : null;
+  });
+  const assertValid = async (jsRuntime, expected, envValue) => {
+    const calls = await runRuntime(jsRuntime, envValue);
+    assert.deepEqual(calls.map(call => call.phase), ["meta", "download"], String(jsRuntime));
+    assert.deepEqual(runtimeValues(calls), [expected, expected], String(jsRuntime));
+    for (const call of calls) {
+      assert.equal(call.args.at(-1), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+      assert.ok(call.args.indexOf("--js-runtimes") < call.args.length - 1);
+    }
+  };
+  const assertIgnored = async (jsRuntime, label, envValue) => {
+    const calls = await runRuntime(jsRuntime, envValue);
+    assert.deepEqual(calls.map(call => call.phase), ["meta", "download"], label);
+    assert.deepEqual(runtimeValues(calls), [null, null], label);
+    for (const call of calls) {
+      assert.equal(call.args.some(arg => arg === "--js-runtimes"), false, label);
+      if (typeof jsRuntime === "string" && jsRuntime.trim()) {
+        assert.equal(call.args.some(arg => arg.includes(jsRuntime.trim())), false, label + " 原始值不得泄漏到参数");
+      }
+    }
+  };
+
+  const defaults = await runRuntime(undefined, undefined);
+  assert.deepEqual(runtimeValues(defaults), [null, null]);
+  for (const call of defaults) {
+    assert.equal(call.args.some(arg => arg === "--js-runtimes"), false);
+  }
+  await assertValid(undefined, "node:/opt/env-runtime/bin/node", "/opt/env-runtime/bin/node");
+  await assertValid("deno", "deno", "/opt/env-runtime/bin/node");
+  await assertValid(" node ", "node", "--config-locations=/tmp/ignored");
+  await assertValid(" /opt/trimmed/node ", "node:/opt/trimmed/node", undefined);
+  for (const bare of ["node", "deno", "bun", "quickjs"]) {
+    await assertValid(bare, bare, undefined);
+  }
+  for (const [value, expected] of [
+    ["node:/usr/local/bin/node", "node:/usr/local/bin/node"],
+    ["deno:/opt/deno/bin/deno", "deno:/opt/deno/bin/deno"],
+    ["bun:/opt/bun/bin/bun", "bun:/opt/bun/bin/bun"],
+    ["quickjs:/opt/qjs/bin/qjs", "quickjs:/opt/qjs/bin/qjs"],
+    ["node:C:\\Tools\\node.exe", "node:C:\\Tools\\node.exe"],
+    ["/usr/local/bin/node", "node:/usr/local/bin/node"],
+    ["/opt/node-24/bin/node", "node:/opt/node-24/bin/node"],
+    ["C:\\Tools\\node.exe", "node:C:\\Tools\\node.exe"],
+    ["C:/Tools/node.exe", "node:C:/Tools/node.exe"],
+    ["node:/", "node:/"]
+  ]) {
+    await assertValid(value, expected, undefined);
+  }
+  for (const invalid of [
+    "--config-locations=/tmp/x", "-e", "./node", "../bin/node", "node:./node", "node:../node",
+    "node:relative/node", "C:relative\\node.exe", "node:C:relative/node", "python3", "node:",
+    "node:/path with space", "/path with space", "node:/tmp/node --evil", "no de", "node\n--evil"
+  ]) {
+    await assertIgnored(invalid, JSON.stringify(invalid), undefined);
+  }
+  await assertIgnored(undefined, "invalid env ignored", "--config-locations=/tmp/x");
+  await assertIgnored("", "empty explicit", "/opt/env-runtime/bin/node");
+  const localSource = await readFile(path.join(projectRoot, "local.mjs"), "utf8");
+  assert.match(localSource, /jsRuntime:\s*process\.env\.JOURNAL_JS_RUNTIME\s*\|\|\s*""/u,
+    "local.mjs 必须将 JOURNAL_JS_RUNTIME 传给平台适配器");
+});
+
