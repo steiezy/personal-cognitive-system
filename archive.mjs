@@ -64,6 +64,7 @@ const REASONS = Object.freeze({
   platform_format_unavailable: "没有符合手机播放和原声音轨要求且可用的清晰度。",
   platform_audio_missing: "下载结果缺少原声音轨，未保存服务器副本。",
   platform_invalid_metadata: "平台返回的信息无法识别，未保存服务器副本。",
+  platform_metadata_too_large: "平台返回的元数据超过大小上限，未保存服务器副本。",
   platform_invalid_output: "平台下载结果无效，未保存服务器副本。",
   platform_unsupported_target: "链接未指向单个作品，未下载。",
   platform_failed: "平台视频下载失败，未保存服务器副本。",
