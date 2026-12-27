@@ -8,6 +8,12 @@
 
 **用户验收**　在一条消息里发一篇文章和一条有权下载的公开视频链接。关页后文章照常存好，视频按[最接近 720p 的规则](#平台视频怎么选清晰度-r81)自动选档。断开原站并重启拾记，从原消息打开服务器副本，能播放、拖动、听到原声，看到实际尺寸，原链接和附言不变。下载失败时说明原因，可单条重试，旧副本照常可用。
 
+### R81 真机反馈补充（#21 后续）
+
+以 `0d77874a846b17bc5cf108b6ea5130d7473d94f9` 为修复基线。用户听不懂按音质选出的配音。新归档的 YouTube 作品在符合格式和预算的候选中先选英语，再选中文，最后按平台默认标记和语言偏好回退。同档沿用画质规则。缺少语言信息时不猜测实际语种。抖音不参与这种排序。
+
+在服务器副本上用「字幕」切换关闭、中文、English，一次显示一轨。用平台提供的人工或自动字幕，随副本保存。验收覆盖重启后不回源、单轨缺失、字幕下载失败和历史无字幕副本。缺字幕仍可播放。抖音要求有效访问凭据时说明原因，保留原链接，不复用 YouTube 登录文件。
+
 ### 从平台链接到本地副本
 
 1. **识别单条作品。** 先走通 YouTube 普通作品，再接入抖音作品页和手机短链。解析标准 URL，精确核对主机和作品路径，短链逐跳校验。带列表参数时只处理指定作品。频道、主页和纯列表不批量下载。其他链接继续走原分类，包括无后缀直链和正文网页。
@@ -270,7 +276,7 @@ def may_state_user_view(target: Target, speech: Speech, blocked: set[Target]) ->
 
 第二包直链通过后，分别验证 YouTube 普通视频、抖音作品页和手机复制的抖音短链接。先用 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 处理两个平台。它的[支持列表](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)包含 Douyin，也说明站点可能随时变动。按[依赖说明](https://github.com/yt-dlp/yt-dlp#dependencies)核对完整 YouTube 支持所需的 EJS 和 JavaScript 运行时，以及音视频合并、探测所需的 FFmpeg 和 ffprobe。
 
-若公开抖音样例仍有缺口，用同一批样例评估 [TikTokDownloader](https://github.com/JoeanAmier/TikTokDownloader)。其文档涉及 Cookie 配置。首轮不读取个人浏览器凭据，不自动登录，不同时部署两套工具。以上为选型，尚无家服实测结果。
+若公开抖音样例仍有缺口，用同一批样例评估 [TikTokDownloader](https://github.com/JoeanAmier/TikTokDownloader)。其文档涉及 Cookie 配置。首轮不读取个人浏览器凭据，不自动登录，不同时部署两套工具。2026-12-27 隔离实测：官方 yt-dlp 2026.12.12 解析抖音作品页返回 403；TikTokDownloader 5.8 与 yt-dlp 2026.12.12 + PR #17826 补丁均能完成解析、成片下载与校验。选用 yt-dlp 补丁版，不同时部署两套工具；补丁见 [deploy/yt-dlp-pr17826.patch](../../deploy/yt-dlp-pr17826.patch)，家服工具路径与升级说明见[部署文档](../deployment.md#平台视频下载工具与可选出口)。
 
 - 平台适配阶段由 Node 提交单条 `VideoJob(jobId, url, quality, byteLimit, deadline)`。适配器在受限进程中调用固定版本的下载器，只传结构化参数。禁止把标题、网址或用户文字拼成 shell 命令。只取指定作品，避免附带播放列表。
 - 下载器负责列出格式、下载指定流、处理分片和合并音视频。拾记按下方规则选定格式，限制任务，校验并发布文件。返回 `Staged(fileId, metadata)` 或 `Failed(reason, retryable)`。暂存文件按任务隔离，工具成功退出后仍要核对格式、完整性和源音轨。

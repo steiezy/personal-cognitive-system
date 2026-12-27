@@ -2429,6 +2429,24 @@ function selectFromMetadata(metadata, options = {}) {
   });
 }
 
+test('YouTube 音轨按英语、中文、平台默认选择，抖音沿用音质排序', () => {
+  const [video, audio] = platformFormatsFor([720]);
+  const tracks = [
+    { ...audio, format_id: 'it', language: 'it', filesize: 900 },
+    { ...audio, format_id: 'de', language: 'de', filesize: 800, language_preference: 10 },
+    { ...audio, format_id: 'zh', language: 'zh-Hans', filesize: 700 },
+    { ...audio, format_id: 'en', language: 'en-US', filesize: 600 }
+  ];
+  for (const [count, expected] of [[4, 'en'], [3, 'zh'], [2, 'de']]) {
+    const formats = [video, ...tracks.slice(0, count)];
+    const result = selectFromMetadata({ formats }, { platform: 'youtube' });
+    assert.equal(result.audioFormatId, expected);
+    assert.equal(selectFromMetadata({ formats }, { platform: 'douyin' }).audioFormatId, 'it');
+  }
+  const muxed = { ...video, format_id: 'it720', acodec: 'mp4a.40.2', language: 'it' };
+  assert.equal(selectFromMetadata({ formats: [muxed, video, ...tracks] }, { platform: 'youtube' }).audioFormatId, 'en');
+});
+
 function createFakePlatformAdapter(handler) {
   const calls = [];
   return {
@@ -2486,7 +2504,7 @@ function projectPlatformMetadata(metadata) {
     const projected = {};
     for (const key of [
       'format_id', 'ext', 'vcodec', 'acodec', 'width', 'height', 'fps', 'tbr',
-      'filesize', 'filesize_approx', 'protocol', 'format_note', 'has_drm'
+      'filesize', 'filesize_approx', 'protocol', 'format_note', 'has_drm', 'language', 'language_preference'
     ]) {
       if (format && Object.hasOwn(format, key)) projected[key] = format[key];
     }
@@ -2862,6 +2880,45 @@ test('平台受限网络：代理拒绝回环私网与受限端口并钉住公�
 });
 
 test('平台适配器：固定参数与隔离环境、R81 精确格式下载、缺尺寸补查、工具缺失、取消与超时', async t => {
+  await t.test('同一代理下载中英文字幕，字幕缺失时保留视频', async t => {
+    for (const available of [true, false]) {
+      const staging = await makePlatformStaging(t, 'shiji-caption-');
+      const formats = platformFormatsFor([720]);
+      formats[1].language = 'en-US';
+      const metadata = projectPlatformMetadata(platformMetadataFor({ formats })).replace('\nFORMATS', '\tCAPS11\nFORMATS');
+      const vtt = 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n';
+      const tool = createFakePlatformTool({ metadata, download: async ({ invocation, template, close }) => {
+        if (invocation.args.includes('--write-subs')) {
+          if (!available) return close(1);
+          await writeFile(template.replace(/\.mp4$/, '.zh-Hans.vtt'), vtt + '你好\n');
+          await writeFile(template.replace(/\.mp4$/, '.en.vtt'), vtt + 'Hello\n');
+        } else {
+          await writeFile(template, fakeMp4Bytes('P', 4096));
+        }
+        close(0);
+      } });
+      const adapter = createPlatformAdapter({ spawn: tool.spawn });
+      const result = await adapter.download(platformAdapterJob(staging));
+      assert.equal(result.status, 'staged');
+      assert.equal(result.metadata.audioLanguage, 'en-US');
+      assert.deepEqual(result.metadata.subtitles, available
+        ? [{ lang: 'zh', vtt: vtt + '你好\n' }, { lang: 'en', vtt: vtt + 'Hello\n' }] : []);
+      const [first, , subs] = tool.invocations.map(call => call.args);
+      assert.equal(subs[subs.indexOf('--proxy') + 1], first[first.indexOf('--proxy') + 1]);
+      assert.ok(subs.includes('--write-auto-subs') && subs.includes('--skip-download'));
+      assert.deepEqual(await readdir(staging), ['platform.mp4']);
+    }
+  });
+  await t.test('抖音要求有效 Cookie 时给出专门原因且不传递凭据', async t => {
+    const staging = await makePlatformStaging(t, 'shiji-douyin-access-');
+    const tool = createFakePlatformTool({ metadata: { exitCode: 1, stderr: 'HTTP Error 403: Fresh cookies (not necessarily logged in) are needed' } });
+    const adapter = createPlatformAdapter({ spawn: tool.spawn, youtubeCookies: 'unused' });
+    const result = await adapter.download(platformAdapterJob(staging, {
+      platform: 'douyin', url: 'https://www.douyin.com/video/7300000000000000002'
+    }));
+    assert.equal(result.reason, 'douyin_login_required');
+    assert.equal(tool.invocations[0].args.includes('--cookies'), false);
+  });
   await t.test('固定参数、隔离环境、选档后按精确格式下载并只留暂存产物', async t => {
     const staging = await makePlatformStaging(t, 'shiji-platform-adapter-ok-');
     const stagingReal = await realpath(staging);
@@ -3717,8 +3774,12 @@ test('平台视频：空间不足、任务超时、关闭取消后重启恢复�
     assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
 
     const body = fakeMp4Bytes('E', 2048);
+    const subtitles = ['zh', 'en'].map(lang => ({
+      lang, vtt: 'WEBVTT\n\n00:00:00.000 --> 00:00:01.500\n' + lang + '\n'
+    }));
     const secondAdapter = createFakePlatformAdapter(async job =>
-      await stagePlatformBody(job, body, { title: '重启恢复', expectAudio: true }));
+      await stagePlatformBody(job, body, { title: '重启恢复', expectAudio: true, audioLanguage: 'en-US',
+        subtitles: [...subtitles, subtitles[0], { lang: 'de', vtt: 'invalid' }] }));
     const reopened = await openArchive({
       vault,
       vaultRoot: vault.rootPath(),
@@ -3756,6 +3817,9 @@ test('平台视频：空间不足、任务超时、关闭取消后重启恢复�
       assert.equal(activity.body.links[0].status, 'saved');
       await sleep(120);
       assert.equal(thirdAdapter.calls.length, 0);
+      const copy = await api(env3, '/api/archives/' + activity.body.links[0].snapshotId);
+      assert.equal(copy.body.video.audioLanguage, 'en-US');
+      assert.deepEqual(copy.body.video.subtitles, subtitles);
       const again = await api(env3, snapshotUrl);
       assert.deepEqual(again.body, body);
     } finally {
@@ -4416,6 +4480,41 @@ test('YouTube 专用登录文件：合成有效文件只读复制到私有临时
   assert.equal(douyinResult.status, 'staged', JSON.stringify(douyinResult));
   for (const call of douyinTool.invocations) assert.equal(call.args.includes('--cookies'), false);
   assert.deepEqual(await readdir(douyinStaging), ['platform.mp4']);
+});
+
+test('抖音专用会话：分平台选择、拒绝混域、临时文件清理和匿名回退边界', async t => {
+  const text = '# Netscape HTTP Cookie File\n.douyin.com\tTRUE\t/\tTRUE\t0\tSYNTH_DY\ttest-only\n';
+  const dy = await writeCookieSource(t, text);
+  const yt = await writeCookieSource(t, SYNTH_COOKIE_TEXT);
+  const both = await writeCookieSource(t, text + SYNTH_COOKIE_TEXT);
+  const staging = await makePlatformStaging(t, 'shiji-dy-session-');
+  const job = platformAdapterJob(staging, { platform: 'douyin', url: 'https://www.douyin.com/video/7300000000000000001' });
+  const tool = createFakePlatformTool({
+    metadata: platformMetadataFor(),
+    download: async ({ invocation, template, close }) => {
+      const args = invocation.args;
+      const file = args[args.indexOf('--cookies') + 1];
+      assert.notEqual(file, dy.file);
+      assert.equal(await readFile(file, 'utf8'), text);
+      await writeFile(template, fakeMp4Bytes('Y', 1024));
+      close(0);
+    }
+  });
+  for (const invalid of [yt.file, both.file, 'relative.txt']) {
+    const result = await createPlatformAdapter({ spawn: tool.spawn, douyinCookies: invalid }).download(job);
+    assert.equal(result.reason, 'douyin_cookies_invalid');
+    assert.equal(tool.invocations.length, 0);
+  }
+  const adapter = createPlatformAdapter({ spawn: tool.spawn, youtubeCookies: yt.file, douyinCookies: dy.file });
+  const result = await adapter.download(job);
+  assert.equal(result.status, 'staged');
+  assert.equal(tool.invocations.length, 2);
+  for (const {args} of tool.invocations) {
+    assert.ok(args.includes('--cookies'));
+    await assert.rejects(lstat(args[args.indexOf('--cookies') + 1]), { code: 'ENOENT' });
+  }
+  assert.equal(await readFile(dy.file, 'utf8'), text);
+  assert.deepEqual(await readdir(staging), ['platform.mp4']);
 });
 
 test('YouTube 登录文件校验失败安全失败：路径、缺失、目录、权限、大小、符号链接、格式与域范围', async t => {

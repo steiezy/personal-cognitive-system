@@ -5,7 +5,7 @@ import path from "node:path";
 import { createRestrictedProxy } from "./archive-network-proxy.mjs";
 import {
   mergePlatformCandidates, normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat,
-  validateYouTubeCookieText, PLATFORM_TARGET_SHORT_SIDE, YOUTUBE_COOKIES_MAX_BYTES
+  validatePlatformCookieText, PLATFORM_TARGET_SHORT_SIDE, PLATFORM_COOKIES_MAX_BYTES
 } from "./archive-platform.mjs";
 
 export const PLATFORM_ADAPTER_LIMITS = Object.freeze({
@@ -20,7 +20,11 @@ const METADATA_INFO_TAG = "INFO\t";
 const METADATA_FORMATS_TAG = "FORMATS\t";
 const METADATA_PLAYLIST_FIELDS = "_type,title,playlist_count";
 const METADATA_INFO_FIELDS = "_type,title,duration,is_live,live_status";
-const METADATA_FORMAT_FIELDS = "format_id,ext,vcodec,acodec,width,height,fps,tbr,filesize,filesize_approx,protocol,format_note,has_drm";
+const METADATA_FORMAT_FIELDS = "format_id,ext,vcodec,acodec,width,height,fps,tbr,filesize,filesize_approx,protocol,format_note,has_drm,language,language_preference";
+const SUBTITLE_CODES = {
+  zh: ["zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "zh-HK", "zh-orig"],
+  en: ["en", "en-US", "en-GB", "en-orig", "en-CA", "en-AU", "en-IN"]
+};
 
 // Parse the compact, labeled JSON lines printed by metadataArgs. Multiple
 // INFO/FORMATS blocks or an explicit playlist marker mean the URL resolved to
@@ -35,7 +39,10 @@ export function parsePlatformMetadataOutput(stdout) {
       if (info) return { ok: false, code: "unsupported_target" };
       let parsed;
       try {
-        parsed = JSON.parse(line.slice(METADATA_INFO_TAG.length));
+        const payload = line.slice(METADATA_INFO_TAG.length);
+        const flags = /\tCAPS([01]{2})$/u.exec(payload);
+        parsed = JSON.parse(flags ? payload.slice(0, flags.index) : payload);
+        if (flags && parsed && typeof parsed === "object") parsed.hasCaptions = flags[1] !== "00";
       } catch {
         return { ok: false, code: "invalid" };
       }
@@ -146,7 +153,8 @@ function metadataArgs(url, proxyUrl, jsRuntime, cookiesFile) {
     "--no-mtime",
     "--skip-download",
     "--print", "playlist:" + METADATA_PLAYLIST_TAG + `%(.{${METADATA_PLAYLIST_FIELDS}})j`,
-    "--print", "video:" + METADATA_INFO_TAG + `%(.{${METADATA_INFO_FIELDS}})j`,
+    "--print", "video:" + METADATA_INFO_TAG + `%(.{${METADATA_INFO_FIELDS}})j` +
+      "\tCAPS%(subtitles&1|0)s%(automatic_captions&1|0)s",
     "--print", "video:" + METADATA_FORMATS_TAG + `%(formats.:.{${METADATA_FORMAT_FIELDS}})j`,
     "--proxy", proxyUrl,
     "--socket-timeout", "15",
@@ -183,7 +191,7 @@ function downloadArgs({ url, proxyUrl, formatSelector, outputTemplate, byteLimit
   return args;
 }
 
-async function prepareYoutubeCookies(sourcePath, workDir) {
+async function preparePlatformCookies(sourcePath, workDir, platform) {
   if (typeof sourcePath !== "string" || !sourcePath || sourcePath.includes("\0") || !path.isAbsolute(sourcePath)) {
     return null;
   }
@@ -193,13 +201,13 @@ async function prepareYoutubeCookies(sourcePath, workDir) {
     if ((sourceInfo.mode & 0o077) !== 0) return null;
     if (typeof process.getuid === "function" && sourceInfo.uid !== process.getuid()) return null;
   }
-  if (sourceInfo.size < 1 || sourceInfo.size > YOUTUBE_COOKIES_MAX_BYTES) return null;
+  if (sourceInfo.size < 1 || sourceInfo.size > PLATFORM_COOKIES_MAX_BYTES) return null;
   let handle = null;
   let outHandle = null;
   try {
     handle = await open(sourcePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const info = await handle.stat();
-    if (!info.isFile() || info.size < 1 || info.size > YOUTUBE_COOKIES_MAX_BYTES) return null;
+    if (!info.isFile() || info.size < 1 || info.size > PLATFORM_COOKIES_MAX_BYTES) return null;
     if (process.platform !== "win32") {
       if ((info.mode & 0o077) !== 0) return null;
       if (typeof process.getuid === "function" && info.uid !== process.getuid()) return null;
@@ -210,7 +218,7 @@ async function prepareYoutubeCookies(sourcePath, workDir) {
       const { bytesRead } = await handle.read(buffer, offset, Math.min(buffer.length - offset, 16384), null);
       if (!bytesRead) break;
       offset += bytesRead;
-      if (offset > YOUTUBE_COOKIES_MAX_BYTES) return null;
+      if (offset > PLATFORM_COOKIES_MAX_BYTES) return null;
     }
     const data = buffer.subarray(0, offset);
     let cookieText;
@@ -219,7 +227,7 @@ async function prepareYoutubeCookies(sourcePath, workDir) {
     } catch {
       return null;
     }
-    if (!validateYouTubeCookieText(cookieText).ok) return null;
+    if (!validatePlatformCookieText(cookieText, platform).ok) return null;
     const cookieDir = path.join(workDir, "cookies");
     await mkdir(cookieDir, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") await chmod(cookieDir, 0o700).catch(() => {});
@@ -321,10 +329,13 @@ function classifyToolFailure(stderr, proxy, { platform = "", cookiesConfigured =
     return failed("platform_tool_unavailable", true);
   }
   if (cookiesConfigured && looksLikeCookieFileError(text)) {
-    return failed("youtube_cookies_invalid", false);
+    return failed(platform + "_cookies_invalid", false);
   }
   if (platform === "youtube" && looksLikeYoutubeLoginRequired(text)) {
     return failed("youtube_login_required", true);
+  }
+  if (platform === "douyin" && /fresh cookies?|login required|please log in|请登录/iu.test(text)) {
+    return failed("douyin_login_required", true);
   }
   if (/drm protected|has_drm/iu.test(text)) {
     return failed("platform_format_unavailable", false);
@@ -345,6 +356,7 @@ export function createPlatformAdapter({
   jsRuntime = process.env.JOURNAL_JS_RUNTIME || "",
   videoMihomo = process.env.JOURNAL_VIDEO_MIHOMO === "1",
   youtubeCookies = process.env.JOURNAL_YOUTUBE_COOKIES || "",
+  douyinCookies = process.env.JOURNAL_DOUYIN_COOKIES || "",
   spawn = nodeSpawn,
   lookup,
   connect,
@@ -529,6 +541,66 @@ export function createPlatformAdapter({
     });
   }
 
+  async function fetchYoutubeSubtitles({ url, proxy, env, workDir, cookiesFile, signal, timeoutMs, budget }) {
+    const directory = path.join(workDir, "subs");
+    await mkdir(directory, { mode: 0o700 });
+    const args = [
+      "--ignore-config", "--no-playlist", "--no-progress", "--no-cache-dir", "--no-mtime",
+      "--skip-download", "--write-subs", "--write-auto-subs", "--sub-format", "vtt", "--ignore-errors",
+      "--sub-langs", Object.values(SUBTITLE_CODES).flat().join(","),
+      "--proxy", proxy.url, "--socket-timeout", "10", "--retries", "1",
+      "-o", path.join(directory, "media.%(ext)s"),
+      ...(cookiesFile ? ["--cookies", cookiesFile] : []), ...jsRuntimeArgs(jsRuntime), url
+    ];
+    let monitor;
+    let outcome;
+    try {
+      outcome = await runChild(executable, args, {
+        env, cwd: workDir, signal, timeoutMs,
+        stdoutLimit: PLATFORM_ADAPTER_LIMITS.downloadOutputLimitBytes,
+        stderrLimit: PLATFORM_ADAPTER_LIMITS.stderrLimitBytes,
+        onControl: control => {
+          if (!control) return;
+          monitor = setInterval(async () => {
+            const usage = await measurePlatformWork(directory).catch(() => null);
+            if (!usage || usage.peakBytes > budget) control.kill("budget");
+          }, Math.max(10, monitorIntervalMs));
+        }
+      });
+    } finally {
+      clearInterval(monitor);
+    }
+    if (outcome.kind !== "exit" || await realpath(directory) !== directory) return [];
+    const tracks = [];
+    for (const [lang, codes] of Object.entries(SUBTITLE_CODES)) {
+      for (const code of codes) {
+        const file = path.join(directory, "media." + code + ".vtt");
+        const info = await lstat(file).catch(() => null);
+        if (!info?.isFile() || info.nlink !== 1 || info.size < 1 || info.size > 1024 * 1024) continue;
+        const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => null);
+        if (!handle) continue;
+        let vtt;
+        try {
+          const buffer = Buffer.alloc(info.size + 1);
+          const { bytesRead } = await handle.read(buffer);
+          if (bytesRead !== info.size) continue;
+          vtt = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytesRead));
+        } catch {
+          continue;
+        } finally {
+          await handle.close();
+        }
+        if (!vtt.startsWith("WEBVTT") || !vtt.includes("-->")) continue;
+        const bytes = Buffer.byteLength(JSON.stringify(vtt));
+        if (bytes > budget) continue;
+        budget -= bytes;
+        tracks.push({ lang, vtt });
+        break;
+      }
+    }
+    return tracks;
+  }
+
   async function runDownload(job) {
     const url = typeof job?.url === "string" ? job.url : "";
     const recognized = recognizePlatformLink(url);
@@ -586,9 +658,10 @@ export function createPlatformAdapter({
       await mkdir(path.join(workDir, "tmp"), { recursive: true, mode: 0o700 });
       const env = toolEnvironment(workDir, proxy.url);
       let cookiesFile = null;
-      if (recognized.platform === "youtube" && typeof youtubeCookies === "string" && youtubeCookies) {
-        cookiesFile = await prepareYoutubeCookies(youtubeCookies, workDir);
-        if (!cookiesFile) return failed("youtube_cookies_invalid", false);
+      const sourceFile = { youtube: youtubeCookies, douyin: douyinCookies }[recognized.platform];
+      if (sourceFile) {
+        cookiesFile = await preparePlatformCookies(sourceFile, workDir, recognized.platform);
+        if (!cookiesFile) return failed(recognized.platform + "_cookies_invalid", false);
         cookieDir = path.dirname(cookiesFile);
       }
       const failureContext = { platform: recognized.platform, cookiesConfigured: Boolean(cookiesFile) };
@@ -622,7 +695,7 @@ export function createPlatformAdapter({
             return { failure: failed("youtube_login_required", true) };
           }
           if (failureContext.cookiesConfigured && looksLikeCookieFileError(outcome.stderr)) {
-            return { failure: failed("youtube_cookies_invalid", false) };
+            return { failure: failed(recognized.platform + "_cookies_invalid", false) };
           }
           return { failure: failed("platform_invalid_metadata", false) };
         }
@@ -636,13 +709,14 @@ export function createPlatformAdapter({
         }
         const normalized = normalizePlatformCandidates(metadata);
         if (!normalized) return { failure: failed("platform_invalid_metadata", false) };
-        return { metadata: normalized };
+        return { metadata: normalized, hasCaptions: metadata.hasCaptions };
       };
 
       const first = await fetchMetadata();
       if (first.failure) return first.failure;
       let normalized = first.metadata;
       const selectFor = metadata => selectPlatformFormat({
+        platform: recognized.platform,
         formats: metadata.formats,
         durationMs: metadata.durationMs,
         maxDurationMs,
@@ -739,11 +813,19 @@ export function createPlatformAdapter({
       if (existing) return failed("platform_invalid_output", false);
       await rename(outputPath, target);
       try { await chmod(target, 0o600); } catch {}
+      const youtube = recognized.platform === "youtube";
+      const subtitleTimeout = Math.min(45000, remainingMs() - 5000);
+      const budget = Math.min(4 * 1024 * 1024, usageLimits.peakLimit - outputInfo.size);
+      const subtitles = youtube && first.hasCaptions && subtitleTimeout > 0 && budget > 0
+        ? await fetchYoutubeSubtitles({ url, proxy, env, workDir, cookiesFile, signal, timeoutMs: subtitleTimeout, budget }).catch(() => [])
+        : [];
+      if (signal?.aborted) return failed("aborted", true);
       return {
         status: "staged",
         file: target,
         metadata: {
           title: normalized.title,
+          ...(youtube ? { subtitles, audioLanguage: selection.audioLanguage } : {}),
           platform: recognized.platform,
           workId: recognized.workId,
           expectAudio: selection.hasAudio === true,

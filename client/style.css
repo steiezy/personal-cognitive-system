@@ -256,6 +256,13 @@ dialog::backdrop { background:#1c281e60 }
 .archive-video { display:block; width:100%; max-width:100%; max-height:70dvh; border-radius:.55rem; background:#000 }
 .archive-video-status { margin:.35rem 0 0; color:var(--muted); font-size:.86rem; line-height:1.55; overflow-wrap:anywhere }
 .archive-video-status:empty { display:none }
+.archive-video-subtitles { display:flex; align-items:center; gap:.5rem .65rem; flex-wrap:wrap; margin:.55rem 0 0 }
+.archive-video-subtitle-label { color:var(--muted); font-size:.88rem; font-weight:600 }
+.archive-video-subtitle-select { min-height:44px; min-width:7.5rem; max-width:100%; padding:.4rem 2rem .4rem .65rem; border:1px solid #b6c6b3; border-radius:.5rem; background:#fff; color:var(--ink); font:inherit; font-size:1rem; line-height:1.4 }
+.archive-video-subtitle-select:hover { border-color:#8fa58a }
+.archive-video-subtitle-select:focus-visible { outline:3px solid #86a67a; outline-offset:3px }
+.archive-video-subtitle-select option:disabled { color:var(--subtle); background:#f1f3eb }
+.archive-video-subtitle-unavailable { margin:.45rem 0 0; color:var(--muted); font-size:.86rem; line-height:1.55; overflow-wrap:anywhere }
 .archive-bookmark-title { font-size:.92rem; font-weight:600; color:var(--deep); overflow-wrap:anywhere }
 .archive-bookmark-desc { color:var(--muted); font-size:.84rem; line-height:1.55; overflow-wrap:anywhere }
 .archive-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.35rem .55rem }
@@ -284,6 +291,8 @@ dialog::backdrop { background:#1c281e60 }
 @media (max-width:700px){
   .message-archive { padding:.6rem .65rem }
   .archive-snapshot-title { font-size:1.2rem }
+  .archive-video-subtitles { justify-content:space-between }
+  .archive-video-subtitle-select { flex:1; min-width:0; max-width:15rem }
 }
 
 @media (prefers-reduced-motion:reduce){ * { scroll-behavior:auto!important } }

@@ -159,7 +159,8 @@ if (env.JOURNAL) {
       ffmpegPath,
       jsRuntime: process.env.JOURNAL_JS_RUNTIME || "",
       videoMihomo: process.env.JOURNAL_VIDEO_MIHOMO === "1",
-      youtubeCookies: process.env.JOURNAL_YOUTUBE_COOKIES || ""
+      youtubeCookies: process.env.JOURNAL_YOUTUBE_COOKIES || "",
+      douyinCookies: process.env.JOURNAL_DOUYIN_COOKIES || ""
     })
   });
   env.ARCHIVE = archive.capability;
