@@ -1,19 +1,37 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import net from 'node:net';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { handleApi } from '../api.mjs';
 import { extractArticle } from '../archive-extract.mjs';
-import { ARCHIVE_LIMITS, fetchArticlePage, fetchImageResource, fetchPublicResource } from '../archive-fetch.mjs';
+import {
+  ARCHIVE_LIMITS, ArchiveFetchError, fetchArticlePage, fetchImageResource, fetchPublicResource, resolveShortLinkUrl
+} from '../archive-fetch.mjs';
 import { extractMessageLinks } from '../archive-links.mjs';
+import {
+  MIHOMO_DNS_SERVERS, MIHOMO_UPSTREAM, createRestrictedProxy
+} from '../archive-network-proxy.mjs';
+import {
+  classifyPlatformWorkFiles, createPlatformAdapter, parsePlatformMetadataOutput,
+  PLATFORM_ADAPTER_LIMITS, platformUsageViolation
+} from '../archive-platform-adapter.mjs';
+import {
+  imageBatchError, MAX_IMAGE_REQUEST_OVERHEAD, MAX_IMAGE_SIZE, MAX_TOTAL_IMAGE_SIZE
+} from '../images.mjs';
+import {
+  isYoutubeCookieDomain, normalizePlatformCandidates, recognizePlatformLink, selectPlatformFormat,
+  validateYouTubeCookieText, YOUTUBE_COOKIES_MAX_BYTES
+} from '../archive-platform.mjs';
 import { displayUrl, isPublicAddress, validateUrlSyntax } from '../archive-policy.mjs';
 import { openArchive, videoStorageBudget } from '../archive.mjs';
 import { openArchiveStore } from '../archive-store.mjs';
@@ -2262,8 +2280,32 @@ test('归档调度：三条慢视频未返回响应头时另发的文章在视�
 });
 
 test('视频存储预算：未知长度流式写入不侵占磁盘预留空间并可重试', async t => {
-  const minFree = 64 * 1024 * 1024;
+  const GiB = 1024 * 1024 * 1024;
+  const minFree = ARCHIVE_LIMITS.minFreeDiskBytes;
   const maxArchive = 1024 * 1024 * 1024;
+  assert.equal(ARCHIVE_LIMITS.maxVideoBytes, 2 * GiB);
+  assert.equal(ARCHIVE_LIMITS.maxPlatformTrackBytes, 2 * GiB);
+  assert.equal(ARCHIVE_LIMITS.maxPlatformMergePeakBytes, 4 * GiB);
+  assert.equal(ARCHIVE_LIMITS.maxArchiveDiskBytes, 32 * GiB);
+  assert.equal(ARCHIVE_LIMITS.minFreeDiskBytes, 2 * GiB);
+  assert.equal(ARCHIVE_LIMITS.maxImageBytes, 20 * 1024 * 1024);
+  assert.equal(ARCHIVE_LIMITS.maxTotalImageBytes, 80 * 1024 * 1024);
+  assert.ok(videoStorageBudget({
+    freeBytes: minFree + 2 * GiB, usageBytes: 0,
+    minFreeBytes: minFree, maxArchiveBytes: ARCHIVE_LIMITS.maxArchiveDiskBytes, declaredBytes: 2 * GiB
+  }));
+  assert.equal(videoStorageBudget({
+    freeBytes: minFree + 2 * GiB, usageBytes: 0,
+    minFreeBytes: minFree, maxArchiveBytes: ARCHIVE_LIMITS.maxArchiveDiskBytes, declaredBytes: 2 * GiB + 1
+  }), null);
+  assert.ok(videoStorageBudget({
+    freeBytes: minFree + 2 * GiB, usageBytes: ARCHIVE_LIMITS.maxArchiveDiskBytes - 2 * GiB,
+    minFreeBytes: minFree, maxArchiveBytes: ARCHIVE_LIMITS.maxArchiveDiskBytes, declaredBytes: 2 * GiB
+  }));
+  assert.equal(videoStorageBudget({
+    freeBytes: minFree + 2 * GiB, usageBytes: ARCHIVE_LIMITS.maxArchiveDiskBytes - 2 * GiB,
+    minFreeBytes: minFree, maxArchiveBytes: ARCHIVE_LIMITS.maxArchiveDiskBytes, declaredBytes: 2 * GiB + 1
+  }), null);
   assert.deepEqual(
     videoStorageBudget({ freeBytes: minFree + 1024, usageBytes: 0, minFreeBytes: minFree, maxArchiveBytes: maxArchive, declaredBytes: 0 }),
     { freeSlack: 1024, archiveSlack: maxArchive, required: 0 }
@@ -2317,7 +2359,7 @@ test('视频存储预算：未知长度流式写入不侵占磁盘预留空间�
       assert.equal(failed.links[0].canRetry, true);
       assert.deepEqual(await readdir(path.join(dir, 'archives', 'staging')), []);
       assert.deepEqual(await readdir(path.join(dir, 'archives', 'snapshots')), []);
-      free = 512 * 1024 * 1024;
+      free = minFree + 512 * 1024 * 1024;
       const retried = await api(env, `/api/messages/${id}/archive/retry`, {
         method: 'POST', json: { revision: failed.revision, linkIndex: 0 }
       });
@@ -2331,4 +2373,2629 @@ test('视频存储预算：未知长度流式写入不侵占磁盘预留空间�
       await archive.close();
     }
   }
+});
+
+function platformFormatInfo(id, width, height, overrides = {}) {
+  return {
+    format_id: id,
+    ext: 'mp4',
+    vcodec: 'avc1.64001F',
+    acodec: 'none',
+    width,
+    height,
+    fps: 30,
+    tbr: 100,
+    filesize: 4096,
+    protocol: 'https',
+    ...overrides
+  };
+}
+
+function platformFormatsFor(shortSides, { vertical = false, muxed = false } = {}) {
+  const formats = shortSides.map(side => {
+    const [width, height] = vertical ? [side, Math.round(side * 16 / 9)] : [Math.round(side * 16 / 9), side];
+    return platformFormatInfo('v' + side, width, height, {
+      acodec: muxed ? 'mp4a.40.2' : 'none',
+      tbr: side,
+      filesize: 4096 + side
+    });
+  });
+  if (!muxed) {
+    formats.push({ format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, filesize: 512, protocol: 'https' });
+  }
+  formats.push({ format_id: 'sb0', ext: 'mhtml', vcodec: 'none', acodec: 'none', format_note: 'storyboard', protocol: 'mhtml' });
+  return formats;
+}
+
+function platformMetadataFor(overrides = {}) {
+  return {
+    id: 'dQw4w9WgXcQ',
+    title: '合成平台作品',
+    duration: 12.5,
+    is_live: false,
+    formats: platformFormatsFor([360, 720, 1080]),
+    ...overrides
+  };
+}
+
+function selectFromMetadata(metadata, options = {}) {
+  const normalized = normalizePlatformCandidates(metadata);
+  return selectPlatformFormat({
+    formats: normalized.formats,
+    durationMs: normalized.durationMs,
+    maxDurationMs: 3600000,
+    byteLimit: 8 * 1024 * 1024,
+    ...options
+  });
+}
+
+function createFakePlatformAdapter(handler) {
+  const calls = [];
+  return {
+    calls,
+    async download(job) {
+      calls.push({
+        jobId: job.jobId,
+        attempt: job.attempt,
+        url: job.url,
+        originalUrl: job.originalUrl,
+        platform: job.platform,
+        workId: job.workId,
+        quality: job.quality,
+        byteLimit: job.byteLimit,
+        trackLimit: job.trackLimit,
+        peakLimit: job.peakLimit,
+        limits: job.limits,
+        deadline: job.deadline,
+        stagingDir: job.stagingDir,
+        signal: job.signal
+      });
+      return await handler(job, calls.length);
+    }
+  };
+}
+
+async function stagePlatformBody(job, body, metadata = {}) {
+  const target = path.join(job.stagingDir, 'platform.mp4');
+  await writeFile(target, body);
+  return {
+    status: 'staged',
+    file: target,
+    metadata: {
+      title: metadata.title ?? '合成平台视频',
+      expectAudio: metadata.expectAudio ?? true,
+      ...metadata
+    }
+  };
+}
+
+function projectPlatformMetadata(metadata) {
+  if (metadata && typeof metadata === 'object' &&
+      (metadata._type === 'playlist' || Array.isArray(metadata.entries))) {
+    return 'PLAYLIST\t' + JSON.stringify({
+      _type: 'playlist', title: metadata.title ?? '',
+      playlist_count: Array.isArray(metadata.entries) ? metadata.entries.length : 0
+    }) + '\n';
+  }
+  const info = {};
+  for (const key of ['_type', 'title', 'duration', 'is_live', 'live_status']) {
+    if (metadata?.[key] !== undefined) info[key] = metadata[key];
+  }
+  if (!('_type' in info)) info._type = 'video';
+  const formats = Array.isArray(metadata?.formats) ? metadata.formats.map(format => {
+    const projected = {};
+    for (const key of [
+      'format_id', 'ext', 'vcodec', 'acodec', 'width', 'height', 'fps', 'tbr',
+      'filesize', 'filesize_approx', 'protocol', 'format_note', 'has_drm'
+    ]) {
+      if (format && Object.hasOwn(format, key)) projected[key] = format[key];
+    }
+    return projected;
+  }) : [];
+  return 'INFO\t' + JSON.stringify(info) + '\nFORMATS\t' + JSON.stringify(formats) + '\n';
+}
+
+function createFakePlatformTool({ metadata = null, metadataSequence = null, download = null } = {}) {
+  const invocations = [];
+  let metadataCalls = 0;
+  const spawnFake = (command, args, options) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.pid = 9000 + invocations.length;
+    child.killed = false;
+    let closed = false;
+    const close = (code = 0, signal = null) => {
+      if (closed) return;
+      closed = true;
+      child.emit('close', code, signal);
+    };
+    child.kill = () => {
+      child.killed = true;
+      setImmediate(() => close(null, 'SIGKILL'));
+    };
+    const invocation = { command, args: [...args], options, child };
+    invocations.push(invocation);
+    setImmediate(async () => {
+      try {
+        if (args.includes('--print') || args.includes('--dump-single-json')) {
+          const index = metadataCalls++;
+          const raw = metadataSequence
+            ? metadataSequence[Math.min(index, metadataSequence.length - 1)]
+            : metadata;
+          const spec = typeof raw === 'function' ? await raw({ invocation, index }) : raw;
+          if (spec?.hang) return;
+          if (spec?.exitCode !== undefined && spec.exitCode !== 0) {
+            if (spec.stderr) child.stderr.emit('data', Buffer.from(spec.stderr));
+            close(spec.exitCode, null);
+            return;
+          }
+          if (spec?.chunks) {
+            for (const chunk of spec.chunks) {
+              if (spec.stopWhenKilled && child.killed) break;
+              child.stdout.emit('data', Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+            }
+            if (spec.stopWhenKilled && child.killed) return;
+            close(0, null);
+            return;
+          }
+          const text = typeof spec === 'string'
+            ? spec
+            : args.includes('--print') ? projectPlatformMetadata(spec) : JSON.stringify(spec);
+          if (text) child.stdout.emit('data', Buffer.from(text));
+          close(0, null);
+          return;
+        }
+        const outputIndex = args.indexOf('-o');
+        const template = outputIndex >= 0 ? args[outputIndex + 1] : null;
+        if (download) {
+          await download({
+            invocation,
+            template: template ? template.replace('%(ext)s', 'mp4') : null,
+            child,
+            close
+          });
+          return;
+        }
+        close(1, null);
+      } catch (error) {
+        child.stderr.emit('data', Buffer.from(String(error?.message ?? error)));
+        close(1, null);
+      }
+    });
+    return child;
+  };
+  return { spawn: spawnFake, invocations };
+}
+
+function platformAdapterJob(stagingDir, overrides = {}) {
+  return {
+    jobId: crypto.randomUUID(),
+    attempt: 1,
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    originalUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123',
+    platform: 'youtube',
+    workId: 'dQw4w9WgXcQ',
+    quality: { targetShortSide: 720 },
+    byteLimit: 8 * 1024 * 1024,
+    limits: { maxVideoBytes: 8 * 1024 * 1024, maxVideoDurationMs: 3600000 },
+    deadline: Date.now() + 30000,
+    signal: new AbortController().signal,
+    stagingDir,
+    ...overrides
+  };
+}
+
+async function makePlatformStaging(t, prefix) {
+  const dir = await tempDir(t, prefix);
+  const staging = path.join(dir, 'staging');
+  await mkdir(staging);
+  return staging;
+}
+
+test('平台识别与 R81 选档：单作品主机路径、六组清晰度、竖屏、缺尺寸、分离音轨与无可用格式', () => {
+  assert.deepEqual(recognizePlatformLink('https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123&index=4'), {
+    platform: 'youtube', kind: 'work', workId: 'dQw4w9WgXcQ',
+    canonicalUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+  });
+  assert.deepEqual(recognizePlatformLink('https://youtu.be/dQw4w9WgXcQ?si=track'), {
+    platform: 'youtube', kind: 'work', workId: 'dQw4w9WgXcQ',
+    canonicalUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+  });
+  assert.equal(recognizePlatformLink('https://m.youtube.com/shorts/dQw4w9WgXcQ')?.workId, 'dQw4w9WgXcQ');
+  assert.equal(recognizePlatformLink('https://www.youtube.com/live/dQw4w9WgXcQ')?.canonicalUrl,
+    'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  assert.deepEqual(recognizePlatformLink('https://www.douyin.com/video/7300000000000000000?previous_page=app'), {
+    platform: 'douyin', kind: 'work', workId: '7300000000000000000',
+    canonicalUrl: 'https://www.douyin.com/video/7300000000000000000'
+  });
+  assert.equal(recognizePlatformLink('https://www.iesdouyin.com/share/video/7300000000000000000/?region=CN')?.canonicalUrl,
+    'https://www.douyin.com/video/7300000000000000000');
+  assert.deepEqual(recognizePlatformLink('https://v.douyin.com/iRNBho6/?share=1'), {
+    platform: 'douyin', kind: 'short', shortCode: 'iRNBho6',
+    canonicalUrl: 'https://v.douyin.com/iRNBho6/'
+  });
+  for (const rejected of [
+    'https://www.youtube.com/playlist?list=PL123',
+    'https://www.youtube.com/watch?list=PL123',
+    'https://www.youtube.com/watch?v=short',
+    'https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=aaaaaaaaaaa',
+    'https://www.youtube.com/@somechannel',
+    'https://www.youtube.com/channel/UC123',
+    'https://www.youtube.com/results?search_query=test',
+    'https://user:pass@www.youtube.com/watch?v=dQw4w9WgXcQ',
+    'https://www.youtube.com:8443/watch?v=dQw4w9WgXcQ',
+    'https://www.youtube.com.evil.test/watch?v=dQw4w9WgXcQ',
+    'https://www.douyin.com/',
+    'https://www.douyin.com/user/abc',
+    'https://www.douyin.com/note/7300000000000000000',
+    'https://v.douyin.com.evil.test/iRNBho6',
+    'https://v.douyin.com/a/extra'
+  ]) {
+    assert.equal(recognizePlatformLink(rejected), null, rejected);
+  }
+
+  const signed = platformFormatsFor([720]).map(format => ({
+    ...format, url: 'https://signed.qatopic.dev/media?token=secret'
+  }));
+  const normalized = normalizePlatformCandidates(platformMetadataFor({ formats: signed }));
+  assert.equal(normalized.title, '合成平台作品');
+  assert.equal(normalized.durationMs, 12500);
+  assert.equal(JSON.stringify(normalized).includes('secret'), false);
+  assert.equal(Object.hasOwn(normalized.formats[0], 'url'), false);
+  assert.equal(normalized.formats.find(format => format.formatId === 'sb0').isImage, true);
+
+  for (const [sides, expected] of [
+    [[360, 720, 1080], 720],
+    [[480, 1080], 480],
+    [[360, 1440], 360],
+    [[1440, 2160], 1440],
+    [[360, 1080], 1080],
+    [[2160], 2160]
+  ]) {
+    const selected = selectFromMetadata(platformMetadataFor({ formats: platformFormatsFor(sides) }));
+    assert.equal(selected.ok, true, JSON.stringify({ sides, selected }));
+    assert.equal(selected.shortSide, expected);
+    assert.equal(selected.videoFormatId, 'v' + expected);
+    assert.equal(selected.audioFormatId, 'a140');
+    assert.equal(selected.formatSelector, 'v' + expected + '+a140');
+    assert.equal(selected.requiresMerge, true);
+    assert.equal(selected.hasAudio, true);
+  }
+
+  const vertical = selectFromMetadata(platformMetadataFor({ formats: platformFormatsFor([720], { vertical: true }) }));
+  assert.equal(vertical.ok, true);
+  assert.equal(vertical.shortSide, 720);
+  assert.equal(vertical.width, 720);
+  assert.equal(vertical.height, 1280);
+  assert.equal(vertical.formatSelector, 'v720+a140');
+
+  const muxed = selectFromMetadata(platformMetadataFor({ formats: platformFormatsFor([2160], { muxed: true }) }));
+  assert.equal(muxed.ok, true);
+  assert.equal(muxed.shortSide, 2160);
+  assert.equal(muxed.audioFormatId, null);
+  assert.equal(muxed.requiresMerge, false);
+  assert.equal(muxed.hasAudio, true);
+
+  const silentFormats = platformFormatsFor([720]).filter(format => format.format_id !== 'a140');
+  const silent = selectFromMetadata(platformMetadataFor({ formats: silentFormats }));
+  assert.equal(silent.ok, true);
+  assert.equal(silent.hasAudio, false);
+  assert.equal(silent.requiresMerge, false);
+
+  const missingSizes = platformMetadataFor({
+    formats: [
+      { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 5000 },
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+    ]
+  });
+  assert.deepEqual(selectFromMetadata(missingSizes), { ok: false, code: 'size_unknown' });
+  const mixedUnknown = platformMetadataFor({
+    formats: [
+      platformFormatInfo('v720', 1280, 720, { filesize: 5000 }),
+      { format_id: 'v1080', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 9000 },
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+    ]
+  });
+  const mixedSelected = selectFromMetadata(mixedUnknown);
+  assert.equal(mixedSelected.ok, true);
+  assert.equal(mixedSelected.videoFormatId, 'v720');
+  assert.equal(mixedSelected.needsSizeRecheck, true);
+  const inapplicableUnknown = selectFromMetadata(platformMetadataFor({
+    formats: [
+      platformFormatInfo('v360', 640, 360, { filesize: 5000 }),
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 },
+      { format_id: 'vp9unknown', ext: 'mp4', vcodec: 'vp9', acodec: 'none', filesize: 6000 },
+      { format_id: 'coverunknown', ext: 'jpg', vcodec: 'mjpeg', acodec: 'none', filesize: 10 },
+      { format_id: 'drmunknown', ext: 'mp4', vcodec: 'avc1', acodec: 'none', has_drm: true, filesize: 7000 }
+    ]
+  }));
+  assert.equal(inapplicableUnknown.ok, true);
+  assert.equal(inapplicableUnknown.videoFormatId, 'v360');
+  assert.equal(inapplicableUnknown.needsSizeRecheck, false);
+  const mixedKnown360 = selectFromMetadata(platformMetadataFor({
+    formats: [
+      platformFormatInfo('v360', 640, 360, { filesize: 5000 }),
+      { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 7000 },
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+    ]
+  }));
+  assert.equal(mixedKnown360.ok, true);
+  assert.equal(mixedKnown360.videoFormatId, 'v360');
+  assert.equal(mixedKnown360.needsSizeRecheck, true);
+  const overLimitMixed = selectFromMetadata(platformMetadataFor({
+    formats: [
+      platformFormatInfo('v360', 640, 360, { filesize: 9000 }),
+      { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 1000 },
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+    ]
+  }), { byteLimit: 5000 });
+  assert.equal(overLimitMixed.code, 'too_large');
+
+  assert.equal(selectFromMetadata({
+    formats: [
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 100 },
+      { format_id: 'cover', ext: 'jpg', vcodec: 'mjpeg', acodec: 'none', width: 1280, height: 720, filesize: 10 }
+    ]
+  }).code, 'no_video_format');
+  assert.equal(selectFromMetadata({
+    formats: [
+      platformFormatInfo('v720', 1280, 720, { vcodec: 'vp9' }),
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 100 }
+    ]
+  }).code, 'no_video_format');
+  assert.equal(selectFromMetadata({
+    formats: [
+      platformFormatInfo('v720', 1280, 720),
+      { format_id: 'a251', ext: 'm4a', vcodec: 'none', acodec: 'opus', filesize: 100 }
+    ]
+  }).code, 'audio_unavailable');
+  assert.equal(selectFromMetadata({
+    formats: [platformFormatInfo('v720', 1280, 720, { acodec: 'mp4a.40.2', has_drm: true })]
+  }).code, 'no_video_format');
+  assert.equal(selectFromMetadata(platformMetadataFor(), { maxDurationMs: 10000 }).code, 'video_too_long');
+  assert.equal(selectFromMetadata(platformMetadataFor({ formats: platformFormatsFor([720]) }), { byteLimit: 100 }).code, 'too_large');
+});
+
+test('平台受限网络：代理拒绝回环私网与受限端口并钉住公网地址；短链逐跳校验解析', async t => {
+  const calls = [];
+  const lookups = {
+    'allowed.qatopic.dev': [{ address: '93.184.216.34', family: 4 }],
+    'private.qatopic.dev': [{ address: '10.0.0.5', family: 4 }]
+  };
+  const proxy = await createRestrictedProxy({
+    lookup: async host => {
+      if (host === 'dnsfail.qatopic.dev') throw new Error('dns down');
+      return lookups[host] ?? [{ address: '93.184.216.34', family: 4 }];
+    },
+    connect: options => {
+      calls.push(options);
+      const socket = new PassThrough();
+      setImmediate(() => socket.emit('connect'));
+      return socket;
+    }
+  });
+  const proxyPort = Number(new URL(proxy.url).port);
+  const connectRequest = authority => new Promise(resolve => {
+    const socket = net.connect(proxyPort, '127.0.0.1', () => {
+      socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+    });
+    let text = '';
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(text.split('\r\n')[0] || '');
+    };
+    socket.on('data', chunk => {
+      text += chunk.toString('utf8');
+      if (text.includes('\r\n\r\n')) finish();
+    });
+    socket.on('error', finish);
+    socket.on('close', finish);
+    setTimeout(finish, 1500).unref?.();
+  });
+  t.after(() => proxy.close());
+  assert.equal(await connectRequest('127.0.0.1:443'), 'HTTP/1.1 403 Forbidden');
+  assert.equal(await connectRequest('localhost:443'), 'HTTP/1.1 403 Forbidden');
+  assert.equal(await connectRequest('[::1]:443'), 'HTTP/1.1 403 Forbidden');
+  assert.equal(await connectRequest('private.qatopic.dev:443'), 'HTTP/1.1 403 Forbidden');
+  assert.equal(await connectRequest('allowed.qatopic.dev:8443'), 'HTTP/1.1 403 Forbidden');
+  assert.equal(await connectRequest('user@allowed.qatopic.dev:443'), 'HTTP/1.1 403 Forbidden');
+  assert.equal(await connectRequest('dnsfail.qatopic.dev:443'), 'HTTP/1.1 403 Forbidden');
+  assert.equal(await connectRequest('allowed.qatopic.dev:443'), 'HTTP/1.1 200 Connection Established');
+  assert.equal(await connectRequest('example.com:443'), 'HTTP/1.1 403 Forbidden');
+  assert.deepEqual(calls, [{ host: '93.184.216.34', port: 443, family: 4 }]);
+  const denials = proxy.denials();
+  assert.ok(denials.includes('blocked_address'));
+  assert.ok(denials.includes('blocked_hostname'));
+  assert.ok(denials.includes('credentials_url'));
+  assert.ok(denials.includes('dns_failed'));
+  const plainStatus = await new Promise((resolve, reject) => {
+    const request = http.request({
+      host: '127.0.0.1', port: proxyPort, method: 'GET', path: 'http://private.qatopic.dev/x',
+      headers: { host: 'private.qatopic.dev' }
+    }, response => {
+      response.resume();
+      response.on('end', () => resolve(response.statusCode));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  assert.equal(plainStatus, 403);
+
+  const redirectTransport = createMockTransport(options => {
+    const url = new URL(options.path, 'https://' + options.hostname);
+    if (url.hostname === 'v.douyin.com' && url.pathname === '/okCode/') {
+      return { status: 302, headers: { location: 'https://www.douyin.com/video/7300000000000000002' } };
+    }
+    if (url.hostname === 'www.douyin.com' && url.pathname === '/video/7300000000000000002') {
+      return { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from('<html></html>') };
+    }
+    if (url.hostname === 'v.douyin.com' && url.pathname === '/private/') {
+      return { status: 302, headers: { location: 'http://127.0.0.1/secret' } };
+    }
+    if (url.hostname === 'v.douyin.com' && url.pathname === '/loop/') {
+      return { status: 302, headers: { location: 'https://v.douyin.com/loop/' } };
+    }
+    if (url.hostname === 'v.douyin.com' && url.pathname === '/creds/') {
+      return { status: 302, headers: { location: 'https://user:pass@www.douyin.com/video/1' } };
+    }
+    return { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  const resolveOptions = {
+    lookup: redirectTransport.lookup,
+    request: redirectTransport.request,
+    limits: ARCHIVE_LIMITS,
+    timeoutMs: 2000
+  };
+  const resolved = await resolveShortLinkUrl('https://v.douyin.com/okCode/', resolveOptions);
+  assert.equal(resolved.finalUrl, 'https://www.douyin.com/video/7300000000000000002');
+  await assert.rejects(resolveShortLinkUrl('https://v.douyin.com/private/', resolveOptions),
+    error => error instanceof ArchiveFetchError && error.code === 'blocked_address');
+  await assert.rejects(resolveShortLinkUrl('https://v.douyin.com/loop/', resolveOptions),
+    error => error instanceof ArchiveFetchError && error.code === 'too_many_redirects');
+  await assert.rejects(resolveShortLinkUrl('https://v.douyin.com/creds/', resolveOptions),
+    error => error instanceof ArchiveFetchError && error.code === 'credentials_url');
+  assert.equal(redirectTransport.requests.some(request => request.hostname === '127.0.0.1'), false);
+});
+
+test('平台适配器：固定参数与隔离环境、R81 精确格式下载、缺尺寸补查、工具缺失、取消与超时', async t => {
+  await t.test('固定参数、隔离环境、选档后按精确格式下载并只留暂存产物', async t => {
+    const staging = await makePlatformStaging(t, 'shiji-platform-adapter-ok-');
+    const stagingReal = await realpath(staging);
+    const fakeBody = fakeMp4Bytes('P', 4096);
+    const tool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download: async ({ template, close }) => {
+        await writeFile(template, fakeBody);
+        close(0, null);
+      }
+    });
+    const adapter = createPlatformAdapter({
+      ytdlpPath: 'fake-yt-dlp',
+      ffmpegPath: '/opt/tools/ffmpeg',
+      spawn: tool.spawn
+    });
+    const result = await adapter.download(platformAdapterJob(staging));
+    assert.equal(result.status, 'staged', JSON.stringify(result));
+    assert.equal(result.file, path.join(stagingReal, 'platform.mp4'));
+    assert.deepEqual(await readFile(result.file), fakeBody);
+    assert.equal(result.metadata.title, '合成平台作品');
+    assert.equal(result.metadata.expectAudio, true);
+    assert.equal(result.metadata.selected.formatSelector, 'v720+a140');
+    assert.equal(result.metadata.selected.shortSide, 720);
+    assert.equal(JSON.stringify(result).includes('secret'), false);
+    assert.deepEqual(await readdir(staging), ['platform.mp4']);
+    assert.equal(tool.invocations.length, 2);
+    const metadataCall = tool.invocations[0];
+    assert.equal(metadataCall.command, 'fake-yt-dlp');
+    for (const flag of ['--ignore-config', '--no-playlist', '--skip-download', '--proxy']) {
+      assert.ok(metadataCall.args.includes(flag), flag);
+    }
+    assert.equal(metadataCall.args.includes('--dump-single-json'), false);
+    const printValues = metadataCall.args.filter((arg, index) => metadataCall.args[index - 1] === '--print');
+    assert.equal(printValues.length, 3);
+    assert.ok(printValues.some(value => value.startsWith('playlist:PLAYLIST\t')));
+    assert.ok(printValues.some(value => value.startsWith('video:INFO\t')));
+    assert.ok(printValues.some(value => value.startsWith('video:FORMATS\t')));
+    const formatTemplate = printValues.find(value => value.startsWith('video:FORMATS\t'));
+    for (const field of ['format_id', 'ext', 'vcodec', 'acodec', 'width', 'height', 'fps', 'tbr', 'filesize', 'filesize_approx', 'protocol', 'format_note', 'has_drm']) {
+      assert.ok(formatTemplate.includes(field), field);
+    }
+    for (const excluded of ['description', 'thumbnail', 'url', 'http_headers']) {
+      assert.equal(printValues.some(value => value.includes(excluded)), false, excluded);
+    }
+    const metadataProxyIndex = metadataCall.args.indexOf('--proxy');
+    const metadataProxy = metadataCall.args[metadataProxyIndex + 1];
+    assert.match(metadataProxy, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(metadataCall.args.at(-1), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.equal(metadataCall.args.some(arg => arg.includes('PL123')), false);
+    assert.equal(metadataCall.args.includes('--js-runtimes'), false);
+    assert.equal(metadataCall.options.shell, false);
+    assert.equal(metadataCall.options.cwd, path.join(stagingReal, 'work'));
+    assert.ok(metadataCall.options.env.HOME.startsWith(stagingReal));
+    assert.ok(metadataCall.options.env.USERPROFILE.startsWith(stagingReal));
+    assert.ok(metadataCall.options.env.TEMP.startsWith(stagingReal));
+    assert.equal(metadataCall.options.env.HTTPS_PROXY, metadataProxy);
+    assert.equal(metadataCall.options.env.HTTP_PROXY, metadataProxy);
+    assert.equal(metadataCall.options.env.NO_PROXY, '');
+    assert.equal(Object.keys(metadataCall.options.env).some(key => /^(?:JOURNAL_|.*(?:COOKIE|SECRET|TOKEN).*)$/iu.test(key)), false);
+    const downloadCall = tool.invocations[1];
+    const formatIndex = downloadCall.args.indexOf('-f');
+    assert.equal(downloadCall.args[formatIndex + 1], 'v720+a140');
+    assert.ok(downloadCall.args.includes('--merge-output-format'));
+    assert.equal(downloadCall.args[downloadCall.args.indexOf('--merge-output-format') + 1], 'mp4');
+    assert.equal(downloadCall.args[downloadCall.args.indexOf('--max-filesize') + 1], String(8 * 1024 * 1024));
+    assert.equal(downloadCall.args[downloadCall.args.indexOf('--ffmpeg-location') + 1], '/opt/tools/ffmpeg');
+    assert.equal(downloadCall.args.at(-1), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  });
+
+  await t.test('JS 运行时参数：裸名称原样、显式绝对路径原样、裸绝对路径按 node 传入，拒绝未知值与相对路径', async t => {
+    let sequence = 0;
+    const runWithRuntime = async jsRuntime => {
+      const staging = await makePlatformStaging(t, `shiji-platform-adapter-jsruntime-${sequence++}-`);
+      const tool = createFakePlatformTool({
+        metadataSequence: [platformMetadataFor()],
+        download: async ({ template, close }) => {
+          await writeFile(template, fakeMp4Bytes('J', 2048));
+          close(0, null);
+        }
+      });
+      const result = await createPlatformAdapter({
+        ytdlpPath: 'fake-yt-dlp', jsRuntime, spawn: tool.spawn
+      }).download(platformAdapterJob(staging));
+      assert.equal(result.status, 'staged', JSON.stringify(result));
+      return tool.invocations.map(call => {
+        const index = call.args.indexOf('--js-runtimes');
+        return index >= 0 ? call.args[index + 1] : null;
+      });
+    };
+    for (const bare of ['node', 'deno', 'bun', 'quickjs']) {
+      assert.deepEqual(await runWithRuntime(bare), [bare, bare], bare);
+    }
+    assert.deepEqual(await runWithRuntime('/home/lxy/.local/share/shiji/runtime/bin/node'),
+      ['node:/home/lxy/.local/share/shiji/runtime/bin/node', 'node:/home/lxy/.local/share/shiji/runtime/bin/node']);
+    assert.deepEqual(await runWithRuntime('node:/opt/node24/bin/node'),
+      ['node:/opt/node24/bin/node', 'node:/opt/node24/bin/node']);
+    assert.deepEqual(await runWithRuntime('deno:/opt/deno/bin/deno'),
+      ['deno:/opt/deno/bin/deno', 'deno:/opt/deno/bin/deno']);
+    for (const invalid of [
+      '--config-locations=/tmp/x', './node', '../bin/node', 'node:./node', 'node:../node',
+      'runtimes/node', 'node/bin/node', 'python3', ''
+    ]) {
+      assert.deepEqual(await runWithRuntime(invalid), [null, null], invalid);
+    }
+  });
+
+  await t.test('尺寸缺失时补查一次元数据，仍缺失则失败且不下载', async t => {
+    const missing = platformMetadataFor({
+      formats: [
+        { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 5000 },
+        { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+      ]
+    });
+    const staging = await makePlatformStaging(t, 'shiji-platform-adapter-recheck-');
+    const recheckTool = createFakePlatformTool({
+      metadataSequence: [missing, platformMetadataFor()],
+      download: async ({ template, close }) => {
+        await writeFile(template, fakeMp4Bytes('R', 2048));
+        close(0, null);
+      }
+    });
+    const recheck = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: recheckTool.spawn })
+      .download(platformAdapterJob(staging));
+    assert.equal(recheck.status, 'staged', JSON.stringify(recheck));
+    assert.equal(recheck.metadata.selected.formatSelector, 'v720+a140');
+    assert.equal(recheckTool.invocations.length, 3);
+    const missingStaging = await makePlatformStaging(t, 'shiji-platform-adapter-missing-');
+    const missingTool = createFakePlatformTool({ metadataSequence: [missing, missing] });
+    const failedMissing = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: missingTool.spawn })
+      .download(platformAdapterJob(missingStaging));
+    assert.deepEqual(failedMissing, { status: 'failed', reason: 'platform_format_unavailable', retryable: false });
+    assert.equal(missingTool.invocations.length, 2);
+    assert.deepEqual(await readdir(missingStaging), []);
+  });
+
+  await t.test('混合已知与未知尺寸时补查一次：补齐 720 选 720，仍未知取最优已知，不选未知，补查失败保留已知', async t => {
+    const mixedMetadata = platformMetadataFor({
+      formats: [
+        platformFormatInfo('v360', 640, 360, { filesize: 5000 }),
+        { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 7000 },
+        { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+      ]
+    });
+    const filledMetadata = platformMetadataFor({
+      formats: [
+        platformFormatInfo('v360', 640, 360, { filesize: 5000 }),
+        platformFormatInfo('v720', 1280, 720, { filesize: 7000 }),
+        { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+      ]
+    });
+    const runCase = async (prefix, metadataSequence) => {
+      const staging = await makePlatformStaging(t, prefix);
+      const tool = createFakePlatformTool({
+        metadataSequence,
+        download: async ({ template, close }) => {
+          await writeFile(template, fakeMp4Bytes('M', 2048));
+          close(0, null);
+        }
+      });
+      const result = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: tool.spawn })
+        .download(platformAdapterJob(staging));
+      return { result, tool };
+    };
+
+    const filled = await runCase('shiji-platform-adapter-mixed-filled-', [mixedMetadata, filledMetadata]);
+    assert.equal(filled.result.status, 'staged', JSON.stringify(filled.result));
+    assert.equal(filled.result.metadata.selected.formatSelector, 'v720+a140');
+    assert.equal(filled.result.metadata.selected.shortSide, 720);
+    assert.equal(filled.tool.invocations.length, 3);
+    const filledDownload = filled.tool.invocations[2];
+    assert.equal(filledDownload.args[filledDownload.args.indexOf('-f') + 1], 'v720+a140');
+
+    const stillUnknown = await runCase('shiji-platform-adapter-mixed-unknown-', [mixedMetadata, mixedMetadata]);
+    assert.equal(stillUnknown.result.status, 'staged', JSON.stringify(stillUnknown.result));
+    assert.equal(stillUnknown.result.metadata.selected.formatSelector, 'v360+a140');
+    assert.equal(stillUnknown.result.metadata.selected.shortSide, 360);
+    assert.equal(stillUnknown.tool.invocations.length, 3);
+
+    const recheckFailed = await runCase('shiji-platform-adapter-mixed-recheck-failed-', [
+      mixedMetadata,
+      { exitCode: 1, stderr: 'ERROR: network down' }
+    ]);
+    assert.equal(recheckFailed.result.status, 'staged', JSON.stringify(recheckFailed.result));
+    assert.equal(recheckFailed.result.metadata.selected.formatSelector, 'v360+a140');
+    assert.equal(recheckFailed.tool.invocations.length, 3);
+
+    const unknownOnlyMetadata = platformMetadataFor({
+      formats: [
+        { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 7000 },
+        { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 },
+        platformFormatInfo('cover', 1280, 720, { ext: 'jpg', vcodec: 'mjpeg' })
+      ]
+    });
+    const unknownOnlyRecheckFailed = await runCase('shiji-platform-adapter-unknown-recheck-failed-', [
+      unknownOnlyMetadata,
+      { exitCode: 1, stderr: 'ERROR: network down' }
+    ]);
+    assert.equal(unknownOnlyRecheckFailed.result.status, 'failed');
+    assert.equal(unknownOnlyRecheckFailed.result.reason, 'platform_failed');
+    assert.equal(unknownOnlyRecheckFailed.tool.invocations.length, 2);
+
+    const inapplicableMetadata = platformMetadataFor({
+      formats: [
+        platformFormatInfo('v360', 640, 360, { filesize: 5000 }),
+        { format_id: 'vp9unknown', ext: 'mp4', vcodec: 'vp9', acodec: 'none', filesize: 6000 },
+        { format_id: 'drmunknown', ext: 'mp4', vcodec: 'avc1', acodec: 'none', has_drm: true, filesize: 7000 },
+        { format_id: 'coverunknown', ext: 'jpg', vcodec: 'mjpeg', acodec: 'none', filesize: 10 },
+        { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+      ]
+    });
+    const noRecheck = await runCase('shiji-platform-adapter-inapplicable-no-recheck-', [inapplicableMetadata]);
+    assert.equal(noRecheck.result.status, 'staged', JSON.stringify(noRecheck.result));
+    assert.equal(noRecheck.result.metadata.selected.formatSelector, 'v360+a140');
+    assert.equal(noRecheck.tool.invocations.length, 2);
+  });
+
+  await t.test('混合已知未知补查失败时保留取消安全阻断与明确不可用超限结果，禁止继续下载', async t => {
+    const mixedMetadata = platformMetadataFor({
+      formats: [
+        platformFormatInfo('v360', 640, 360, { filesize: 5000 }),
+        { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 7000 },
+        { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+      ]
+    });
+    const runCase = async (prefix, metadataSequence, { jobOverrides = {}, adapterOptions = {} } = {}) => {
+      const staging = await makePlatformStaging(t, prefix);
+      const tool = createFakePlatformTool({
+        metadataSequence,
+        download: async ({ template, close }) => {
+          await writeFile(template, fakeMp4Bytes('N', 2048));
+          close(0, null);
+        }
+      });
+      const result = await createPlatformAdapter({
+        ytdlpPath: 'fake-yt-dlp',
+        spawn: tool.spawn,
+        ...adapterOptions
+      }).download(platformAdapterJob(staging, jobOverrides));
+      return { result, tool, staging };
+    };
+
+    const playlist = await runCase('shiji-platform-adapter-recheck-playlist-', [
+      mixedMetadata,
+      { _type: 'playlist', entries: [platformMetadataFor()] }
+    ]);
+    assert.deepEqual(playlist.result, { status: 'failed', reason: 'platform_unsupported_target', retryable: false });
+    assert.equal(playlist.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(playlist.staging), []);
+
+    const live = await runCase('shiji-platform-adapter-recheck-live-', [
+      mixedMetadata,
+      platformMetadataFor({ is_live: true })
+    ]);
+    assert.deepEqual(live.result, { status: 'failed', reason: 'platform_live_unsupported', retryable: false });
+    assert.equal(live.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(live.staging), []);
+
+    const tooLong = await runCase('shiji-platform-adapter-recheck-toolong-', [
+      mixedMetadata,
+      platformMetadataFor({ duration: 999999 })
+    ]);
+    assert.deepEqual(tooLong.result, { status: 'failed', reason: 'video_too_long', retryable: false });
+    assert.equal(tooLong.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(tooLong.staging), []);
+
+    const overBytes = await runCase('shiji-platform-adapter-recheck-overbytes-', [
+      mixedMetadata,
+      platformMetadataFor({
+        formats: [
+          platformFormatInfo('v360', 640, 360, { filesize: 9 * 1024 * 1024 }),
+          { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 7000 },
+          { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+        ]
+      })
+    ]);
+    assert.deepEqual(overBytes.result, { status: 'failed', reason: 'too_large', retryable: false });
+    assert.equal(overBytes.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(overBytes.staging), []);
+
+    const diskMixedMetadata = platformMetadataFor({
+      formats: [
+        platformFormatInfo('v360', 640, 360, { filesize: 5000 }),
+        { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 5500 },
+        { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+      ]
+    });
+    const diskLimited = await runCase('shiji-platform-adapter-recheck-disk-limited-', [
+      diskMixedMetadata,
+      platformMetadataFor({
+        formats: [
+          platformFormatInfo('v360', 640, 360, { filesize: 9000 }),
+          { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 5500 },
+          { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+        ]
+      })
+    ], { jobOverrides: { byteLimit: 6000, limits: { maxVideoBytes: 8 * 1024 * 1024, maxVideoDurationMs: 3600000 } } });
+    assert.deepEqual(diskLimited.result, { status: 'failed', reason: 'storage_full', retryable: true });
+    assert.equal(diskLimited.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(diskLimited.staging), []);
+
+    const unavailable = await runCase('shiji-platform-adapter-recheck-unavailable-', [
+      mixedMetadata,
+      platformMetadataFor({
+        formats: [
+          platformFormatInfo('v360', 640, 360, { filesize: 5000, has_drm: true }),
+          { format_id: 'v720', ext: 'mp4', vcodec: 'avc1', acodec: 'none', filesize: 7000 },
+          { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 500 }
+        ]
+      })
+    ]);
+    assert.deepEqual(unavailable.result, { status: 'failed', reason: 'platform_format_unavailable', retryable: false });
+    assert.equal(unavailable.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(unavailable.staging), []);
+
+    const blocked = await runCase('shiji-platform-adapter-recheck-blocked-', [
+      mixedMetadata,
+      { exitCode: 1, stderr: 'ERROR: network blocked' }
+    ], {
+      adapterOptions: {
+        createProxy: async () => ({
+          url: 'http://127.0.0.1:1',
+          denials: () => ['blocked_address'],
+          close: async () => {}
+        })
+      }
+    });
+    assert.deepEqual(blocked.result, { status: 'failed', reason: 'blocked_address', retryable: false });
+    assert.equal(blocked.tool.invocations.length, 2);
+    assert.deepEqual(await readdir(blocked.staging), []);
+
+    const cancelStaging = await makePlatformStaging(t, 'shiji-platform-adapter-recheck-cancel-');
+    const cancelTool = createFakePlatformTool({ metadataSequence: [mixedMetadata, { hang: true }] });
+    const controller = new AbortController();
+    const cancelPromise = createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: cancelTool.spawn })
+      .download(platformAdapterJob(cancelStaging, { signal: controller.signal }));
+    const recheckDeadline = Date.now() + 2000;
+    while (cancelTool.invocations.length < 2 && Date.now() < recheckDeadline) await sleep(10);
+    assert.equal(cancelTool.invocations.length, 2);
+    controller.abort();
+    const cancelled = await cancelPromise;
+    assert.equal(cancelled.status, 'failed');
+    assert.equal(cancelled.reason, 'aborted');
+    assert.equal(cancelTool.invocations.length, 2);
+    assert.equal(cancelTool.invocations[1].child.killed, true);
+    assert.deepEqual(await readdir(cancelStaging), []);
+  });
+
+  await t.test('工具缺失、取消、超时、退出失败、缺失产物与超限均明确失败并清理暂存', async t => {
+    const missingStaging = await makePlatformStaging(t, 'shiji-platform-adapter-nomissing-');
+    const missingToolAdapter = createPlatformAdapter({
+      ytdlpPath: path.join(path.dirname(missingStaging), 'no-such-yt-dlp'),
+      ffmpegPath: 'ffmpeg'
+    });
+    const noTool = await missingToolAdapter.download(platformAdapterJob(missingStaging, { deadline: Date.now() + 15000 }));
+    assert.deepEqual(noTool, { status: 'failed', reason: 'platform_tool_unavailable', retryable: true });
+    assert.deepEqual(await readdir(missingStaging), []);
+
+    const cancelStaging = await makePlatformStaging(t, 'shiji-platform-adapter-cancel-');
+    const cancelTool = createFakePlatformTool({ metadataSequence: [{ hang: true }] });
+    const controller = new AbortController();
+    const cancelPromise = createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: cancelTool.spawn })
+      .download(platformAdapterJob(cancelStaging, { signal: controller.signal }));
+    await sleep(20);
+    controller.abort();
+    const cancelled = await cancelPromise;
+    assert.equal(cancelled.status, 'failed');
+    assert.equal(cancelled.reason, 'aborted');
+    assert.equal(cancelTool.invocations.length, 1);
+    assert.equal(cancelTool.invocations[0].child.killed, true);
+    assert.deepEqual(await readdir(cancelStaging), []);
+
+    const timeoutStaging = await makePlatformStaging(t, 'shiji-platform-adapter-timeout-');
+    const timeoutTool = createFakePlatformTool({ metadataSequence: [{ hang: true }] });
+    const timedOut = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: timeoutTool.spawn })
+      .download(platformAdapterJob(timeoutStaging, { deadline: Date.now() + 40 }));
+    assert.equal(timedOut.status, 'failed');
+    assert.equal(timedOut.reason, 'platform_timeout');
+    assert.equal(timeoutTool.invocations[0].child.killed, true);
+    assert.deepEqual(await readdir(timeoutStaging), []);
+
+    const exitStaging = await makePlatformStaging(t, 'shiji-platform-adapter-exit-');
+    const exitTool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download: async ({ child, close }) => {
+        child.stderr.emit('data', Buffer.from('ERROR: HTTP Error 403: Forbidden'));
+        close(4, null);
+      }
+    });
+    const exitFailed = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: exitTool.spawn })
+      .download(platformAdapterJob(exitStaging));
+    assert.equal(exitFailed.status, 'failed');
+    assert.equal(exitFailed.reason, 'platform_failed');
+    assert.deepEqual(await readdir(exitStaging), []);
+
+    const missingOutputStaging = await makePlatformStaging(t, 'shiji-platform-adapter-nooutput-');
+    const missingOutputTool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download: async ({ close }) => close(0, null)
+    });
+    const missingOutput = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: missingOutputTool.spawn })
+      .download(platformAdapterJob(missingOutputStaging));
+    assert.equal(missingOutput.status, 'failed');
+    assert.equal(missingOutput.reason, 'platform_invalid_output');
+    assert.deepEqual(await readdir(missingOutputStaging), []);
+
+    const oversizeStaging = await makePlatformStaging(t, 'shiji-platform-adapter-oversize-');
+    const oversizeTool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download: async ({ template, close }) => {
+        await writeFile(template, fakeMp4Bytes('Z', 4096));
+        close(0, null);
+      }
+    });
+    const oversize = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: oversizeTool.spawn })
+      .download(platformAdapterJob(oversizeStaging, {
+        byteLimit: 2048, limits: { maxVideoBytes: 1024 * 1024, maxVideoDurationMs: 3600000 }
+      }));
+    assert.deepEqual(oversize, { status: 'failed', reason: 'storage_full', retryable: true });
+    assert.deepEqual(await readdir(oversizeStaging), []);
+
+    const selectionLimitStaging = await makePlatformStaging(t, 'shiji-platform-adapter-selectlimit-');
+    const selectionLimitTool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor({
+        formats: [
+          platformFormatInfo('v720', 1280, 720, { filesize: 100000 }),
+          { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 1000 }
+        ]
+      })]
+    });
+    const selectionLimit = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: selectionLimitTool.spawn })
+      .download(platformAdapterJob(selectionLimitStaging, {
+        byteLimit: 2048, limits: { maxVideoBytes: 1024 * 1024, maxVideoDurationMs: 3600000 }
+      }));
+    assert.deepEqual(selectionLimit, { status: 'failed', reason: 'storage_full', retryable: true });
+    assert.equal(selectionLimitTool.invocations.length, 1);
+    assert.deepEqual(await readdir(selectionLimitStaging), []);
+
+    const playlistStaging = await makePlatformStaging(t, 'shiji-platform-adapter-playlist-');
+    const playlistTool = createFakePlatformTool({
+      metadataSequence: [{ _type: 'playlist', entries: [platformMetadataFor()] }]
+    });
+    const playlistResult = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: playlistTool.spawn })
+      .download(platformAdapterJob(playlistStaging));
+    assert.deepEqual(playlistResult, { status: 'failed', reason: 'platform_unsupported_target', retryable: false });
+    assert.equal(playlistTool.invocations.length, 1);
+    assert.deepEqual(await readdir(playlistStaging), []);
+
+    const isolationStaging = await makePlatformStaging(t, 'shiji-platform-adapter-isolation-');
+    const isolationTool = createFakePlatformTool({ metadataSequence: [platformMetadataFor()] });
+    const isolationResult = await createPlatformAdapter({
+      ytdlpPath: 'fake-yt-dlp',
+      spawn: isolationTool.spawn,
+      createProxy: async () => { throw new Error('proxy listen failed'); }
+    }).download(platformAdapterJob(isolationStaging));
+    assert.deepEqual(isolationResult, { status: 'failed', reason: 'platform_isolation_unavailable', retryable: true });
+    assert.equal(isolationTool.invocations.length, 0);
+    assert.deepEqual(await readdir(isolationStaging), []);
+
+    const mergeMissingStaging = await makePlatformStaging(t, 'shiji-platform-adapter-merge-missing-');
+    const mergeMissingTool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download: async ({ child, close }) => {
+        child.stderr.emit('data', Buffer.from('ERROR: ffmpeg is not installed. Aborting due to --abort-on-error'));
+        close(1, null);
+      }
+    });
+    const mergeMissing = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: mergeMissingTool.spawn })
+      .download(platformAdapterJob(mergeMissingStaging));
+    assert.deepEqual(mergeMissing, { status: 'failed', reason: 'platform_tool_unavailable', retryable: true });
+    assert.deepEqual(await readdir(mergeMissingStaging), []);
+
+    const liveStaging = await makePlatformStaging(t, 'shiji-platform-adapter-live-');
+    const liveTool = createFakePlatformTool({ metadataSequence: [platformMetadataFor({ is_live: true })] });
+    const liveResult = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: liveTool.spawn })
+      .download(platformAdapterJob(liveStaging));
+    assert.deepEqual(liveResult, { status: 'failed', reason: 'platform_live_unsupported', retryable: false });
+    assert.deepEqual(await readdir(liveStaging), []);
+
+    const invalidStaging = await makePlatformStaging(t, 'shiji-platform-adapter-invalid-');
+    const invalidTool = createFakePlatformTool({ metadataSequence: ['not json'] });
+    const invalidResult = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: invalidTool.spawn })
+      .download(platformAdapterJob(invalidStaging));
+    assert.deepEqual(invalidResult, { status: 'failed', reason: 'platform_invalid_metadata', retryable: false });
+    assert.deepEqual(await readdir(invalidStaging), []);
+  });
+});
+
+const validatePlatformVideo = async filePath => {
+  const data = await readFile(filePath);
+  const hasAudio = data[64] !== 0x4d;
+  return {
+    container: 'mp4', videoCodec: 'h264', audioCodec: hasAudio ? 'aac' : null, hasAudio,
+    width: 1280, height: 720, durationMs: 3000, frameCount: 60
+  };
+};
+
+test('平台视频归档：YouTube 单作品全路径、混发文章与直链共享视频名额', async t => {
+  const vaultDir = await tempDir(t, 'shiji-platform-mixed-');
+  const vault = await openVault(vaultDir);
+  const directBody = fakeMp4Bytes('D', 4096);
+  const platformBody = fakeMp4Bytes('P', 4096);
+  let releaseDirect;
+  const directGate = new Promise(resolve => { releaseDirect = resolve; });
+  let releasePlatform;
+  const platformGate = new Promise(resolve => { releasePlatform = resolve; });
+  const directRequests = [];
+  const transport = createVideoTransport(async options => {
+    const url = new URL(options.path, 'https://' + options.hostname);
+    if (url.pathname === '/direct.mp4') {
+      directRequests.push(options.path);
+      return {
+        responseGate: directGate,
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': String(directBody.length) },
+        body: directBody
+      };
+    }
+    if (url.pathname === '/watch-post') {
+      return { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from(richTutorialHtml()) };
+    }
+    if (url.pathname === '/real.png') {
+      return { status: 200, headers: { 'content-type': 'image/png' }, body: png };
+    }
+    return { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  const adapter = createFakePlatformAdapter(async job => {
+    await platformGate;
+    return await stagePlatformBody(job, platformBody, { title: '合成 YouTube 720p 作品', expectAudio: true });
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: (url, options) => fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    fetchImage: (url, options) => fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    validateVideo: validatePlatformVideo,
+    platformAdapter: adapter
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const messageId = crypto.randomUUID();
+    const posted = await sendMessage(env, {
+      id: messageId,
+      text: '平台 https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123 直链 https://media.qatopic.dev/direct.mp4 文章 https://blog.qatopic.dev/watch-post'
+    });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    const deadline = Date.now() + 4000;
+    let activity = null;
+    while (Date.now() < deadline) {
+      const response = await api(env, `/api/messages/${messageId}/activity`);
+      activity = response.body;
+      if (adapter.calls.length === 1 && activity?.links?.[2]?.status === 'saved') break;
+      await sleep(15);
+    }
+    assert.equal(adapter.calls.length, 1);
+    assert.equal(activity.links[2].status, 'saved');
+    assert.equal(activity.links[0].status, 'running');
+    assert.ok(['running', 'pending'].includes(activity.links[1].status));
+    assert.equal(adapter.calls[0].url, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.equal(adapter.calls[0].originalUrl, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123');
+    assert.equal(adapter.calls[0].platform, 'youtube');
+    assert.equal(adapter.calls[0].quality.targetShortSide, 720);
+    const stagingRoot = path.join(await realpath(vault.rootPath()), 'archives', 'staging');
+    assert.ok(adapter.calls[0].stagingDir.startsWith(stagingRoot + path.sep));
+    assert.equal(directRequests.length, 1);
+    releaseDirect();
+    await sleep(120);
+    const during = await api(env, `/api/messages/${messageId}/activity`);
+    assert.equal(during.body.links[1].status, 'running');
+    assert.equal(during.body.links[1].snapshotId, undefined);
+    assert.equal(adapter.calls.length, 1);
+    releasePlatform();
+    const saved = await waitForLink(env, messageId, link => link.status === 'saved', 8000);
+    assert.equal(saved.links[0].kind, 'video');
+    assert.equal(saved.links[1].kind, 'video');
+    assert.equal(saved.links[2].title, 'React 教程：思考方式');
+    assert.equal(directRequests.length, 2);
+    assert.equal(adapter.calls.length, 1);
+    const platformSnap = saved.links[0].snapshotId;
+    const snapshot = await api(env, '/api/archives/' + platformSnap);
+    assert.equal(snapshot.status, 200);
+    assert.equal(snapshot.body.kind, 'video');
+    assert.equal(snapshot.body.title, '合成 YouTube 720p 作品');
+    assert.equal(snapshot.body.video.width, 1280);
+    assert.equal(snapshot.body.video.height, 720);
+    assert.equal(snapshot.body.video.hasAudio, true);
+    assert.equal(snapshot.body.video.audioCodec, 'aac');
+    const videoResponse = await api(env, snapshot.body.video.url);
+    assert.equal(videoResponse.status, 200);
+    assert.deepEqual(videoResponse.body, platformBody);
+    const rangeResponse = await api(env, snapshot.body.video.url, { headers: { range: 'bytes=10-19' } });
+    assert.equal(rangeResponse.status, 206);
+    assert.deepEqual(rangeResponse.body, platformBody.subarray(10, 20));
+    const manifestFile = path.join(vaultDir, 'archives', 'snapshots', platformSnap, 'manifest.json');
+    const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
+    assert.equal(manifest.kind, 'video');
+    assert.equal(manifest.sourceUrl, 'https://www.youtube.com/watch');
+    assert.equal(JSON.stringify(manifest).includes('PL123'), false);
+    assert.equal(manifest.video.width, 1280);
+    assert.equal(manifest.video.height, 720);
+    assert.equal(manifest.video.hasAudio, true);
+    assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+    const snapshots = await readdir(path.join(vaultDir, 'archives', 'snapshots'));
+    assert.equal(snapshots.length, 3);
+  } finally {
+    releaseDirect();
+    releasePlatform();
+    await archive.close();
+  }
+});
+
+test('平台视频：短链解析、未指向单作品、失败原因与单条重试、越界输出拒绝、音轨缺失与参数校验', async t => {
+  const vaultDir = await tempDir(t, 'shiji-platform-failures-');
+  const vault = await openVault(vaultDir);
+  const outsidePath = path.join(vaultDir, 'outside.mp4');
+  const outsideBytes = fakeMp4Bytes('O', 1024);
+  await writeFile(outsidePath, outsideBytes);
+  const workTags = new Map([
+    ['7300000000000000001', 'A'],
+    ['aaaaaaaaaaa', 'B'],
+    ['ccccccccccc', 'M']
+  ]);
+  let failOnceCalls = 0;
+  const adapter = createFakePlatformAdapter(async job => {
+    if (job.workId === 'aaaaaaaaaaa') {
+      failOnceCalls++;
+      if (failOnceCalls === 1) return { status: 'failed', reason: 'platform_failed', retryable: true };
+    }
+    if (job.workId === 'bbbbbbbbbbb') {
+      return { status: 'staged', file: outsidePath, metadata: { title: '越界输出', expectAudio: true } };
+    }
+    const tag = workTags.get(job.workId) ?? 'X';
+    return await stagePlatformBody(job, fakeMp4Bytes(tag, 2048), {
+      title: '合成作品 ' + job.workId.slice(0, 4),
+      expectAudio: true
+    });
+  });
+  const shortLinks = new Map([
+    ['https://v.douyin.com/okCode/', async () => ({ finalUrl: 'https://www.douyin.com/video/7300000000000000001' })],
+    ['https://v.douyin.com/homeCode/', async () => ({ finalUrl: 'https://www.douyin.com/' })],
+    ['https://v.douyin.com/blockedCode/', async () => { throw new ArchiveFetchError('blocked_address'); }]
+  ]);
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    validateVideo: validatePlatformVideo,
+    platformAdapter: adapter,
+    resolveShortLink: async url => {
+      const handler = shortLinks.get(url);
+      if (!handler) throw new Error('unexpected short link ' + url);
+      return await handler();
+    }
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const sendAndWait = async (text, predicate, timeout = 5000) => {
+      const id = crypto.randomUUID();
+      const posted = await sendMessage(env, { id, text });
+      assert.equal(posted.status, 201, JSON.stringify(posted.body));
+      const activity = await waitForLink(env, id, predicate, timeout);
+      return { id, activity };
+    };
+
+    const okShort = await sendAndWait('短链 https://v.douyin.com/okCode/?from=share', link => link.status === 'saved');
+    assert.equal(okShort.activity.links[0].kind, 'video');
+    assert.equal(okShort.activity.links[0].url, 'https://v.douyin.com/okCode/?from=share');
+    assert.equal(adapter.calls.at(-1).url, 'https://www.douyin.com/video/7300000000000000001');
+    assert.equal(adapter.calls.at(-1).platform, 'douyin');
+    const firstSnapshot = okShort.activity.links[0].snapshotId;
+    assert.equal((await api(env, '/api/archives/' + firstSnapshot)).status, 200);
+    const firstRange = await api(env, '/api/archives/' + firstSnapshot + '/video', { headers: { range: 'bytes=0-3' } });
+    assert.equal(firstRange.status, 206);
+
+    const callsBeforeHome = adapter.calls.length;
+    const homeShort = await sendAndWait('短链主页 https://v.douyin.com/homeCode/', link => link.status === 'failed');
+    assert.equal(homeShort.activity.links[0].errorCode, 'platform_unsupported_target');
+    assert.equal(homeShort.activity.links[0].canRetry, true);
+    assert.equal(adapter.calls.length, callsBeforeHome);
+
+    const blockedShort = await sendAndWait('短链私网 https://v.douyin.com/blockedCode/', link => link.status === 'failed');
+    assert.equal(blockedShort.activity.links[0].errorCode, 'blocked_address');
+    assert.equal(adapter.calls.length, callsBeforeHome);
+
+    const failOnce = await sendAndWait('重试 https://www.youtube.com/watch?v=aaaaaaaaaaa', link => link.status === 'failed');
+    assert.equal(failOnce.activity.links[0].errorCode, 'platform_failed');
+    assert.match(failOnce.activity.links[0].reason, /平台视频下载失败/);
+    assert.equal(failOnce.activity.links[0].canRetry, true);
+    assert.equal(adapter.calls.length, callsBeforeHome + 1);
+    assert.equal((await api(env, '/api/archives/' + firstSnapshot)).status, 200);
+    const retried = await api(env, `/api/messages/${failOnce.id}/archive/retry`, {
+      method: 'POST', json: { revision: failOnce.activity.revision, linkIndex: 0 }
+    });
+    assert.equal(retried.status, 200, JSON.stringify(retried.body));
+    const recovered = await waitForLink(env, failOnce.id, link => link.status === 'saved');
+    assert.equal(recovered.links[0].kind, 'video');
+    assert.notEqual(recovered.links[0].snapshotId, firstSnapshot);
+    assert.equal(adapter.calls.length, callsBeforeHome + 2);
+    assert.equal((await api(env, '/api/archives/' + firstSnapshot)).status, 200);
+    assert.equal((await api(env, '/api/archives/' + recovered.links[0].snapshotId)).status, 200);
+
+    const outside = await sendAndWait('越界 https://www.youtube.com/watch?v=bbbbbbbbbbb', link => link.status === 'failed');
+    assert.equal(outside.activity.links[0].errorCode, 'platform_invalid_output');
+    assert.match(outside.activity.links[0].reason, /平台下载结果无效/);
+    assert.equal(outside.activity.links[0].canRetry, true);
+    assert.deepEqual(await readFile(outsidePath), outsideBytes);
+    assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+
+    const missingAudio = await sendAndWait('无音轨 https://www.youtube.com/watch?v=ccccccccccc', link => link.status === 'failed');
+    assert.equal(missingAudio.activity.links[0].errorCode, 'platform_audio_missing');
+    assert.match(missingAudio.activity.links[0].reason, /缺少原声音轨/);
+    assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+    const snapshots = await readdir(path.join(vaultDir, 'archives', 'snapshots'));
+    assert.equal(snapshots.length, 2);
+  } finally {
+    await archive.close();
+  }
+});
+
+test('平台视频：未注入适配器时明确工具不可用，文章与直链不受影响', async t => {
+  const vaultDir = await tempDir(t, 'shiji-platform-noadapter-');
+  const vault = await openVault(vaultDir);
+  const transport = createMockTransport(options => {
+    const url = new URL(options.path, 'https://' + options.hostname);
+    if (url.pathname === '/watch-post') {
+      return { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from(richTutorialHtml()) };
+    }
+    if (url.pathname === '/real.png') {
+      return { status: 200, headers: { 'content-type': 'image/png' }, body: png };
+    }
+    if (url.pathname === '/direct.mp4') {
+      return { status: 200, headers: { 'content-type': 'video/mp4' }, body: fakeMp4Bytes('L', 2048) };
+    }
+    return { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: (url, options) => fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    fetchImage: (url, options) => fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    validateVideo: validatePlatformVideo
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const id = crypto.randomUUID();
+    const posted = await sendMessage(env, {
+      id,
+      text: '平台 https://www.youtube.com/watch?v=hhhhhhhhhhh 直链 https://media.qatopic.dev/direct.mp4 文章 https://blog.qatopic.dev/watch-post'
+    });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    const activity = await waitForLink(env, id,
+      link => link.status === 'saved' || link.status === 'failed' || link.status === 'bookmark', 5000);
+    assert.equal(activity.links[0].status, 'failed');
+    assert.equal(activity.links[0].errorCode, 'platform_tool_unavailable');
+    assert.equal(activity.links[0].reason, '平台下载工具不可用，未保存服务器副本。');
+    assert.equal(activity.links[0].canRetry, true);
+    assert.equal(activity.links[1].kind, 'video');
+    assert.equal(activity.links[1].status, 'saved');
+    assert.equal(activity.links[2].status, 'saved');
+  } finally {
+    await archive.close();
+  }
+});
+
+test('平台视频：空间不足、任务超时、关闭取消后重启恢复、发布后不重复下载与来源改写迟到拒绝', async t => {
+  await t.test('空间不足在调用工具前失败并清理', async t => {
+    const vaultDir = await tempDir(t, 'shiji-platform-storage-');
+    const vault = await openVault(vaultDir);
+    const adapter = createFakePlatformAdapter(async () => {
+      throw new Error('adapter must not run without disk headroom');
+    });
+    const archive = await openArchive({
+      vault,
+      vaultRoot: vault.rootPath(),
+      freeDiskBytes: async () => ARCHIVE_LIMITS.minFreeDiskBytes,
+      validateVideo: validatePlatformVideo,
+      platformAdapter: adapter
+    });
+    try {
+      const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+      const id = crypto.randomUUID();
+      const posted = await sendMessage(env, { id, text: '空间不足 https://www.youtube.com/watch?v=iiiiiiiiiii' });
+      assert.equal(posted.status, 201, JSON.stringify(posted.body));
+      const failed = await waitForLink(env, id, link => link.status === 'failed', 4000);
+      assert.equal(failed.links[0].errorCode, 'storage_full');
+      assert.equal(failed.links[0].reason, '存储空间不足，暂时无法保存视频。');
+      assert.equal(failed.links[0].canRetry, true);
+      assert.equal(adapter.calls.length, 0);
+      assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+    } finally {
+      await archive.close();
+    }
+  });
+
+  await t.test('任务超时终止平台下载并标记 platform_timeout', async t => {
+    const vaultDir = await tempDir(t, 'shiji-platform-timeout-');
+    const vault = await openVault(vaultDir);
+    let aborted = false;
+    const adapter = createFakePlatformAdapter(job => new Promise(resolve => {
+      job.signal.addEventListener('abort', () => {
+        aborted = true;
+        resolve({ status: 'failed', reason: 'aborted', retryable: true });
+      }, { once: true });
+    }));
+    const archive = await openArchive({
+      vault,
+      vaultRoot: vault.rootPath(),
+      limits: { ...ARCHIVE_LIMITS, videoJobTimeoutMs: 150 },
+      validateVideo: validatePlatformVideo,
+      platformAdapter: adapter
+    });
+    try {
+      const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+      const id = crypto.randomUUID();
+      const posted = await sendMessage(env, { id, text: '超时 https://www.youtube.com/watch?v=jjjjjjjjjjj' });
+      assert.equal(posted.status, 201, JSON.stringify(posted.body));
+      const failed = await waitForLink(env, id, link => link.status === 'failed', 4000);
+      assert.equal(failed.links[0].errorCode, 'platform_timeout');
+      assert.equal(failed.links[0].reason, '平台视频下载超时，未保存服务器副本。');
+      assert.equal(failed.links[0].canRetry, true);
+      assert.equal(aborted, true);
+      assert.equal(adapter.calls.length, 1);
+      assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+    } finally {
+      await archive.close();
+    }
+  });
+
+  await t.test('关闭取消在途平台下载、重启恢复发布一次且已发布副本不再下载', async t => {
+    const vaultDir = await tempDir(t, 'shiji-platform-restart-');
+    const vault = await openVault(vaultDir);
+    let firstSignal = null;
+    const firstAdapter = createFakePlatformAdapter(job => new Promise(resolve => {
+      firstSignal = job.signal;
+      job.signal.addEventListener('abort', () => {
+        resolve({ status: 'failed', reason: 'aborted', retryable: true });
+      }, { once: true });
+    }));
+    const archive = await openArchive({
+      vault,
+      vaultRoot: vault.rootPath(),
+      validateVideo: validatePlatformVideo,
+      platformAdapter: firstAdapter
+    });
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const id = crypto.randomUUID();
+    const posted = await sendMessage(env, { id, text: '平台重启 https://www.youtube.com/watch?v=eeeeeeeeeee' });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    const startedDeadline = Date.now() + 3000;
+    while (firstAdapter.calls.length === 0 && Date.now() < startedDeadline) await sleep(10);
+    assert.equal(firstAdapter.calls.length, 1);
+    await archive.close();
+    assert.equal(firstSignal.aborted, true);
+    assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+
+    const body = fakeMp4Bytes('E', 2048);
+    const secondAdapter = createFakePlatformAdapter(async job =>
+      await stagePlatformBody(job, body, { title: '重启恢复', expectAudio: true }));
+    const reopened = await openArchive({
+      vault,
+      vaultRoot: vault.rootPath(),
+      validateVideo: validatePlatformVideo,
+      platformAdapter: secondAdapter
+    });
+    let snapshotUrl = null;
+    try {
+      const env2 = { JOURNAL: vault, ARCHIVE: reopened.capability };
+      const saved = await waitForLink(env2, id, link => link.status === 'saved', 5000);
+      assert.equal(saved.links[0].kind, 'video');
+      assert.equal(secondAdapter.calls.length, 1);
+      assert.equal(secondAdapter.calls[0].url, 'https://www.youtube.com/watch?v=eeeeeeeeeee');
+      const snapshotId = saved.links[0].snapshotId;
+      const snapshot = await api(env2, '/api/archives/' + snapshotId);
+      assert.equal(snapshot.status, 200);
+      snapshotUrl = snapshot.body.video.url;
+      const video = await api(env2, snapshotUrl);
+      assert.deepEqual(video.body, body);
+    } finally {
+      await reopened.close();
+    }
+    const thirdAdapter = createFakePlatformAdapter(async () => {
+      throw new Error('published copy must not download again');
+    });
+    const third = await openArchive({
+      vault,
+      vaultRoot: vault.rootPath(),
+      validateVideo: validatePlatformVideo,
+      platformAdapter: thirdAdapter
+    });
+    try {
+      const env3 = { JOURNAL: vault, ARCHIVE: third.capability };
+      const activity = await api(env3, `/api/messages/${id}/activity`);
+      assert.equal(activity.body.links[0].status, 'saved');
+      await sleep(120);
+      assert.equal(thirdAdapter.calls.length, 0);
+      const again = await api(env3, snapshotUrl);
+      assert.deepEqual(again.body, body);
+    } finally {
+      await third.close();
+    }
+  });
+
+  await t.test('下载中改写来源，迟到结果不发布并清理暂存', async t => {
+    const vaultDir = await tempDir(t, 'shiji-platform-stale-');
+    const vault = await openVault(vaultDir);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const adapter = createFakePlatformAdapter(async job => {
+      await gate;
+      return await stagePlatformBody(job, fakeMp4Bytes('S', 2048), { title: '迟到结果', expectAudio: true });
+    });
+    const archive = await openArchive({
+      vault,
+      vaultRoot: vault.rootPath(),
+      validateVideo: validatePlatformVideo,
+      platformAdapter: adapter
+    });
+    try {
+      const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+      const id = crypto.randomUUID();
+      const url = 'https://www.youtube.com/watch?v=fffffffffff';
+      const posted = await sendMessage(env, { id, text: '平台改写 ' + url });
+      assert.equal(posted.status, 201, JSON.stringify(posted.body));
+      const startedDeadline = Date.now() + 3000;
+      while (adapter.calls.length === 0 && Date.now() < startedDeadline) await sleep(10);
+      assert.equal(adapter.calls.length, 1);
+      const recordPath = path.join(vaultDir, 'records', id + '.md');
+      const raw = await readFile(recordPath, 'utf8');
+      await writeFile(recordPath, raw.replace(url, 'https://www.youtube.com/watch?v=ggggggggggg'));
+      release();
+      let jobState = null;
+      let jobCode = null;
+      const staleDeadline = Date.now() + 3000;
+      while (Date.now() < staleDeadline) {
+        try {
+          const db = new DatabaseSync(path.join(vaultDir, 'archives', 'state.sqlite'));
+          const row = db.prepare('SELECT state, error_code FROM archive_jobs').get();
+          db.close();
+          jobState = row?.state ?? null;
+          jobCode = row?.error_code ?? null;
+          if (jobState === 'stale' && jobCode === 'source_changed') break;
+        } catch {}
+        await sleep(20);
+      }
+      assert.equal(jobState, 'stale');
+      assert.equal(jobCode, 'source_changed');
+      assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+      assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'snapshots')), []);
+    } finally {
+      release();
+      await archive.close();
+    }
+  });
+});
+
+test('平台视频：直链占用视频名额时平台作品排队等待，取得名额后才调用工具', async t => {
+  const vaultDir = await tempDir(t, 'shiji-platform-reverse-');
+  const vault = await openVault(vaultDir);
+  const directBody = fakeMp4Bytes('Q', 2048);
+  const platformBody = fakeMp4Bytes('P', 2048);
+  let releaseDirect;
+  const gate = new Promise(resolve => { releaseDirect = resolve; });
+  const order = [];
+  const transport = createVideoTransport(options => {
+    const url = new URL(options.path, 'https://' + options.hostname);
+    if (url.pathname === '/direct.mp4') {
+      return {
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': String(directBody.length) },
+        body: directBody,
+        chunkSize: 512,
+        holdAfterBytes: 512,
+        holdGate: gate,
+        onDone: () => order.push('direct-done')
+      };
+    }
+    return { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  const adapter = createFakePlatformAdapter(async job => {
+    order.push('platform-adapter');
+    return await stagePlatformBody(job, platformBody, { title: '排队后的平台视频', expectAudio: true });
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    fetchArticle: (url, options) => fetchArticlePage(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    fetchImage: (url, options) => fetchImageResource(url, { ...options, lookup: transport.lookup, request: transport.request }),
+    validateVideo: validatePlatformVideo,
+    platformAdapter: adapter
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const directId = crypto.randomUUID();
+    const directPosted = await sendMessage(env, { id: directId, text: '直链 https://media.qatopic.dev/direct.mp4' });
+    assert.equal(directPosted.status, 201, JSON.stringify(directPosted.body));
+    const heldDeadline = Date.now() + 3000;
+    while (Date.now() < heldDeadline) {
+      const held = transport.responses.some(response =>
+        response.qaState.bytesSent >= 512 && !response.qaState.completed && !response.qaState.aborted);
+      if (held) break;
+      await sleep(10);
+    }
+    assert.ok(transport.responses.some(response =>
+      response.qaState.bytesSent >= 512 && !response.qaState.completed && !response.qaState.aborted));
+    const platformId = crypto.randomUUID();
+    const platformPosted = await sendMessage(env, {
+      id: platformId, text: '平台 https://www.youtube.com/watch?v=kkkkkkkkkkk'
+    });
+    assert.equal(platformPosted.status, 201, JSON.stringify(platformPosted.body));
+    await sleep(120);
+    assert.equal(adapter.calls.length, 0, '视频名额被直链占用时不得调用平台工具');
+    const waiting = await api(env, `/api/messages/${platformId}/activity`);
+    assert.ok(['running', 'pending'].includes(waiting.body.links[0].status));
+    assert.equal(waiting.body.links[0].snapshotId, undefined);
+    releaseDirect();
+    const saved = await waitForLink(env, platformId, link => link.status === 'saved', 5000);
+    assert.equal(saved.links[0].kind, 'video');
+    const directSaved = await waitForLink(env, directId, link => link.status === 'saved', 5000);
+    assert.equal(directSaved.links[0].kind, 'video');
+    assert.equal(adapter.calls.length, 1);
+    assert.deepEqual(order, ['direct-done', 'platform-adapter']);
+    assert.equal(transport.requests.filter(request => request.path === '/direct.mp4').length, 1);
+    assert.deepEqual(await readdir(path.join(vaultDir, 'archives', 'staging')), []);
+  } finally {
+    releaseDirect();
+    await archive.close();
+  }
+});
+
+function startFakeConnectUpstream(onConnect) {
+  const sockets = new Set();
+  const connects = [];
+  const ends = [];
+  const closes = [];
+  const server = http.createServer();
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  server.on('connect', (request, clientSocket, head) => {
+    sockets.add(clientSocket);
+    clientSocket.once('close', () => {
+      sockets.delete(clientSocket);
+      closes.push(request.url);
+    });
+    clientSocket.once('end', () => ends.push(request.url));
+    clientSocket.once('error', () => {});
+    connects.push({ authority: request.url, headers: request.headers });
+    onConnect?.({ request, clientSocket, head, connects });
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      resolve({
+        port,
+        connects,
+        ends,
+        closes,
+        sockets,
+        async close() {
+          for (const socket of sockets) {
+            try { socket.destroy(); } catch {}
+          }
+          sockets.clear();
+          await new Promise(done => {
+            try { server.close(() => done()); } catch { done(); }
+          });
+        }
+      });
+    });
+  });
+}
+
+function openProxyConnect(proxyUrl, authority) {
+  return new Promise((resolve, reject) => {
+    const port = Number(new URL(proxyUrl).port);
+    const socket = net.connect(port, '127.0.0.1', () => {
+      socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+    });
+    let buffer = Buffer.alloc(0);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(new Error('proxy connect timeout'));
+    }, 3000);
+    timer.unref?.();
+    const onData = chunk => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const end = buffer.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.removeListener('data', onData);
+      const header = buffer.subarray(0, end).toString('latin1');
+      resolve({
+        socket,
+        header,
+        statusLine: header.split('\r\n')[0] ?? '',
+        rest: buffer.subarray(end + 4)
+      });
+    };
+    socket.on('data', onData);
+    socket.once('error', error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+async function expectProxyStatus(proxyUrl, authority, statusLine) {
+  const result = await openProxyConnect(proxyUrl, authority);
+  result.socket.destroy();
+  assert.equal(result.statusLine, statusLine);
+}
+
+function startMockDns(handler) {
+  return new Promise((resolve, reject) => {
+    const socket = dgram.createSocket('udp4');
+    socket.on('message', (message, rinfo) => {
+      try {
+        const id = message.subarray(0, 2);
+        let offset = 12;
+        const labels = [];
+        while (offset < message.length && message[offset] !== 0) {
+          const length = message[offset];
+          labels.push(message.subarray(offset + 1, offset + 1 + length).toString('ascii'));
+          offset += 1 + length;
+        }
+        offset += 1;
+        const qtype = message.readUInt16BE(offset);
+        const question = message.subarray(12, offset + 4);
+        const host = labels.join('.').toLowerCase();
+        const result = handler(host, qtype) ?? {};
+        const rcode = Number.isInteger(result.rcode) ? result.rcode : 0;
+        const header = Buffer.alloc(12);
+        id.copy(header, 0);
+        header.writeUInt16BE(0x8180 | rcode, 2);
+        header.writeUInt16BE(1, 4);
+        const answers = qtype === 1 && Array.isArray(result.addresses) ? result.addresses : [];
+        const encoded = [];
+        for (const address of answers) {
+          const octets = String(address).split('.').map(Number);
+          if (octets.length !== 4 || octets.some(value => !Number.isInteger(value) || value < 0 || value > 255)) continue;
+          const answer = Buffer.alloc(16);
+          answer.writeUInt16BE(0xc00c, 0);
+          answer.writeUInt16BE(1, 2);
+          answer.writeUInt16BE(1, 4);
+          answer.writeUInt32BE(60, 6);
+          answer.writeUInt16BE(4, 10);
+          for (let index = 0; index < 4; index++) answer[12 + index] = octets[index];
+          encoded.push(answer);
+        }
+        header.writeUInt16BE(encoded.length, 6);
+        socket.send(Buffer.concat([header, question, ...encoded]), rinfo.port, rinfo.address);
+      } catch {}
+    });
+    socket.once('error', reject);
+    socket.bind(0, '127.0.0.1', () => resolve({
+      port: socket.address().port,
+      close: () => new Promise(done => {
+        try { socket.close(() => done()); } catch { done(); }
+      })
+    }));
+  });
+}
+
+test('平台受限代理 mihomo 模式：固定回环 DNS 与上游 CONNECT、校验全部地址、保留 Host/SNI、失败不降级与清理', async t => {
+  assert.deepEqual([...MIHOMO_DNS_SERVERS], ['127.0.0.1:1053']);
+  assert.deepEqual({ ...MIHOMO_UPSTREAM }, { host: '127.0.0.1', port: 7890 });
+  assert.equal(JSON.stringify({ MIHOMO_DNS_SERVERS, MIHOMO_UPSTREAM }).includes('9090'), false);
+
+  await t.test('HTTPS 与 HTTP 均经上游 CONNECT 且仅发送校验 IP:port，保留 SNI 与 Host，不触发直连', async t => {
+    const rawRequests = [];
+    const upstream = await startFakeConnectUpstream(({ request, clientSocket, head }) => {
+      if (request.url.endsWith(':80')) {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        let data = head?.length ? head.toString('latin1') : '';
+        const maybeRespond = () => {
+          if (!data.includes('\r\n\r\n')) return;
+          rawRequests.push(data);
+          clientSocket.write('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+          clientSocket.end();
+        };
+        clientSocket.on('data', chunk => {
+          data += chunk.toString('latin1');
+          maybeRespond();
+        });
+        maybeRespond();
+        return;
+      }
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) clientSocket.write(head);
+      clientSocket.on('data', chunk => clientSocket.write(chunk));
+    });
+    t.after(() => upstream.close());
+    const lookups = [];
+    const directConnects = [];
+    const proxy = await createRestrictedProxy({
+      lookup: async () => { throw new Error('system lookup must not run'); },
+      connect: () => { directConnects.push('direct'); throw new Error('direct connect must not run'); },
+      timeoutMs: 1000,
+      mihomo: {
+        resolve: async host => {
+          lookups.push(host);
+          if (host === 'allowed.qatopic.dev' || host === 'www.youtube.com') {
+            return [{ address: '93.184.216.34', family: 4 }];
+          }
+          return [];
+        },
+        upstream: { host: '127.0.0.1', port: upstream.port }
+      }
+    });
+    t.after(() => proxy.close());
+
+    const tunnel = await openProxyConnect(proxy.url, 'allowed.qatopic.dev:443');
+    assert.equal(tunnel.statusLine, 'HTTP/1.1 200 Connection Established');
+    tunnel.socket.write(Buffer.from('TLS-CLIENT-HELLO-SNI', 'latin1'));
+    const echoed = await new Promise((resolve, reject) => {
+      let data = '';
+      const timer = setTimeout(() => reject(new Error('echo timeout')), 1500);
+      tunnel.socket.on('data', chunk => {
+        data += chunk.toString('latin1');
+        if (data.includes('TLS-CLIENT-HELLO-SNI')) {
+          clearTimeout(timer);
+          resolve(data);
+        }
+      });
+      tunnel.socket.once('error', error => {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    assert.equal(echoed, 'TLS-CLIENT-HELLO-SNI');
+    tunnel.socket.destroy();
+    assert.equal(upstream.connects[0].authority, '93.184.216.34:443');
+    assert.equal(upstream.connects[0].headers.host, '93.184.216.34:443');
+
+    const httpResponse = await new Promise((resolve, reject) => {
+      const request = http.request({
+        host: '127.0.0.1',
+        port: Number(new URL(proxy.url).port),
+        method: 'GET',
+        path: 'http://www.youtube.com/watch?v=abc',
+        headers: { host: 'www.youtube.com' }
+      }, response => {
+        let body = '';
+        response.on('data', chunk => { body += chunk; });
+        response.on('end', () => resolve({ status: response.statusCode, body }));
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    assert.deepEqual(httpResponse, { status: 200, body: 'ok' });
+    assert.ok(upstream.connects.some(item => item.authority === '93.184.216.34:80'));
+    assert.equal(rawRequests.length, 1);
+    assert.match(rawRequests[0], /^GET \/watch\?v=abc HTTP\/1\.1\r\n/u);
+    assert.match(rawRequests[0], /\r\nhost: www\.youtube\.com\r\n/iu);
+    assert.deepEqual(lookups, ['allowed.qatopic.dev', 'www.youtube.com']);
+    assert.deepEqual(directConnects, []);
+  });
+
+  await t.test('校验失败、上游拒绝、超时与客户端取消均失败不降级并收干净', async t => {
+    const echo = await startFakeConnectUpstream(({ clientSocket }) => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      clientSocket.on('data', chunk => clientSocket.write(chunk));
+    });
+    t.after(() => echo.close());
+    const directLookups = [];
+    const directConnects = [];
+    const proxy = await createRestrictedProxy({
+      lookup: async () => { directLookups.push('lookup'); return [{ address: '93.184.216.34', family: 4 }]; },
+      connect: () => { directConnects.push('connect'); return new PassThrough(); },
+      timeoutMs: 600,
+      mihomo: {
+        resolve: async host => {
+          if (host === 'mixed.qatopic.dev') return [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.5', family: 4 }];
+          if (host === 'private.qatopic.dev') return [{ address: '10.0.0.5', family: 4 }];
+          if (host === 'empty.qatopic.dev') return [];
+          if (host === 'nxdomain.qatopic.dev') throw Object.assign(new Error('nx'), { code: 'ENOTFOUND' });
+          if (host === 'dnsdown.qatopic.dev') throw Object.assign(new Error('down'), { code: 'ECONNREFUSED' });
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        upstream: { host: '127.0.0.1', port: echo.port }
+      }
+    });
+    t.after(() => proxy.close());
+    await expectProxyStatus(proxy.url, 'mixed.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'private.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'empty.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'nxdomain.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'dnsdown.qatopic.dev:443', 'HTTP/1.1 502 Bad Gateway');
+    assert.equal(echo.connects.length, 0);
+    const denials = proxy.denials();
+    assert.ok(denials.includes('blocked_address'));
+    assert.ok(denials.includes('dns_failed'));
+    assert.ok(denials.includes('mihomo_unavailable'));
+    assert.deepEqual(directLookups, []);
+    assert.deepEqual(directConnects, []);
+
+    const reject = await startFakeConnectUpstream(({ clientSocket }) => {
+      clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    });
+    t.after(() => reject.close());
+    const rejectProxy = await createRestrictedProxy({
+      timeoutMs: 600,
+      mihomo: {
+        resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        upstream: { host: '127.0.0.1', port: reject.port }
+      }
+    });
+    t.after(() => rejectProxy.close());
+    await expectProxyStatus(rejectProxy.url, 'www.youtube.com:443', 'HTTP/1.1 502 Bad Gateway');
+    assert.ok(rejectProxy.denials().includes('mihomo_unavailable'));
+    const failedHttp = await new Promise((resolve, reject) => {
+      const request = http.request({
+        host: '127.0.0.1', port: Number(new URL(rejectProxy.url).port), method: 'GET',
+        path: 'http://www.youtube.com/x', headers: { host: 'www.youtube.com' }
+      }, response => {
+        response.resume();
+        response.on('end', () => resolve(response.statusCode));
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    assert.equal(failedHttp, 502);
+
+    const hang = await startFakeConnectUpstream(({ clientSocket }) => { clientSocket.resume(); });
+    t.after(() => hang.close());
+    const hangProxy = await createRestrictedProxy({
+      timeoutMs: 120,
+      mihomo: {
+        resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        upstream: { host: '127.0.0.1', port: hang.port }
+      }
+    });
+    t.after(() => hangProxy.close());
+    await expectProxyStatus(hangProxy.url, 'www.youtube.com:443', 'HTTP/1.1 502 Bad Gateway');
+    assert.ok(hangProxy.denials().includes('mihomo_unavailable'));
+    const hangEndDeadline = Date.now() + 1000;
+    while (hang.ends.length + hang.closes.length === 0 && Date.now() < hangEndDeadline) await sleep(10);
+    assert.equal(hang.ends.length + hang.closes.length, 1);
+
+    const cancelHang = await startFakeConnectUpstream(({ clientSocket }) => { clientSocket.resume(); });
+    t.after(() => cancelHang.close());
+    const cancelProxy = await createRestrictedProxy({
+      timeoutMs: 1500,
+      mihomo: {
+        resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        upstream: { host: '127.0.0.1', port: cancelHang.port }
+      }
+    });
+    t.after(() => cancelProxy.close());
+    const port = Number(new URL(cancelProxy.url).port);
+    await new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1', () => {
+        socket.write('CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n');
+      });
+      const deadline = Date.now() + 1500;
+      const timer = setInterval(() => {
+        if (cancelHang.connects.length > 0) {
+          clearInterval(timer);
+          socket.destroy();
+          resolve();
+        } else if (Date.now() > deadline) {
+          clearInterval(timer);
+          socket.destroy();
+          reject(new Error('upstream connect not observed'));
+        }
+      }, 10);
+      socket.on('error', () => {});
+    });
+    await sleep(80);
+    const cancelEndDeadline = Date.now() + 1000;
+    while (cancelHang.ends.length + cancelHang.closes.length === 0 && Date.now() < cancelEndDeadline) await sleep(10);
+    assert.equal(cancelHang.ends.length + cancelHang.closes.length, 1);
+    assert.equal(cancelProxy.denials().length, 0);
+  });
+
+  await t.test('未注入解析器时使用指定回环 DNS 服务器查询 A/AAAA 并校验全部地址', async t => {
+    const answers = new Map([
+      ['allowed.qatopic.dev', ['93.184.216.34']],
+      ['private.qatopic.dev', ['10.0.0.5']],
+      ['mixed.qatopic.dev', ['93.184.216.34', '10.0.0.5']]
+    ]);
+    const dns = await startMockDns(host => {
+      if (host === 'missing.qatopic.dev') return { rcode: 3 };
+      return { addresses: answers.get(host) ?? [] };
+    });
+    t.after(() => dns.close());
+    const upstream = await startFakeConnectUpstream(({ clientSocket }) => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    });
+    t.after(() => upstream.close());
+    const proxy = await createRestrictedProxy({
+      lookup: async () => { throw new Error('system lookup must not run'); },
+      connect: () => { throw new Error('direct connect must not run'); },
+      timeoutMs: 800,
+      mihomo: {
+        dnsServers: [`127.0.0.1:${dns.port}`],
+        upstream: { host: '127.0.0.1', port: upstream.port }
+      }
+    });
+    t.after(() => proxy.close());
+    const tunnel = await openProxyConnect(proxy.url, 'allowed.qatopic.dev:443');
+    assert.equal(tunnel.statusLine, 'HTTP/1.1 200 Connection Established');
+    tunnel.socket.destroy();
+    assert.equal(upstream.connects[0].authority, '93.184.216.34:443');
+    await expectProxyStatus(proxy.url, 'private.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'mixed.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    await expectProxyStatus(proxy.url, 'missing.qatopic.dev:443', 'HTTP/1.1 403 Forbidden');
+    assert.ok(proxy.denials().includes('blocked_address'));
+    assert.ok(proxy.denials().includes('dns_failed'));
+
+    await dns.close();
+    const downProxy = await createRestrictedProxy({
+      timeoutMs: 220,
+      mihomo: {
+        dnsServers: [`127.0.0.1:${dns.port}`],
+        upstream: { host: '127.0.0.1', port: upstream.port }
+      }
+    });
+    t.after(() => downProxy.close());
+    await expectProxyStatus(downProxy.url, 'allowed.qatopic.dev:443', 'HTTP/1.1 502 Bad Gateway');
+    assert.ok(downProxy.denials().includes('mihomo_unavailable'));
+  });
+});
+
+const SYNTH_COOKIE_TEXT = [
+  '# Netscape HTTP Cookie File',
+  '.youtube.com\tTRUE\t/\tTRUE\t1800000000\tSYNTH_SID\tSYNTH_VALUE_123',
+  '#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSID\tSYNTH_VALUE_456',
+  ''
+].join('\n');
+
+async function writeCookieSource(t, content, { mode = 0o600 } = {}) {
+  const dir = await tempDir(t, 'shiji-cookie-source-');
+  const file = path.join(dir, 'cookies.txt');
+  await writeFile(file, content, { mode });
+  try { await chmod(file, mode); } catch {}
+  return { dir, file };
+}
+
+test('YouTube 登录文件纯校验：Netscape 格式、域范围、大小与拒绝任意域/过宽域', () => {
+  assert.equal(YOUTUBE_COOKIES_MAX_BYTES, 64 * 1024);
+  assert.equal(isYoutubeCookieDomain('youtube.com'), true);
+  assert.equal(isYoutubeCookieDomain('.youtube.com'), true);
+  assert.equal(isYoutubeCookieDomain('www.youtube.com'), true);
+  assert.equal(isYoutubeCookieDomain('.m.youtube.com'), true);
+  assert.equal(isYoutubeCookieDomain('#HttpOnly_.youtube.com'), true);
+  for (const rejected of [
+    '.google.com', '.com', 'com', 'youtube.com.evil.com', 'evil-youtube.com', 'notyoutube.com',
+    'youtu.be', '*.youtube.com', '127.0.0.1', '[::1]', '', '.', '..youtube.com', 'youtube..com',
+    'youtube.com.', ' youtube.com ', '.youtube.com.evil', '#HttpOnly_evil.com'
+  ]) {
+    assert.equal(isYoutubeCookieDomain(rejected), false, rejected);
+  }
+  assert.deepEqual(validateYouTubeCookieText(SYNTH_COOKIE_TEXT), { ok: true, count: 2 });
+  const bomAndCrlf = '﻿# Netscape HTTP Cookie File\r\n\r\n# comment\r\nwww.youtube.com\tTRUE\t/\tFALSE\t0\tA\t1\r\nm.youtube.com\tfalse\t/feed\tfalse\t123\tB\t2\r\n';
+  assert.deepEqual(validateYouTubeCookieText(bomAndCrlf), { ok: true, count: 2 });
+  assert.deepEqual(validateYouTubeCookieText(''), { ok: false, reason: 'empty' });
+  assert.deepEqual(validateYouTubeCookieText('# Netscape HTTP Cookie File\n# only comment\n\n'), { ok: false, reason: 'empty' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tvalue\textra\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tSID\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tYES\t/\tTRUE\t0\tSID\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tYES\t0\tSID\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\tfeed\tTRUE\t0\tSID\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t-1\tSID\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\t\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tBAD NAME\tvalue\n'), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText(`.youtube.com\tTRUE\t/\tTRUE\t0\tSID\t${'a'.repeat(4097)}\n`), { ok: false, reason: 'format' });
+  assert.deepEqual(validateYouTubeCookieText('.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0000ue\n'), { ok: false, reason: 'format' });
+  for (const controlSample of [
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0001ue\n',
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u001fue\n',
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u007fue\n',
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0085ue\n',
+    '.youtube.com\tTRUE\t/\tTRUE\t0\tSI\u0001D\tvalue\n',
+    '.youtube.com\tTRUE\t/\u0001\tTRUE\t0\tSID\tvalue\n'
+  ]) {
+    assert.deepEqual(validateYouTubeCookieText(controlSample), { ok: false, reason: 'format' }, JSON.stringify(controlSample));
+  }
+  assert.deepEqual(validateYouTubeCookieText(`.youtube.com\tTRUE\t/\tTRUE\t0\tSID\t${'a'.repeat(YOUTUBE_COOKIES_MAX_BYTES)}\n`), { ok: false, reason: 'size' });
+  assert.deepEqual(validateYouTubeCookieText('.google.com\tTRUE\t/\tTRUE\t0\tSID\tx\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\ty\n'), { ok: false, reason: 'domain' });
+  assert.deepEqual(validateYouTubeCookieText('.com\tTRUE\t/\tTRUE\t0\tSID\tx\n'), { ok: false, reason: 'domain' });
+});
+
+test('YouTube 专用登录文件：合成有效文件只读复制到私有临时目录并清理，非 YouTube 不读取', async t => {
+  const source = await writeCookieSource(t, SYNTH_COOKIE_TEXT);
+  const staging = await makePlatformStaging(t, 'shiji-platform-cookie-ok-');
+  const stagingReal = await realpath(staging);
+  const fakeBody = fakeMp4Bytes('C', 2048);
+  const observed = [];
+  const tool = createFakePlatformTool({
+    metadataSequence: [async ({ invocation }) => {
+      observed.push({ phase: 'metadata', args: [...invocation.args] });
+      return platformMetadataFor();
+    }],
+    download: async ({ invocation, template, close }) => {
+      observed.push({ phase: 'download', args: [...invocation.args] });
+      const cookieIndex = invocation.args.indexOf('--cookies');
+      assert.ok(cookieIndex >= 0);
+      const copyPath = invocation.args[cookieIndex + 1];
+      assert.notEqual(copyPath, source.file);
+      assert.ok(copyPath.startsWith(path.join(stagingReal, 'work') + path.sep));
+      assert.equal(await readFile(copyPath, 'utf8'), SYNTH_COOKIE_TEXT);
+      await writeFile(template, fakeBody);
+      close(0, null);
+    }
+  });
+  const result = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: tool.spawn, youtubeCookies: source.file
+  }).download(platformAdapterJob(staging));
+  assert.equal(result.status, 'staged', JSON.stringify(result));
+  assert.equal(observed.length, 2);
+  for (const call of observed) {
+    const cookieIndex = call.args.indexOf('--cookies');
+    assert.ok(cookieIndex >= 0);
+    assert.ok(call.args[cookieIndex + 1].startsWith(path.join(stagingReal, 'work') + path.sep));
+    assert.equal(call.args.includes(source.file), false);
+  }
+  const copyPath = observed[0].args[observed[0].args.indexOf('--cookies') + 1];
+  assert.equal(await lstat(copyPath).catch(() => null), null);
+  assert.equal(JSON.stringify(result).includes(source.file), false);
+  assert.equal(JSON.stringify(result).includes('SYNTH_VALUE'), false);
+  assert.equal(JSON.stringify(result).includes('Netscape'), false);
+  assert.equal(await readFile(source.file, 'utf8'), SYNTH_COOKIE_TEXT);
+  assert.deepEqual(await readdir(staging), ['platform.mp4']);
+
+  const douyinStaging = await makePlatformStaging(t, 'shiji-platform-cookie-douyin-');
+  const douyinTool = createFakePlatformTool({
+    metadataSequence: [platformMetadataFor()],
+    download: async ({ invocation, template, close }) => {
+      assert.equal(invocation.args.includes('--cookies'), false);
+      await writeFile(template, fakeMp4Bytes('Y', 1024));
+      close(0, null);
+    }
+  });
+  const douyinResult = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp',
+    spawn: douyinTool.spawn,
+    youtubeCookies: path.join(stagingReal, 'missing-cookies.txt')
+  }).download(platformAdapterJob(douyinStaging, {
+    url: 'https://www.douyin.com/video/7300000000000000001',
+    platform: 'douyin',
+    workId: '7300000000000000001',
+    originalUrl: 'https://www.douyin.com/video/7300000000000000001'
+  }));
+  assert.equal(douyinResult.status, 'staged', JSON.stringify(douyinResult));
+  for (const call of douyinTool.invocations) assert.equal(call.args.includes('--cookies'), false);
+  assert.deepEqual(await readdir(douyinStaging), ['platform.mp4']);
+});
+
+test('YouTube 登录文件校验失败安全失败：路径、缺失、目录、权限、大小、符号链接、格式与域范围', async t => {
+  const valid = await writeCookieSource(t, SYNTH_COOKIE_TEXT);
+  const invalidCases = [
+    { name: 'relative', value: 'cookies.txt' },
+    { name: 'missing', value: path.join(await tempDir(t, 'shiji-cookie-missing-'), 'nope.txt') },
+    { name: 'directory', value: await tempDir(t, 'shiji-cookie-dir-') },
+    { name: 'format', value: (await writeCookieSource(t, 'not a netscape cookie file\n')).file },
+    { name: 'foreign', value: (await writeCookieSource(t, '.google.com\tTRUE\t/\tTRUE\t0\tSID\tx\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\ty\n')).file },
+    { name: 'broad', value: (await writeCookieSource(t, '.com\tTRUE\t/\tTRUE\t0\tSID\tx\n')).file },
+    { name: 'oversize', value: (await writeCookieSource(t, `.youtube.com\tTRUE\t/\tTRUE\t0\tSID\t${'a'.repeat(YOUTUBE_COOKIES_MAX_BYTES)}\n`)).file },
+    { name: 'nul', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0000ue\n')).file },
+    { name: 'control-value', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\u0001ue\n')).file },
+    { name: 'control-name', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\tTRUE\t0\tSI\u0001D\tvalue\n')).file },
+    { name: 'control-path', value: (await writeCookieSource(t, '.youtube.com\tTRUE\t/\u0001\tTRUE\t0\tSID\tvalue\n')).file }
+  ];
+  const linkPath = path.join(await tempDir(t, 'shiji-cookie-link-'), 'link.txt');
+  try {
+    await symlink(valid.file, linkPath);
+    invalidCases.push({ name: 'symlink', value: linkPath });
+  } catch {}
+  if (process.platform !== 'win32') {
+    const open = await writeCookieSource(t, SYNTH_COOKIE_TEXT, { mode: 0o644 });
+    invalidCases.push({ name: 'permissions', value: open.file });
+  }
+  for (const item of invalidCases) {
+    const staging = await makePlatformStaging(t, `shiji-platform-cookie-invalid-${item.name}-`);
+    const tool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download: async ({ template, close }) => {
+        await writeFile(template, fakeMp4Bytes('I', 1024));
+        close(0, null);
+      }
+    });
+    const result = await createPlatformAdapter({
+      ytdlpPath: 'fake-yt-dlp', spawn: tool.spawn, youtubeCookies: item.value
+    }).download(platformAdapterJob(staging));
+    assert.deepEqual(result, { status: 'failed', reason: 'youtube_cookies_invalid', retryable: false }, item.name);
+    assert.equal(tool.invocations.length, 0, item.name);
+    assert.deepEqual(await readdir(staging), [], item.name);
+    assert.equal(JSON.stringify(result).includes(item.value), false, item.name);
+  }
+});
+
+test('YouTube 登录验证与登录文件错误分类：匿名可重试提示、无效安全失败、不泄露路径与 stderr', async t => {
+  const loginStderr = 'ERROR: [youtube] abc: Sign in to confirm you\'re not a bot. Use --cookies-from-browser or --cookies for the authentication.\n';
+  const stagingAnon = await makePlatformStaging(t, 'shiji-platform-login-anon-');
+  const toolAnon = createFakePlatformTool({ metadataSequence: [{ exitCode: 1, stderr: loginStderr }] });
+  const anonymous = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: toolAnon.spawn })
+    .download(platformAdapterJob(stagingAnon));
+  assert.deepEqual(anonymous, { status: 'failed', reason: 'youtube_login_required', retryable: true });
+  assert.equal(JSON.stringify(anonymous).includes('Sign in'), false);
+  assert.equal(JSON.stringify(anonymous).includes('cookies-from-browser'), false);
+  assert.equal(toolAnon.invocations.length, 1);
+  assert.deepEqual(await readdir(stagingAnon), []);
+
+  const source = await writeCookieSource(t, SYNTH_COOKIE_TEXT);
+  const stagingExpired = await makePlatformStaging(t, 'shiji-platform-login-expired-');
+  const toolExpired = createFakePlatformTool({ metadataSequence: [{ exitCode: 1, stderr: loginStderr }] });
+  const expired = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: toolExpired.spawn, youtubeCookies: source.file
+  }).download(platformAdapterJob(stagingExpired));
+  assert.deepEqual(expired, { status: 'failed', reason: 'youtube_login_required', retryable: true });
+  assert.equal(JSON.stringify(expired).includes(source.file), false);
+  assert.equal(JSON.stringify(expired).includes('SYNTH_VALUE'), false);
+  assert.equal(toolExpired.invocations.length, 1);
+  assert.deepEqual(await readdir(stagingExpired), []);
+
+  const stagingDownload = await makePlatformStaging(t, 'shiji-platform-login-download-');
+  const toolDownload = createFakePlatformTool({
+    metadataSequence: [platformMetadataFor()],
+    download: async ({ child, close }) => {
+      child.stderr.emit('data', Buffer.from(loginStderr));
+      close(1, null);
+    }
+  });
+  const downloadLogin = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: toolDownload.spawn })
+    .download(platformAdapterJob(stagingDownload));
+  assert.deepEqual(downloadLogin, { status: 'failed', reason: 'youtube_login_required', retryable: true });
+  assert.equal(toolDownload.invocations.length, 2);
+  assert.deepEqual(await readdir(stagingDownload), []);
+
+  const stagingCookieError = await makePlatformStaging(t, 'shiji-platform-cookie-tool-error-');
+  const cookieErrorStderr = 'ERROR: does not look like a Netscape format cookies file\n';
+  const toolCookieError = createFakePlatformTool({ metadataSequence: [{ exitCode: 1, stderr: cookieErrorStderr }] });
+  const cookieError = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: toolCookieError.spawn, youtubeCookies: source.file
+  }).download(platformAdapterJob(stagingCookieError));
+  assert.deepEqual(cookieError, { status: 'failed', reason: 'youtube_cookies_invalid', retryable: false });
+  assert.equal(JSON.stringify(cookieError).includes(source.file), false);
+  assert.equal(JSON.stringify(cookieError).includes('Netscape'), false);
+  assert.deepEqual(await readdir(stagingCookieError), []);
+
+  const stagingDouyin = await makePlatformStaging(t, 'shiji-platform-login-douyin-');
+  const toolDouyin = createFakePlatformTool({ metadataSequence: [{ exitCode: 1, stderr: loginStderr }] });
+  const douyinLogin = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: toolDouyin.spawn })
+    .download(platformAdapterJob(stagingDouyin, {
+      url: 'https://www.douyin.com/video/7300000000000000001',
+      platform: 'douyin',
+      workId: '7300000000000000001',
+      originalUrl: 'https://www.douyin.com/video/7300000000000000001'
+    }));
+  assert.deepEqual(douyinLogin, { status: 'failed', reason: 'platform_failed', retryable: true });
+  assert.deepEqual(await readdir(stagingDouyin), []);
+});
+
+test('平台适配器视频出口开关：仅显式开启时向受限代理传递 mihomo，默认不变', async t => {
+  const captured = [];
+  const fakeProxy = { url: 'http://127.0.0.1:1', denials: () => [], close: async () => {} };
+  const runWith = async (videoMihomo, prefix) => {
+    const staging = await makePlatformStaging(t, prefix);
+    const tool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download: async ({ template, close }) => {
+        await writeFile(template, fakeMp4Bytes('M', 1024));
+        close(0, null);
+      }
+    });
+    const result = await createPlatformAdapter({
+      ytdlpPath: 'fake-yt-dlp',
+      spawn: tool.spawn,
+      videoMihomo,
+      createProxy: async options => {
+        captured.push(options);
+        return fakeProxy;
+      }
+    }).download(platformAdapterJob(staging));
+    assert.equal(result.status, 'staged', JSON.stringify(result));
+  };
+  await runWith(true, 'shiji-platform-mihomo-on-');
+  assert.equal(captured.at(-1).mihomo, true);
+  await runWith(false, 'shiji-platform-mihomo-off-');
+  assert.equal(Object.hasOwn(captured.at(-1), 'mihomo'), false);
+  const previous = process.env.JOURNAL_VIDEO_MIHOMO;
+  process.env.JOURNAL_VIDEO_MIHOMO = '1';
+  try {
+    await runWith(undefined, 'shiji-platform-mihomo-env-');
+    assert.equal(captured.at(-1).mihomo, true);
+  } finally {
+    if (previous === undefined) delete process.env.JOURNAL_VIDEO_MIHOMO;
+    else process.env.JOURNAL_VIDEO_MIHOMO = previous;
+  }
+});
+
+test('平台视频：YouTube 登录相关失败原因码经活动接口准确返回且不泄露路径或内容', async t => {
+  const vaultDir = await tempDir(t, 'shiji-platform-login-reason-');
+  const vault = await openVault(vaultDir);
+  const adapter = createFakePlatformAdapter(async job => {
+    if (job.workId === 'yyyyyyyyyyy') return { status: 'failed', reason: 'youtube_login_required', retryable: true };
+    if (job.workId === 'zzzzzzzzzzz') return { status: 'failed', reason: 'youtube_cookies_invalid', retryable: false };
+    return { status: 'failed', reason: 'platform_metadata_too_large', retryable: false };
+  });
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    validateVideo: validatePlatformVideo,
+    platformAdapter: adapter
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const id = crypto.randomUUID();
+    const posted = await sendMessage(env, {
+      id,
+      text: '登录 https://www.youtube.com/watch?v=yyyyyyyyyyy 文件 https://www.youtube.com/watch?v=zzzzzzzzzzz 上限 https://www.youtube.com/watch?v=xxxxxxxxxxx'
+    });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    const failed = await waitForLink(env, id, link => link.status === 'failed', 5000);
+    const login = failed.links.find(link => link.linkIndex === 0);
+    const invalid = failed.links.find(link => link.linkIndex === 1);
+    const tooLarge = failed.links.find(link => link.linkIndex === 2);
+    assert.equal(login.errorCode, 'youtube_login_required');
+    assert.match(login.reason, /登录验证/u);
+    assert.match(login.reason, /重试/u);
+    assert.equal(login.canRetry, true);
+    assert.equal(invalid.errorCode, 'youtube_cookies_invalid');
+    assert.match(invalid.reason, /登录文件不可用/u);
+    assert.equal(tooLarge.errorCode, 'platform_metadata_too_large');
+    assert.match(tooLarge.reason, /元数据/u);
+    assert.match(tooLarge.reason, /上限/u);
+    assert.equal(JSON.stringify(failed).includes('/home/'), false);
+    assert.equal(JSON.stringify(failed).includes('cookies.txt'), false);
+  } finally {
+    await archive.close();
+  }
+});
+
+test('平台元数据选择性输出与 128 MiB 有界处理：仅必要字段、投影解析、安全分类、严格边界和注入测试', async t => {
+  const MIB = 1024 * 1024;
+  assert.equal(PLATFORM_ADAPTER_LIMITS.metadataStdoutLimitBytes, 128 * MIB);
+  assert.equal(PLATFORM_ADAPTER_LIMITS.downloadOutputLimitBytes, 64 * 1024);
+  assert.equal(PLATFORM_ADAPTER_LIMITS.stderrLimitBytes, 64 * 1024);
+  assert.equal(Object.hasOwn(PLATFORM_ADAPTER_LIMITS, 'stdoutLimitBytes'), false);
+
+  assert.deepEqual(parsePlatformMetadataOutput('PLAYLIST\t{"_type":"playlist"}\n'),
+    { ok: false, code: 'unsupported_target' });
+  assert.deepEqual(
+    parsePlatformMetadataOutput('INFO\t{"_type":"video","title":"A"}\nFORMATS\t[]\nINFO\t{"_type":"video","title":"B"}\nFORMATS\t[]\n'),
+    { ok: false, code: 'unsupported_target' }
+  );
+  assert.deepEqual(parsePlatformMetadataOutput('INFO\t{"_type":"playlist","entries":[]}\nFORMATS\t[]\n'),
+    { ok: false, code: 'unsupported_target' });
+  assert.deepEqual(parsePlatformMetadataOutput('INFO\t{"title":"A"}\nFORMATS\t['),
+    { ok: false, code: 'invalid' });
+  const parsedCompact = parsePlatformMetadataOutput(
+    'INFO\t{"_type":"video","title":"A","duration":3}\nFORMATS\t[{"format_id":"v720","width":1280,"height":720}]\n'
+  );
+  assert.equal(parsedCompact.ok, true);
+  assert.equal(parsedCompact.metadata.title, 'A');
+  assert.equal(parsedCompact.metadata.formats.length, 1);
+
+  const largeTitle = '合成标题🎬 ' + '中'.repeat(5000) + ' 尾部';
+  const metadataWithUnused = platformMetadataFor({
+    title: largeTitle,
+    description: 'secret-description-' + 'x'.repeat(2 * MIB),
+    thumbnail: 'secret-thumbnail',
+    formats: platformFormatsFor([720]).map(format => ({
+      ...format, url: 'https://signed.qatopic.dev/?token=secret-token',
+      http_headers: { Authorization: 'secret-header' }
+    }))
+  });
+  const projected = projectPlatformMetadata(metadataWithUnused);
+  const largeBuffer = Buffer.from(projected, 'utf8');
+  assert.ok(largeBuffer.length < 64 * 1024 && largeBuffer.length > 1024);
+  assert.equal(projected.includes('secret'), false);
+  const limit = largeBuffer.length;
+  const splitAt = largeBuffer.indexOf(Buffer.from('中', 'utf8')) + 1;
+  assert.ok(splitAt > 0);
+  const largeChunks = [largeBuffer.subarray(0, splitAt), largeBuffer.subarray(splitAt, splitAt + 777)];
+  for (let offset = splitAt + 777; offset < largeBuffer.length; offset += 4096) {
+    largeChunks.push(largeBuffer.subarray(offset, Math.min(largeBuffer.length, offset + 4096)));
+  }
+  const largeStaging = await makePlatformStaging(t, 'shiji-platform-large-metadata-');
+  const largeTool = createFakePlatformTool({
+    metadataSequence: [{ chunks: largeChunks, stopWhenKilled: true }],
+    download: async ({ template, close }) => {
+      await writeFile(template, fakeMp4Bytes('L', 1024));
+      close(0, null);
+    }
+  });
+  const largeResult = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: largeTool.spawn, metadataStdoutLimitBytes: limit
+  }).download(platformAdapterJob(largeStaging));
+  assert.equal(largeResult.status, 'staged', JSON.stringify(largeResult));
+  assert.ok(largeResult.metadata.title.startsWith('合成标题🎬'));
+  assert.equal(largeResult.metadata.selected.formatSelector, 'v720+a140');
+  assert.equal(largeTool.invocations.length, 2);
+  assert.equal(largeTool.invocations[0].args.includes('--dump-single-json'), false);
+  assert.deepEqual(await readdir(largeStaging), ['platform.mp4']);
+
+  const overshootStaging = await makePlatformStaging(t, 'shiji-platform-overshoot-metadata-');
+  const overshootTool = createFakePlatformTool({
+    metadataSequence: [{ chunks: [...largeChunks, Buffer.from(' ')], stopWhenKilled: true }],
+    download: async ({ template, close }) => {
+      await writeFile(template, fakeMp4Bytes('X', 1024));
+      close(0, null);
+    }
+  });
+  const overshootResult = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: overshootTool.spawn, metadataStdoutLimitBytes: limit
+  }).download(platformAdapterJob(overshootStaging));
+  assert.deepEqual(overshootResult, { status: 'failed', reason: 'platform_metadata_too_large', retryable: false });
+  assert.equal(overshootTool.invocations.length, 1);
+  assert.equal(overshootTool.invocations[0].child.killed, true);
+  assert.deepEqual(await readdir(overshootStaging), []);
+
+  // Injected small limit exercises termination without allocating a 128 MiB payload in CI.
+  const block = Buffer.alloc(1024, 0x20);
+  const overflowStaging = await makePlatformStaging(t, 'shiji-platform-overflow-metadata-');
+  const overflowTool = createFakePlatformTool({
+    metadataSequence: [{ chunks: [block, block], stopWhenKilled: true }],
+    download: async ({ template, close }) => {
+      await writeFile(template, fakeMp4Bytes('Z', 1024));
+      close(0, null);
+    }
+  });
+  const overflowResult = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: overflowTool.spawn, metadataStdoutLimitBytes: 1024
+  }).download(platformAdapterJob(overflowStaging));
+  assert.deepEqual(overflowResult, { status: 'failed', reason: 'platform_metadata_too_large', retryable: false });
+  assert.equal(overflowTool.invocations.length, 1);
+  assert.equal(overflowTool.invocations[0].child.killed, true);
+  assert.deepEqual(await readdir(overflowStaging), []);
+
+  const invalidStaging = await makePlatformStaging(t, 'shiji-platform-invalid-json-');
+  const invalidTool = createFakePlatformTool({
+    metadataSequence: ['INFO\t{"secret_raw_output":"do-not-leak"'],
+    download: async ({ template, close }) => {
+      await writeFile(template, fakeMp4Bytes('I', 1024));
+      close(0, null);
+    }
+  });
+  const invalidResult = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: invalidTool.spawn })
+    .download(platformAdapterJob(invalidStaging));
+  assert.deepEqual(invalidResult, { status: 'failed', reason: 'platform_invalid_metadata', retryable: false });
+  assert.equal(invalidTool.invocations.length, 1);
+  assert.equal(JSON.stringify(invalidResult).includes('do-not-leak'), false);
+  assert.deepEqual(await readdir(invalidStaging), []);
+
+  const utf8Staging = await makePlatformStaging(t, 'shiji-platform-invalid-utf8-');
+  const utf8Tool = createFakePlatformTool({
+    metadataSequence: [{ chunks: [Buffer.from([0x49, 0x4e, 0x46, 0x4f, 0x09, 0xff, 0xfe])], stopWhenKilled: true }]
+  });
+  const utf8Result = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: utf8Tool.spawn })
+    .download(platformAdapterJob(utf8Staging));
+  assert.deepEqual(utf8Result, { status: 'failed', reason: 'platform_invalid_metadata', retryable: false });
+  assert.equal(utf8Tool.invocations.length, 1);
+  assert.deepEqual(await readdir(utf8Staging), []);
+
+  const duplicateStaging = await makePlatformStaging(t, 'shiji-platform-duplicate-metadata-');
+  const duplicateTool = createFakePlatformTool({
+    metadataSequence: [{
+      chunks: [
+        'INFO\t{"_type":"video","title":"A"}\nFORMATS\t[]\n' +
+        'INFO\t{"_type":"video","title":"B"}\nFORMATS\t[]\n'
+      ],
+      stopWhenKilled: true
+    }]
+  });
+  const duplicateResult = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: duplicateTool.spawn })
+    .download(platformAdapterJob(duplicateStaging));
+  assert.deepEqual(duplicateResult, { status: 'failed', reason: 'platform_unsupported_target', retryable: false });
+  assert.equal(duplicateTool.invocations.length, 1);
+  assert.deepEqual(await readdir(duplicateStaging), []);
+
+  const drmStaging = await makePlatformStaging(t, 'shiji-platform-drm-metadata-');
+  const drmTool = createFakePlatformTool({
+    metadataSequence: [{ exitCode: 1, stderr: 'ERROR: [generic] x: This video is DRM protected\n' }]
+  });
+  const drmResult = await createPlatformAdapter({ ytdlpPath: 'fake-yt-dlp', spawn: drmTool.spawn })
+    .download(platformAdapterJob(drmStaging));
+  assert.deepEqual(drmResult, { status: 'failed', reason: 'platform_format_unavailable', retryable: false });
+  assert.equal(drmTool.invocations.length, 1);
+  assert.deepEqual(await readdir(drmStaging), []);
+
+  const downloadStdoutStaging = await makePlatformStaging(t, 'shiji-platform-download-stdout-');
+  const downloadStdoutTool = createFakePlatformTool({
+    metadataSequence: [platformMetadataFor()],
+    download: async ({ child, template, close }) => {
+      for (let index = 0; index < 100; index++) {
+        child.stdout.emit('data', Buffer.alloc(1024, 0x78));
+      }
+      await writeFile(template, fakeMp4Bytes('O', 1024));
+      close(0, null);
+    }
+  });
+  const downloadStdoutResult = await createPlatformAdapter({
+    ytdlpPath: 'fake-yt-dlp', spawn: downloadStdoutTool.spawn
+  }).download(platformAdapterJob(downloadStdoutStaging));
+  assert.equal(downloadStdoutResult.status, 'staged', JSON.stringify(downloadStdoutResult));
+  assert.deepEqual(await readdir(downloadStdoutStaging), ['platform.mp4']);
+});
+
+test('视频 2 GiB 边界与平台分轨/合并峰值核算：默认常量、纯函数边界与注入自测', async t => {
+  const GiB = 1024 * 1024 * 1024;
+  const defaults = {
+    maxVideoBytes: 2 * GiB,
+    maxPlatformTrackBytes: 2 * GiB,
+    maxPlatformMergePeakBytes: 4 * GiB,
+    byteLimit: 2 * GiB,
+    trackLimit: 2 * GiB,
+    peakLimit: 4 * GiB
+  };
+  const usage = files => classifyPlatformWorkFiles(files);
+  assert.equal(platformUsageViolation(usage([
+    { relative: 'media.f137.mp4', size: 2 * GiB - 1024 },
+    { relative: 'media.f140.m4a', size: 1024 }
+  ]), defaults), null);
+  assert.equal(platformUsageViolation(usage([
+    { relative: 'media.f137.mp4', size: 2 * GiB - 1023 },
+    { relative: 'media.f140.m4a', size: 1024 }
+  ]), defaults), 'too_large');
+  assert.equal(platformUsageViolation(usage([{ relative: 'media.mp4', size: 2 * GiB }]), defaults), null);
+  assert.equal(platformUsageViolation(usage([{ relative: 'media.mp4', size: 2 * GiB + 1 }]), defaults), 'too_large');
+  assert.equal(platformUsageViolation(usage([
+    { relative: 'media.f137.mp4', size: 2 * GiB },
+    { relative: 'media.temp.mp4', size: 2 * GiB }
+  ]), defaults), null);
+  assert.equal(platformUsageViolation(usage([
+    { relative: 'media.f137.mp4', size: 2 * GiB },
+    { relative: 'media.temp.mp4', size: 2 * GiB + 1 }
+  ]), defaults), 'too_large');
+  const tight = { ...defaults, peakLimit: 3 * GiB };
+  assert.equal(platformUsageViolation({ trackBytes: 2 * GiB, outputBytes: GiB, peakBytes: 3 * GiB }, tight), null);
+  assert.equal(platformUsageViolation({ trackBytes: 2 * GiB, outputBytes: GiB + 1, peakBytes: 3 * GiB + 1 }, tight), 'storage_full');
+
+  const boundaryMetadata = duration => normalizePlatformCandidates(platformMetadataFor({
+    duration,
+    formats: [
+      platformFormatInfo('v720', 1280, 720, { filesize: 2 * GiB - 512 }),
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 512, protocol: 'https' }
+    ]
+  }));
+  const exactDuration = boundaryMetadata(7200);
+  assert.equal(selectPlatformFormat({
+    formats: exactDuration.formats, durationMs: exactDuration.durationMs,
+    maxDurationMs: ARCHIVE_LIMITS.maxVideoDurationMs, byteLimit: ARCHIVE_LIMITS.maxVideoBytes
+  }).ok, true);
+  const overDuration = boundaryMetadata(7200.001);
+  assert.equal(selectPlatformFormat({
+    formats: overDuration.formats, durationMs: overDuration.durationMs,
+    maxDurationMs: ARCHIVE_LIMITS.maxVideoDurationMs, byteLimit: ARCHIVE_LIMITS.maxVideoBytes
+  }).code, 'video_too_long');
+  const overVideoBytes = normalizePlatformCandidates(platformMetadataFor({
+    duration: 12,
+    formats: [
+      platformFormatInfo('v720', 1280, 720, { filesize: 2 * GiB - 511 }),
+      { format_id: 'a140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 512, protocol: 'https' }
+    ]
+  }));
+  assert.equal(selectPlatformFormat({
+    formats: overVideoBytes.formats, durationMs: overVideoBytes.durationMs,
+    maxDurationMs: ARCHIVE_LIMITS.maxVideoDurationMs, byteLimit: ARCHIVE_LIMITS.maxVideoBytes
+  }).code, 'too_large');
+
+  const transport = createVideoTransport(options => {
+    const url = new URL(options.path, 'https://' + options.hostname);
+    if (url.pathname === '/over.mp4') {
+      return {
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': String(ARCHIVE_LIMITS.maxVideoBytes + 1) },
+        body: Buffer.from('x')
+      };
+    }
+    return { status: 404, headers: { 'content-type': 'text/plain' }, body: Buffer.from('missing') };
+  });
+  await assert.rejects(
+    fetchArticlePage('https://video.qatopic.dev/over.mp4', {
+      lookup: transport.lookup, request: transport.request
+    }),
+    error => error instanceof ArchiveFetchError && error.code === 'too_large'
+  );
+
+  const runDownloadCase = async (prefix, jobOverrides, download) => {
+    const staging = await makePlatformStaging(t, prefix);
+    const tool = createFakePlatformTool({
+      metadataSequence: [platformMetadataFor()],
+      download
+    });
+    const result = await createPlatformAdapter({
+      ytdlpPath: 'fake-yt-dlp', spawn: tool.spawn, monitorIntervalMs: 10
+    }).download(platformAdapterJob(staging, jobOverrides));
+    return { result, tool, staging };
+  };
+  const waitForClose = child => new Promise(resolve => {
+    if (child.killed) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(resolve, 400);
+    timer.unref?.();
+    child.once('close', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  const smallLimits = {
+    maxVideoBytes: 8000,
+    maxPlatformTrackBytes: 8000,
+    maxPlatformMergePeakBytes: 16000,
+    maxVideoDurationMs: 3600000
+  };
+
+  let peakObserved = false;
+  const mergeOk = await runDownloadCase('shiji-platform-merge-peak-ok-', {
+    byteLimit: 6000, trackLimit: 6000, peakLimit: 12000, limits: smallLimits
+  }, async ({ template, child, close }) => {
+    const work = path.dirname(template);
+    await writeFile(path.join(work, 'media.f137.mp4'), fakeMp4Bytes('T', 4500));
+    await writeFile(path.join(work, 'media.temp.mp4'), fakeMp4Bytes('U', 4500));
+    await sleep(80);
+    if (child.killed) return;
+    peakObserved = true;
+    await rm(path.join(work, 'media.f137.mp4'), { force: true });
+    await rm(path.join(work, 'media.temp.mp4'), { force: true });
+    await writeFile(path.join(work, 'media.mp4'), fakeMp4Bytes('M', 4500));
+    close(0, null);
+  });
+  assert.equal(mergeOk.result.status, 'staged', JSON.stringify(mergeOk.result));
+  assert.equal(peakObserved, true);
+  assert.equal(mergeOk.tool.invocations[1].child.killed, false);
+
+  const trackOver = await runDownloadCase('shiji-platform-track-over-', {
+    byteLimit: 6000, trackLimit: 6000, peakLimit: 12000, limits: smallLimits
+  }, async ({ template, child }) => {
+    const work = path.dirname(template);
+    await writeFile(path.join(work, 'media.f137.mp4'), fakeMp4Bytes('A', 3500));
+    await writeFile(path.join(work, 'media.f140.m4a'), fakeMp4Bytes('B', 3500));
+    await waitForClose(child);
+  });
+  assert.deepEqual(trackOver.result, { status: 'failed', reason: 'storage_full', retryable: true });
+  assert.equal(trackOver.tool.invocations[1].child.killed, true);
+  assert.deepEqual(await readdir(trackOver.staging), []);
+
+  const peakOver = await runDownloadCase('shiji-platform-peak-over-', {
+    byteLimit: 6000, trackLimit: 6000, peakLimit: 8000, limits: smallLimits
+  }, async ({ template, child }) => {
+    const work = path.dirname(template);
+    await writeFile(path.join(work, 'media.f137.mp4'), fakeMp4Bytes('C', 4500));
+    await writeFile(path.join(work, 'media.temp.mp4'), fakeMp4Bytes('D', 4500));
+    await waitForClose(child);
+  });
+  assert.deepEqual(peakOver.result, { status: 'failed', reason: 'storage_full', retryable: true });
+  assert.deepEqual(await readdir(peakOver.staging), []);
+
+  const hardTrackOver = await runDownloadCase('shiji-platform-hard-track-over-', {
+    byteLimit: 6000, trackLimit: 6000, peakLimit: 12000,
+    limits: { ...smallLimits, maxPlatformTrackBytes: 4000 }
+  }, async ({ template, child }) => {
+    const work = path.dirname(template);
+    await writeFile(path.join(work, 'media.f137.mp4'), fakeMp4Bytes('E', 4500));
+    await waitForClose(child);
+  });
+  assert.deepEqual(hardTrackOver.result, { status: 'failed', reason: 'too_large', retryable: false });
+  assert.deepEqual(await readdir(hardTrackOver.staging), []);
+
+  const vaultDir = await tempDir(t, 'shiji-platform-budget-job-');
+  const vault = await openVault(vaultDir);
+  const adapter = createFakePlatformAdapter(async job =>
+    await stagePlatformBody(job, fakeMp4Bytes('F', 2048), { title: '预算字段', expectAudio: true }));
+  const archive = await openArchive({
+    vault,
+    vaultRoot: vault.rootPath(),
+    limits: {
+      ...ARCHIVE_LIMITS,
+      maxVideoBytes: 8000,
+      maxPlatformTrackBytes: 8000,
+      maxPlatformMergePeakBytes: 16000,
+      maxArchiveDiskBytes: 100000000,
+      minFreeDiskBytes: 0
+    },
+    freeDiskBytes: async () => 12000,
+    validateVideo: validatePlatformVideo,
+    platformAdapter: adapter
+  });
+  try {
+    const env = { JOURNAL: vault, ARCHIVE: archive.capability };
+    const id = crypto.randomUUID();
+    const posted = await sendMessage(env, { id, text: '预算 https://www.youtube.com/watch?v=mmmmmmmmmmm' });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    const saved = await waitForLink(env, id, link => link.status === 'saved', 5000);
+    assert.equal(saved.links[0].kind, 'video');
+    assert.equal(adapter.calls.length, 1);
+    assert.equal(adapter.calls[0].byteLimit, 8000);
+    assert.equal(adapter.calls[0].trackLimit, 8000);
+    assert.equal(adapter.calls[0].peakLimit, 12000);
+    assert.equal(adapter.calls[0].limits.maxPlatformTrackBytes, 8000);
+    assert.equal(adapter.calls[0].limits.maxPlatformMergePeakBytes, 16000);
+  } finally {
+    await archive.close();
+  }
+});
+
+test('图片上限：单张 20 MiB、总计 80 MiB，纯文字请求仍 20 MiB 且不分配大负载', async () => {
+  const MiB = 1024 * 1024;
+  assert.equal(MAX_IMAGE_SIZE, 20 * MiB);
+  assert.equal(MAX_TOTAL_IMAGE_SIZE, 80 * MiB);
+  assert.equal(MAX_IMAGE_REQUEST_OVERHEAD, 512 * 1024);
+  assert.equal(imageBatchError([20 * MiB]), null);
+  assert.equal(imageBatchError([20 * MiB + 1]), 'too_large');
+  assert.equal(imageBatchError([20 * MiB, 20 * MiB, 20 * MiB, 20 * MiB]), null);
+  assert.equal(imageBatchError([20 * MiB, 20 * MiB, 20 * MiB, 20 * MiB, 1]), 'total_too_large');
+  assert.equal(imageBatchError(Array.from({ length: 7 }, () => 1)), 'too_many');
+  assert.equal(imageBatchError([0]), 'empty');
+
+  const makeRequest = async contentLength => {
+    const form = new FormData();
+    form.set('id', crypto.randomUUID());
+    form.set('text', '纯文字消息');
+    form.set('category', '随手聊');
+    const base = new Request('http://127.0.0.1/api/messages', { method: 'POST', body: form });
+    const headers = new Headers(base.headers);
+    headers.set('oai-authenticated-user-id', 'owner');
+    headers.set('content-length', String(contentLength));
+    return { method: 'POST', url: base.url, headers, body: base.body };
+  };
+  const tooMuchText = await handleApi(await makeRequest(20 * MiB + 1), {});
+  assert.equal(tooMuchText.status, 413);
+  assert.match((await tooMuchText.json()).error, /20 MiB/);
+  const tooMuchBody = await handleApi(await makeRequest(MAX_TOTAL_IMAGE_SIZE + MAX_IMAGE_REQUEST_OVERHEAD + 1), {});
+  assert.equal(tooMuchBody.status, 413);
+  assert.match((await tooMuchBody.json()).error, /80 MiB/);
 });

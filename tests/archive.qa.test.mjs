@@ -193,8 +193,8 @@ test("R79 默认限制常量、依赖锁定与地址策略边界", async () => {
     requestTimeoutMs: 15000,
     jobTimeoutMs: 25000,
     maxHtmlBytes: 2 * 1024 * 1024,
-    maxImageBytes: 5 * 1024 * 1024,
-    maxTotalImageBytes: 20 * 1024 * 1024,
+    maxImageBytes: 20 * 1024 * 1024,
+    maxTotalImageBytes: 80 * 1024 * 1024,
     maxImages: 12,
     maxTextChars: 200000,
     maxBlocks: 5000

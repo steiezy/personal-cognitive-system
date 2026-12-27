@@ -246,8 +246,8 @@ test("R79 视频默认上限、运行时清单、本地校验参数约束与 ISO
     requestTimeoutMs: 15000,
     jobTimeoutMs: 25000,
     maxHtmlBytes: 2 * 1024 * 1024,
-    maxImageBytes: 5 * 1024 * 1024,
-    maxTotalImageBytes: 20 * 1024 * 1024,
+    maxImageBytes: 20 * 1024 * 1024,
+    maxTotalImageBytes: 80 * 1024 * 1024,
     maxImages: 12,
     maxTextChars: 200000,
     maxBlocks: 5000
@@ -263,13 +263,13 @@ test("R79 视频默认上限、运行时清单、本地校验参数约束与 ISO
     maxConcurrentJobs: ARCHIVE_LIMITS.maxConcurrentJobs,
     maxConcurrentVideos: ARCHIVE_LIMITS.maxConcurrentVideos
   }, {
-    maxVideoBytes: 256 * 1024 * 1024,
+    maxVideoBytes: 2 * 1024 * 1024 * 1024,
     maxVideoDurationMs: 2 * 60 * 60 * 1000,
-    videoJobTimeoutMs: 10 * 60 * 1000,
-    videoProbeTimeoutMs: 15000,
-    videoValidationTimeoutMs: 180000,
-    maxArchiveDiskBytes: 4 * 1024 * 1024 * 1024,
-    minFreeDiskBytes: 64 * 1024 * 1024,
+    videoJobTimeoutMs: 60 * 60 * 1000,
+    videoProbeTimeoutMs: 30000,
+    videoValidationTimeoutMs: 20 * 60 * 1000,
+    maxArchiveDiskBytes: 32 * 1024 * 1024 * 1024,
+    minFreeDiskBytes: 2 * 1024 * 1024 * 1024,
     maxConcurrentJobs: 3,
     maxConcurrentVideos: 1
   });
@@ -341,7 +341,8 @@ test("R79 视频默认上限、运行时清单、本地校验参数约束与 ISO
 if (ffmpegPath) {
   test("R78 本地 FFmpeg 校验：音画/无音轨成功，封面/纯音频/编码/截断/超限/超时/工具缺失失败，路径安全", async t => {
     const fixtures = fixtureState.fixtures;
-    assert.match(ffmpegVersion(ffmpegPath), /^ffmpeg version \d+\./u);
+    // 本机单独验收也可用现有 Git 快照构建（N-<build>-g<hash>），功能断言不变。
+    assert.match(ffmpegVersion(ffmpegPath), /^ffmpeg version (?:\d+\.|N-\d+-g[0-9a-f]+)/u);
     const av = await validateVideoFile(fixtures.av.path, { ffmpegPath, limits: ARCHIVE_LIMITS });
     assert.deepEqual({
       container: av.container, videoCodec: av.videoCodec, audioCodec: av.audioCodec,
@@ -1820,13 +1821,32 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
   const videoB = syntheticVideo("T", { size: 3072 });
   const videoC = syntheticVideo("U", { size: 1536, width: 160, height: 120, durationMs: 1000 });
   let bCalls = 0;
+  let bRecognitionQueued = false;
+  let releaseBRecognition;
+  const bRecognitionGate = new Promise(resolve => { releaseBRecognition = resolve; });
+  let releaseVideo;
+  const videoGate = new Promise(resolve => { releaseVideo = resolve; });
+  // Hold both candidate links after recognition so whichever claims the single
+  // video slot keeps it busy until B has deterministically queued behind it.
+  const heldVideo = video => videoSpec(video, {
+    chunkSize: 512, holdAfterBytes: 512, holdGate: videoGate
+  });
   const routes = {
-    "/a.mp4": videoSpec(videoA),
+    "/a.mp4": () => heldVideo(videoA),
     "/b.mp4": () => {
       bCalls++;
-      // 双队列：第 1 次为排队视频的有限识别（稍延迟确保视频队列已被其他视频占用，识别成功即关闭）；
-      // 第 2 次为首次正式取回（长度不符失败）；第 3 次为重试的识别（503 失败）；第 4 次为重试空闲复用成功。
-      if (bCalls === 1) return { ...videoSpec(videoB), delayMs: 20 };
+      // 双队列：第 1 次为 B 的有限识别，由响应屏障保持到其他视频已占住视频名额，
+      // 识别成功后关闭句柄并排队；第 2 次为首次正式取回（长度不符失败）；
+      // 第 3 次为重试的识别（503 失败）；第 4 次为重试空闲复用成功。
+      if (bCalls === 1) {
+        return {
+          ...videoSpec(videoB, {
+            chunkSize: 512, holdAfterBytes: 512, holdGate: new Promise(() => {})
+          }),
+          responseGate: bRecognitionGate,
+          onAbort: () => { bRecognitionQueued = true; }
+        };
+      }
       if (bCalls === 2) {
         return videoSpec(videoB, { headers: { "content-length": String(videoB.body.length + 64) } });
       }
@@ -1835,7 +1855,7 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
       }
       return videoSpec(videoB);
     },
-    "/c.mp4": videoSpec(videoC),
+    "/c.mp4": () => heldVideo(videoC),
     "/saved": htmlSpec(SAVED_HTML),
     "/img/real.png": PNG_SPEC
   };
@@ -1849,6 +1869,12 @@ test("R72/R75/R83 单条重试仅重抓目标视频，失败保留旧副本与�
   const posted = await sendMessage(env, { id, text });
   assert.equal(posted.status, 201, JSON.stringify(posted.body));
   assert.equal(posted.body.archive.queued, 4);
+  await waitCondition(async () => (await stageEntries(dir)).length === 1,
+    { message: "one video actively downloading before releasing B recognition" });
+  releaseBRecognition();
+  await waitCondition(() => bRecognitionQueued,
+    { message: "B recognition queued while the video slot is busy" });
+  releaseVideo();
   let state = await waitFor(env, id, links =>
     links[0].status === "saved" && links[1].status === "failed" &&
     links[2].status === "saved" && links[3].status === "saved");
@@ -2740,13 +2766,13 @@ test("R72/R83 PR20 双队列回归：三条/五条慢视频排队时文章保存
 });
 
 // ---------------------------------------------------------------------------
-// PR #20 复核修复 2 / R78、R80：未知/已知长度均按同一份磁盘预算写入，不侵占 64 MiB 预留
+// PR #20 复核修复 2 / R78、R80：未知/已知长度均按同一份磁盘预算写入，不侵占 2 GiB 预留
 // ---------------------------------------------------------------------------
-test("R78/R80 PR20 修复：64 MiB 预留 + 1024 B 可用空间下 16,671 B 视频带/不带 Content-Length 均在写前报 storage_full，清理暂存保留旧副本，恢复空间后精确预算重试成功", async t => {
+test("R78/R80 PR20 修复：2 GiB 预留 + 1024 B 可用空间下 16,671 B 视频带/不带 Content-Length 均在写前报 storage_full，清理暂存保留旧副本，恢复空间后精确预算重试成功", async t => {
   const MB = 1024 * 1024;
-  const MIN_FREE = 64 * MB;
+  const MIN_FREE = 2 * 1024 * MB;
   const SIZE = 16671;
-  assert.equal(ARCHIVE_LIMITS.minFreeDiskBytes, MIN_FREE, "默认预留空间应为 64 MiB");
+  assert.equal(ARCHIVE_LIMITS.minFreeDiskBytes, MIN_FREE, "默认预留空间应为 2 GiB");
   assert.equal(videoStorageBudget({
     freeBytes: MIN_FREE + 1024, usageBytes: 0, minFreeBytes: MIN_FREE,
     maxArchiveBytes: 4 * 1024 * MB, declaredBytes: SIZE
@@ -2788,7 +2814,7 @@ test("R78/R80 PR20 修复：64 MiB 预留 + 1024 B 可用空间下 16,671 B 视�
     dir, "archives", "snapshots", oldSnapshotId, oldVideo.sha256 + ".mp4"
   )), oldVideo.body);
 
-  // 模拟可用空间 = 64 MiB 预留 + 1024 B；同一份 16,671 B 视频按 512 B 分块，带与不带长度。
+  // 模拟可用空间 = 2 GiB 预留 + 1024 B；同一份 16,671 B 视频按 512 B 分块，带与不带长度。
   freeBytes = MIN_FREE + 1024;
   const declaredId = randomUUID();
   const declaredText = "带长度磁盘预算 https://media.qatopic.dev/declared.mp4";

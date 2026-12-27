@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, statfs } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { rasterImageType } from "./images.mjs";
+import { MAX_IMAGE_SIZE, rasterImageType } from "./images.mjs";
 
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const SNAPSHOT_FILE = /^[0-9a-f]{64}\.(?:png|jpg|gif|webp)$/u;
@@ -11,7 +11,6 @@ const SNAPSHOT_VIDEO_FILE = /^[0-9a-f]{64}\.mp4$/u;
 const STAGING_VIDEO_PART = "video.part";
 const STAGING_FILE = /^(?:manifest\.json|[0-9a-f]{64}\.(?:png|jpg|gif|webp|mp4)|video\.part)$/u;
 const STAGING_NAME = /^[0-9a-f-]{36}-\d+-[0-9a-f-]{36}$/u;
-const MAX_IMAGE_FILE = 8 * 1024 * 1024;
 const MAX_MANIFEST_FILE = 4 * 1024 * 1024;
 
 const SCHEMA = `
@@ -678,6 +677,56 @@ export async function openArchiveStore(vaultRoot) {
       return filename;
     },
 
+    async adoptStagingVideo(stagingPath, sourceRelative, sha256) {
+      checkOpen();
+      if (!STAGING_NAME.test(path.basename(stagingPath)) ||
+          path.dirname(path.resolve(stagingPath)) !== path.resolve(stagingDir)) {
+        throw storeError("INVALID_STAGING_PATH");
+      }
+      if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(sha256)) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      if (typeof sourceRelative !== "string" || !sourceRelative || sourceRelative.includes("\0") ||
+          path.isAbsolute(sourceRelative)) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      const root = path.resolve(stagingPath);
+      const source = path.resolve(root, sourceRelative);
+      const relative = path.relative(root, source);
+      if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      const sourceInfo = await lstat(source).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!sourceInfo?.isFile() || sourceInfo.isSymbolicLink() || sourceInfo.size < 1) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      const realRoot = await realpath(root);
+      const realSource = await realpath(source).catch(() => null);
+      if (!realSource || realSource !== path.join(realRoot, relative)) {
+        throw storeError("INVALID_STAGING_FILE");
+      }
+      const filename = sha256 + ".mp4";
+      const target = path.join(root, filename);
+      if (source !== target) {
+        const existing = await lstat(target).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (existing) throw storeError("INVALID_STAGING_FILE");
+        await rename(source, target);
+      }
+      await enforceFileMode(target);
+      const entries = await readdir(root, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.name === filename) continue;
+        await rm(path.join(root, entry.name), { recursive: true, force: true, maxRetries: 3 });
+      }
+      return filename;
+    },
+
     async removeStagingDir(stagingPath) {
       if (typeof stagingPath !== "string" || !STAGING_NAME.test(path.basename(stagingPath)) ||
           path.dirname(path.resolve(stagingPath)) !== path.resolve(stagingDir)) return;
@@ -781,7 +830,7 @@ export async function openArchiveStore(vaultRoot) {
         throw error;
       });
       if (!info?.isDirectory() || info.isSymbolicLink() || await realpath(directory) !== directory) return null;
-      const buffer = await readPrivateFile(path.join(directory, filename), MAX_IMAGE_FILE);
+      const buffer = await readPrivateFile(path.join(directory, filename), MAX_IMAGE_SIZE);
       if (!buffer) return null;
       const type = rasterImageType(buffer.subarray(0, 32));
       const expected = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" }[filename.split(".")[1]];

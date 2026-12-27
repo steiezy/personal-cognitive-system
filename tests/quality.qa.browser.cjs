@@ -33,7 +33,10 @@ const ROOT_FILES = [
   "archive-extract.mjs",
   "archive-fetch.mjs",
   "archive-store.mjs",
-  "archive-video.mjs"
+  "archive-video.mjs",
+  "archive-platform.mjs",
+  "archive-platform-adapter.mjs",
+  "archive-network-proxy.mjs"
 ];
 const SOURCE_DIRS = ["client", "scripts", "drizzle"];
 const REAL_SERVER_SCRIPTS = ["private-https.mjs", "serve-live-check.mjs", "vault-server-check.mjs"];

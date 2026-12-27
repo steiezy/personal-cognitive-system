@@ -29,7 +29,10 @@ const ROOT_SOURCE_FILES = Object.freeze([
   'archive-extract.mjs',
   'archive-fetch.mjs',
   'archive-store.mjs',
-  'archive-video.mjs'
+  'archive-video.mjs',
+  'archive-platform.mjs',
+  'archive-platform-adapter.mjs',
+  'archive-network-proxy.mjs'
 ]);
 const SOURCE_DIRECTORIES = Object.freeze(['client', 'scripts', 'drizzle']);
 const REAL_SERVER_SCRIPTS = Object.freeze([

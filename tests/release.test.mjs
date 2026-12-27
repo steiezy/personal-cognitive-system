@@ -184,7 +184,9 @@ test("R56 打包生成平铺 tar.gz，REVISION 与 git HEAD 一致且只含运�
   const manifest = JSON.parse(baseEntries.get(MANIFEST_FILE).toString("utf8"));
   const required = [
     REVISION_FILE, MANIFEST_FILE, "local.mjs", "archive.mjs", "archive-classify.mjs", "archive-links.mjs", "archive-policy.mjs",
-    "archive-extract.mjs", "archive-fetch.mjs", "archive-store.mjs", "archive-video.mjs", "migrations.mjs", "vault.mjs",
+    "archive-extract.mjs", "archive-fetch.mjs", "archive-store.mjs", "archive-video.mjs",
+    "archive-platform.mjs", "archive-platform-adapter.mjs", "archive-network-proxy.mjs",
+    "migrations.mjs", "vault.mjs",
     "vault-format.mjs", "images.mjs", "search.mjs", "dist/server/index.js", "package.json",
     "package-lock.json", "drizzle/meta/_journal.json", "node_modules/yaml/package.json",
     "node_modules/yaml/dist/index.js", "node_modules/@mozilla/readability/package.json",

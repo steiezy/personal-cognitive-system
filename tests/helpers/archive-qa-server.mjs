@@ -87,7 +87,9 @@ const routes = {
   },
   "/updates/": page(UPDATES_DIRECTORY_HTML),
   "/learn/codemirror": page(CODEMIRROR_HTML),
-  "/mix-a": () => page(callCount("/mix-a") === 1 ? PARTIAL_HTML : GOOD_ONLY_HTML),
+  // Browser mixed-retry case retries B only; A must stay partial regardless of
+  // whether its recognition response is reused or fetched again after queuing.
+  "/mix-a": page(PARTIAL_HTML),
   "/mix-b": () => callCount("/mix-b") === 1 ? unavailable() : page(articleHtml("混合重试成功文章", [
     "混合重试成功后的第一段正文，用于验证只重试失败链接而不影响其他链接，内容足够长用于通过抽取阈值。",
     "混合重试成功后的第二段正文，继续补充内容以通过正文抽取检查并可以独立阅读。"

@@ -1360,6 +1360,9 @@ async function loadMessages() {
 }
 
 const MB=1024*1024;
+const MAX_IMAGE_BYTES=20*MB;
+const MAX_TOTAL_IMAGE_BYTES=80*MB;
+const MAX_REQUEST_OVERHEAD=512*1024;
 const acceptedImages=new Set(["image/jpeg","image/png","image/webp","image/gif"]);
 function hasDraftContent(draft) {
   return draft.text.length > 0 || draft.photos.length > 0 || draft.category !== draft.defaultCategory || Boolean(draft.parentId);
@@ -1484,9 +1487,10 @@ function addFiles(files) {
   if(draft.busy || !loaded || !files.length) return;
   if(files.some(f=>!acceptedImages.has(f.type))) return setDraftStatus(draft,"支持 JPG、PNG、WebP 和 GIF 照片。",true);
   if(draft.photos.length+files.length>6) return setDraftStatus(draft,"每条消息最多添加 6 张照片。",true);
-  if(files.some(f=>!f.size || f.size>8*MB)) return setDraftStatus(draft,"照片须有内容，每张最多 8 MB。",true);
+  if(files.some(f=>!f.size || f.size>MAX_IMAGE_BYTES)) return setDraftStatus(draft,"照片须有内容，每张最多 20 MB。",true);
   const bytes=draft.photos.reduce((sum,p)=>sum+p.file.size,0)+files.reduce((sum,f)=>sum+f.size,0);
-  if(bytes+new Blob([draft.text]).size+8192>20*MB) return setDraftStatus(draft,"这条消息太大了，请分开发送照片。",true);
+  if(bytes>MAX_TOTAL_IMAGE_BYTES) return setDraftStatus(draft,"图片总大小不能超过 80 MB，请分开发送照片。",true);
+  if(bytes+new Blob([draft.text]).size+16384>MAX_TOTAL_IMAGE_BYTES+MAX_REQUEST_OVERHEAD) return setDraftStatus(draft,"这条消息太大了，请分开发送照片。",true);
   draft.photos.push(...files.map(file=>previewPhoto(file)));
   markEdited(draft); drawDraftPhotos(draft);
 }
