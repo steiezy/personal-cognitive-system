@@ -184,7 +184,7 @@ async function sendSeed(env, text) {
   throw new Error("seed did not save: " + JSON.stringify(last));
 }
 
-before(async () => {
+if (ffmpegPath) before(async () => {
   rootDir = await mkdtemp(path.join(tmpdir(), "shiji-r81-qa-browser-"));
   ({ openVault: openVaultModule } = await import(pathToFileURL(path.join(project, "vault.mjs")).href));
   openArchiveModule = await import(pathToFileURL(path.join(project, "archive.mjs")).href);
@@ -198,7 +198,7 @@ before(async () => {
   browser = await chromium.launch(executablePath ? { executablePath } : { channel });
 });
 
-after(async () => {
+if (ffmpegPath) after(async () => {
   await runCleanups([
     () => browser?.close(),
     () => rootDir && rm(rootDir, { recursive: true, force: true, maxRetries: 5 })

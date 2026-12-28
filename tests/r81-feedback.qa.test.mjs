@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile
+  chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -551,10 +551,11 @@ async function platformStaging(t, prefix) {
   await mkdir(staging);
   return staging;
 }
-async function writeCookie(t, text, name = "cookies.txt") {
+async function writeCookie(t, text, name = "cookies.txt", mode = 0o600) {
   const dir = await tempDir(t, "shiji-r81-cookie-");
   const file = path.join(dir, name);
-  await writeFile(file, text, "utf8");
+  await writeFile(file, text, { encoding: "utf8", mode });
+  try { await chmod(file, mode); } catch {}
   return file;
 }
 const SYNTH_YT_COOKIE = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSYNTH_YT\tyt-test-only\n";
@@ -641,6 +642,7 @@ test("R81 适配器字幕独立回归：同代理下载中英 WebVTT、只读 Co
       assert.ok(call.args.includes("--cookies"), call.phase + " 应传递 Cookie 副本");
       assert.notEqual(cookieOf(call), ytCookie);
       assert.equal(call.cookieCopy.sha256, sha256Hex(SYNTH_YT_COOKIE));
+      if (process.platform !== "win32") assert.equal(call.cookieCopy.mode, 0o600);
       assert.ok(call.cookieCopy.arg.startsWith(path.join(await realpath(staging), "work", "cookies") + path.sep));
       assert.equal(call.args.includes("--js-runtimes"), true);
       assert.equal(call.args[call.args.indexOf("--js-runtimes") + 1], "node");
@@ -854,6 +856,7 @@ test("R81 抖音独立 Cookie 适配器回归：分平台只读副本、混域/�
     assert.deepEqual(dyCalls.map(call => call.phase), ["meta", "download"]);
     for (const call of dyCalls) {
       assert.equal(call.cookieCopy.sha256, sha256Hex(SYNTH_DY_COOKIE));
+      if (process.platform !== "win32") assert.equal(call.cookieCopy.mode, 0o600);
       assert.equal(call.cookieCopy.arg.includes("youtube"), false);
       assert.equal(call.args[call.args.indexOf("--cookies") + 1], call.cookieCopy.arg);
       await assert.rejects(lstat(call.cookieCopy.arg), { code: "ENOENT" });
@@ -868,11 +871,15 @@ test("R81 抖音独立 Cookie 适配器回归：分平台只读副本、混域/�
     assert.equal(serialized.includes(dyCookie), false);
   });
 
-  await t.test("跨平台/混域/相对路径/缺失/过大文件在工具调用前安全失败，原因码准确且不泄露", async t => {
+  await t.test("跨平台/混域/相对路径/缺失/过大/权限过宽文件在工具调用前安全失败，原因码准确且不泄露", async t => {
     const invalidForDouyin = [ytCookie, mixedCookie, "relative-douyin.cookies.txt", path.join(tool.dir, "missing.txt")];
     const oversized = await writeCookie(t, "# Netscape HTTP Cookie File\n" + ".douyin.com\tTRUE\t/\tTRUE\t0\tc\t" +
       "x".repeat(64 * 1024), "oversized.cookies.txt");
     invalidForDouyin.push(oversized);
+    if (process.platform !== "win32") {
+      const broadMode = await writeCookie(t, SYNTH_DY_COOKIE, "douyin-open.cookies.txt", 0o644);
+      invalidForDouyin.push(broadMode);
+    }
     for (const [index, invalid] of invalidForDouyin.entries()) {
       const staging = await platformStaging(t, "shiji-r81-dy-invalid-" + index + "-");
       await tool.configure({ metadata: [{ data: mediaMetadata() }], download: { fixturePath } });
