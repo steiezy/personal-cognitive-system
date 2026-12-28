@@ -102,9 +102,12 @@
 
 平台视频归档可选用以下环境变量；默认不启用，不影响现网。家服隔离工具位于用户目录（如 `~/.local/share/shiji/tools/yt-dlp/<version>/yt-dlp`、`~/.local/share/shiji/tools/ffmpeg/<release>/bin/ffmpeg` 与 `ffprobe`）；JS 运行时复用 `~/.local/share/shiji/runtime/bin/node`（Node 22 及以上）。
 
+抖音解析需要包含 [yt-dlp PR #17826](https://github.com/yt-dlp/yt-dlp/pull/17826) 的构建；2026.12.12 官方版对抖音作品页返回 403。仓库保存该版本使用的补丁 [deploy/yt-dlp-pr17826.patch](../deploy/yt-dlp-pr17826.patch)（只改 `yt_dlp/extractor/tiktok.py`，基于 2026.12.12），构建时同时带上 `yt-dlp-ejs 0.9.0` 以保留 YouTube EJS 支持。家服隔离工具位于 `~/.local/share/shiji/tools/yt-dlp/2026.12.12-pr17826/yt-dlp`，由 `JOURNAL_YTDLP` 指向其绝对路径；上游正式版包含等价修复后可换用新版，只更新 `JOURNAL_YTDLP`。
+
 - `JOURNAL_YTDLP`、`JOURNAL_FFMPEG`、`JOURNAL_JS_RUNTIME`：指定真实工具与 JS 运行时绝对路径或运行时名。
 - `JOURNAL_VIDEO_MIHOMO=1`：仅平台视频下载适配器的受限代理启用固定回环 mihomo 出口：DNS `127.0.0.1:1053`、上游 HTTP CONNECT `127.0.0.1:7890`。所有解析地址先按公网策略校验，向上游只发送通过校验的 IP 和端口，保留 Host/SNI，HTTP/HTTPS 均不直连；不访问 9090，不改系统网络；开启失败不降级，开关关闭时保持原行为。
-- `JOURNAL_YOUTUBE_COOKIES`（可选）：用户自行放置的 YouTube 专用 Netscape 格式登录文件绝对路径，默认无账号。文件须为普通文件、非符号链接、POSIX 下仅属主可读写（如 0600）、不超过 64 KiB，cookie 域仅限 `youtube.com` 或 `*.youtube.com`；只在 YouTube 任务中只读复制到私有临时目录并清理，不读浏览器 Cookie，不记录文件路径、内容或原始 stderr。匿名遇登录验证返回可重试提示，文件无效安全失败。
+- `JOURNAL_YOUTUBE_COOKIES` 和 `JOURNAL_DOUYIN_COOKIES` 分别指向用户提供的独立 Netscape 格式文件绝对路径。两项均可选，未设置的平台匿名访问。前者仅接受 `youtube.com` 及其子域，后者仅接受 `douyin.com` 及其子域。仅导出当前站点，不使用全浏览器导出，不把文件放进仓库、资料库或日志。
+- 单个文件最多 64 KiB，须为普通文件，不能是符号链接。家服上文件须归服务用户所有，权限设为 0600。每次任务只读对应平台的文件并复制到私有临时目录，任务结束后清理。混域、文件无效或权限过宽时停止该任务。会话过期后由用户重新导出，替换同一路径的文件后单条重试。不要发送 Cookie 内容或原始工具日志。
 
 默认视频限制：最终文件 2 GiB（含边界），时长 2 小时，视频任务总时限 60 分钟，解码校验 20 分钟；平台下载分轨合计 2 GiB、合并临时峰值 4 GiB，元数据 stdout 上限 128 MiB；归档目录配额 32 GiB 并保留可用空间 2 GiB。消息图片单张 20 MiB、总计 80 MiB；正文配图单张 20 MiB、总计 80 MiB、最多 12 张。升级或回退前先停止服务，避免旧版本以更低上限读取新归档。
 

@@ -3,7 +3,8 @@
 // offline with plain data.
 
 export const PLATFORM_TARGET_SHORT_SIDE = 720;
-export const YOUTUBE_COOKIES_MAX_BYTES = 64 * 1024;
+export const PLATFORM_COOKIES_MAX_BYTES = 64 * 1024;
+export const YOUTUBE_COOKIES_MAX_BYTES = PLATFORM_COOKIES_MAX_BYTES;
 
 const COOKIE_DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const COOKIE_NAME = /^\S+$/u;
@@ -115,6 +116,10 @@ function utf8ByteLength(value) {
 }
 
 export function isYoutubeCookieDomain(rawDomain) {
+  return matchesCookieDomain(rawDomain, "youtube.com");
+}
+
+function matchesCookieDomain(rawDomain, site) {
   if (typeof rawDomain !== "string" || rawDomain !== rawDomain.trim()) return false;
   let domain = rawDomain.toLowerCase();
   if (domain.startsWith("#httponly_")) domain = domain.slice("#httponly_".length);
@@ -122,7 +127,7 @@ export function isYoutubeCookieDomain(rawDomain) {
   if (!domain || domain.length > 253 || domain.endsWith(".") || domain.includes("..")) return false;
   const labels = domain.split(".");
   if (!labels.every(label => COOKIE_DOMAIN_LABEL.test(label))) return false;
-  return domain === "youtube.com" || domain.endsWith(".youtube.com");
+  return domain === site || domain.endsWith("." + site);
 }
 
 function hasControlCharacter(value) {
@@ -133,12 +138,15 @@ function hasControlCharacter(value) {
   return false;
 }
 
-// Validate a user-supplied Netscape cookie file without exposing its contents.
-// Only regular YouTube-domain cookie lines are accepted; any foreign, broad or
-// malformed line rejects the whole file.
 export function validateYouTubeCookieText(textValue) {
+  return validatePlatformCookieText(textValue, "youtube");
+}
+
+export function validatePlatformCookieText(textValue, platform) {
+  const site = platform === "douyin" ? "douyin.com" : platform === "youtube" ? "youtube.com" : null;
+  if (!site) return { ok: false, reason: "domain" };
   if (typeof textValue !== "string" || !textValue) return { ok: false, reason: "empty" };
-  if (utf8ByteLength(textValue) > YOUTUBE_COOKIES_MAX_BYTES) return { ok: false, reason: "size" };
+  if (utf8ByteLength(textValue) > PLATFORM_COOKIES_MAX_BYTES) return { ok: false, reason: "size" };
   if (textValue.includes("\u0000")) return { ok: false, reason: "format" };
   let normalized = textValue;
   if (normalized.charCodeAt(0) === 0xfeff) normalized = normalized.slice(1);
@@ -152,7 +160,7 @@ export function validateYouTubeCookieText(textValue) {
     if (fields.length !== 7) return { ok: false, reason: "format" };
     if (fields.some(hasControlCharacter)) return { ok: false, reason: "format" };
     const [domain, flag, cookiePath, secure, expiration, name, value] = fields;
-    if (!isYoutubeCookieDomain(domain)) return { ok: false, reason: "domain" };
+    if (!matchesCookieDomain(domain, site)) return { ok: false, reason: "domain" };
     if (!/^(?:TRUE|FALSE)$/iu.test(flag.trim())) return { ok: false, reason: "format" };
     if (!/^(?:TRUE|FALSE)$/iu.test(secure.trim())) return { ok: false, reason: "format" };
     if (!cookiePath.startsWith("/")) return { ok: false, reason: "format" };
@@ -223,9 +231,15 @@ function normalizeCandidate(raw) {
   const isImage = IMAGE_EXTENSIONS.has(ext) || note.includes("thumbnail") ||
     note.includes("storyboard") || protocol === "mhtml";
   const bytes = positiveInt(raw.filesize) ?? positiveInt(raw.filesize_approx);
+  const language = boundedText(raw.language, 32).trim().replace(/_/gu, "-");
+  const inferred = /\benglish\b/u.test(note) ? "en" : /\bchinese\b|中文|普通话/u.test(note) ? "zh" : "";
+  const tag = /^[a-z]{2,3}(?:-[a-z0-9]{1,8}){0,3}$/iu.test(language) ? language : inferred;
   // Whitelist safe fields only: never keep signed media URLs or raw tool rows.
   return {
     formatId,
+    ...(tag ? { language: tag } : {}),
+    ...(Number.isFinite(raw.language_preference) ? { languagePreference: raw.language_preference } : {}),
+    ...(/\bdefault\b|默认/u.test(note) ? { defaultAudio: true } : {}),
     ext,
     protocol,
     videoCodec,
@@ -346,13 +360,23 @@ function videoOrder(left, right) {
   return String(left.video.formatId).localeCompare(String(right.video.formatId));
 }
 
+function languageOrder(left, right) {
+  const rank = item => {
+    const family = item.language?.toLowerCase().split("-")[0];
+    if (family === "en" || family === "eng") return 0;
+    if (["zh", "zho", "chi", "cmn", "yue"].includes(family)) return 1;
+    return item.defaultAudio ? 2 : 3;
+  };
+  return rank(left) - rank(right) || (right.languagePreference ?? 0) - (left.languagePreference ?? 0);
+}
+
 // R81: choose the playable H.264/AAC MP4 candidate whose short side
 // min(width, height) is closest to 720. Any distance is allowed; ties prefer
 // the higher short side. Unknown dimensions are excluded from selection so
 // they are never treated as 720p; the adapter re-checks metadata once when
 // only unknown-size candidates remain.
 export function selectPlatformFormat({
-  formats, durationMs = null, maxDurationMs = Infinity, byteLimit = Infinity
+  formats, durationMs = null, maxDurationMs = Infinity, byteLimit = Infinity, platform
 } = {}) {
   if (!Array.isArray(formats)) return { ok: false, code: "format_unavailable" };
   if (Number.isFinite(durationMs) && durationMs > 0 &&
@@ -371,7 +395,8 @@ export function selectPlatformFormat({
     FORMAT_ID.test(String(item.formatId ?? "")) &&
     !hasVideoOf(item) && hasAudioOf(item) && audioCodecOf(item) === "aac" &&
     USABLE_AUDIO_EXTENSIONS.has(text(item.ext).toLowerCase()));
-  audioCandidates.sort(qualityOrder);
+  const byLanguage = platform === "youtube" ? languageOrder : () => 0;
+  audioCandidates.sort((a, b) => byLanguage(a, b) || qualityOrder(a, b));
 
   const eligible = [];
   let unknownSize = false;
@@ -430,8 +455,9 @@ export function selectPlatformFormat({
     if (audioMissing) return { ok: false, code: "audio_unavailable" };
     return { ok: false, code: "no_video_format" };
   }
-  eligible.sort(videoOrder);
+  eligible.sort((a, b) => byLanguage(a.audio ?? a.video, b.audio ?? b.video) || videoOrder(a, b));
   const best = eligible[0];
+  const audioLanguage = platform === "youtube" && best.hasAudio && (best.audio ?? best.video).language;
   const audioId = best.audio ? best.audio.formatId : null;
   const formatSelector = audioId ? `${best.video.formatId}+${audioId}` : best.video.formatId;
   if (!FORMAT_SELECTOR.test(formatSelector)) return { ok: false, code: "format_unavailable" };
@@ -444,6 +470,7 @@ export function selectPlatformFormat({
     height: positiveInt(best.video.height),
     videoFormatId: best.video.formatId,
     audioFormatId: audioId,
+    ...(audioLanguage ? { audioLanguage } : {}),
     formatSelector,
     requiresMerge: Boolean(audioId),
     hasAudio: best.hasAudio,

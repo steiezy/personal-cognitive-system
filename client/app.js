@@ -93,6 +93,12 @@ const ARCHIVE_URL_HINT = /https?:\/\//i;
 let archiveEnabled = false;
 let archiveSnapshotRequest;
 const archiveActivities = new Map();
+let archiveVideoCleanup = null;
+function releaseArchiveVideo() {
+  const cleanup = archiveVideoCleanup;
+  archiveVideoCleanup = null;
+  if (cleanup) cleanup();
+}
 function draftFor(routeCategory) {
   const key=JSON.stringify(routeCategory);
   if (!drafts.has(key)) {
@@ -456,13 +462,39 @@ function archiveDurationText(durationMs) {
   const two = value => String(value).padStart(2, "0");
   return hours > 0 ? hours + ":" + two(minutes) + ":" + two(seconds) : two(minutes) + ":" + two(seconds);
 }
-function archiveVideoMetaText(video) {
-  if (!video || typeof video !== "object") return "";
+function localizedAudioLanguage(tag) {
+  if (!tag || ["und","mul","zxx"].includes(tag)) return "";
+  try {
+    return new Intl.DisplayNames(["zh-CN"], {type:"language"}).of(tag);
+  } catch { return tag; }
+}
+function archiveVideoMetaParts(video) {
+  if (!video || typeof video !== "object") return [];
   const parts = [];
   if (Number(video.width) > 0 && Number(video.height) > 0) parts.push(video.width + "×" + video.height);
   if (Number(video.durationMs) > 0) parts.push(archiveDurationText(video.durationMs));
   parts.push(video.hasAudio === false ? "无音轨" : "含原声");
-  return parts.join(" · ");
+  if (video.hasAudio !== false) {
+    const audioLanguage = localizedAudioLanguage(video.audioLanguage);
+    if (audioLanguage) parts.push("音频语言：" + audioLanguage);
+  }
+  return parts;
+}
+function archiveVideoMetaText(video) {
+  return archiveVideoMetaParts(video).join(" · ");
+}
+const ARCHIVE_SUBTITLE_LANGUAGES = [{lang:"zh", label:"中文"}, {lang:"en", label:"English"}];
+function archiveSubtitleTracks(raw) {
+  const tracks = new Map();
+  if (!Array.isArray(raw)) return tracks;
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const lang = typeof entry.lang === "string" ? entry.lang.trim().toLowerCase() : "";
+    if (!ARCHIVE_SUBTITLE_LANGUAGES.some(item => item.lang === lang)) continue;
+    if (tracks.has(lang) || typeof entry.vtt !== "string" || !entry.vtt.trim()) continue;
+    tracks.set(lang, entry.vtt);
+  }
+  return tracks;
 }
 function archiveLinkRow(message, link) {
   const row = node("div", "archive-link");
@@ -587,6 +619,7 @@ async function archiveAction(message, link, kind, button) {
   }
 }
 function resetArchiveState() {
+  releaseArchiveVideo();
   for (const entry of archiveActivities.values()) if (entry.timer) clearTimeout(entry.timer);
   archiveActivities.clear();
 }
@@ -662,6 +695,7 @@ function appendArchiveTable(article, block) {
   article.append(table);
 }
 function drawVideoArchiveSnapshot(data, params) {
+  releaseArchiveVideo();
   const content = $("content");
   content.classList.remove("empty");
   content.replaceChildren();
@@ -669,10 +703,7 @@ function drawVideoArchiveSnapshot(data, params) {
   const snapshotId = typeof data.id === "string" ? data.id.toLowerCase() : "";
   const header = node("section", "archive-snapshot-head");
   header.append(node("h2", "archive-snapshot-title", data.title || "未命名视频"));
-  const metaParts = ["服务器副本 · 保存于 " + savedAt(data.savedAt), "视频"];
-  if (Number(video.width) > 0 && Number(video.height) > 0) metaParts.push(video.width + "×" + video.height);
-  if (Number(video.durationMs) > 0) metaParts.push(archiveDurationText(video.durationMs));
-  metaParts.push(video.hasAudio === false ? "无音轨" : "含原声");
+  const metaParts = ["服务器副本 · 保存于 " + savedAt(data.savedAt), "视频", ...archiveVideoMetaParts(video)];
   header.append(node("p", "archive-snapshot-meta", metaParts.join(" · ")));
   if (data.sourceUrl) header.append(node("p", "archive-snapshot-source", data.sourceUrl));
   content.append(header);
@@ -689,7 +720,61 @@ function drawVideoArchiveSnapshot(data, params) {
     player.addEventListener("error", () => {
       status.textContent = "视频暂时无法播放，请稍后重新打开这份服务器副本。";
     });
-    content.append(player, status);
+    const tracks = new Map();
+    archiveVideoCleanup = () => {
+      player.pause();
+      player.removeAttribute("src");
+      for (const track of tracks.values()) URL.revokeObjectURL(track.src);
+    };
+    content.append(player);
+    if (Array.isArray(video.subtitles)) {
+      const subtitleTracks = archiveSubtitleTracks(video.subtitles);
+      if (!subtitleTracks.size) {
+        content.append(node("p", "archive-video-subtitle-unavailable", "这份副本未取得中文或英文字幕。"));
+      } else {
+        const field = node("div", "archive-video-subtitles");
+        const label = node("label", "archive-video-subtitle-label", "字幕");
+        label.htmlFor = "archive-video-subtitle-select";
+        const select = node("select", "archive-video-subtitle-select");
+        select.id = label.htmlFor;
+        select.setAttribute("aria-label", "字幕");
+        const choices = [["off", "关闭", false]].concat(ARCHIVE_SUBTITLE_LANGUAGES.map(item => [item.lang, item.label, !subtitleTracks.has(item.lang)]));
+        for (const [value, text, disabled] of choices) {
+          const option = node("option", "", text);
+          option.value = value;
+          option.disabled = disabled;
+          select.append(option);
+        }
+        select.value = "off";
+        for (const {lang, label: name} of ARCHIVE_SUBTITLE_LANGUAGES) {
+          if (!subtitleTracks.has(lang)) continue;
+          const track = document.createElement("track");
+          track.kind = "subtitles";
+          track.label = name;
+          track.srclang = lang;
+          track.src = URL.createObjectURL(new Blob([subtitleTracks.get(lang)], {type:"text/vtt"}));
+          track.addEventListener("error", () => {
+            if (select.value === lang) status.textContent = name + "字幕加载失败。";
+          });
+          player.append(track);
+          track.track.mode = "disabled";
+          tracks.set(lang, track);
+        }
+        select.addEventListener("change", () => {
+          if (!player.error) status.textContent = "";
+          for (const [lang, track] of tracks) {
+            track.track.mode = lang === select.value ? "showing" : "disabled";
+          }
+        });
+        player.textTracks.addEventListener("change", () => {
+          const showing = [...tracks].find(([, track]) => track.track.mode === "showing");
+          select.value = showing?.[0] ?? "off";
+        });
+        field.append(label, select);
+        content.append(field);
+      }
+    }
+    content.append(status);
   } else {
     content.append(node("p", "archive-missing-image", "找不到这段视频的播放地址。"));
   }
@@ -1222,6 +1307,7 @@ async function saveConclusionEditor() {
   });
 }
 function renderPage() {
+  releaseArchiveVideo();
   const run=++currentRoute;
   searchRequest?.abort();
   conclusionRequest?.abort();

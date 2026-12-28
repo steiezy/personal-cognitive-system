@@ -68,6 +68,8 @@ const REASONS = Object.freeze({
   platform_invalid_output: "平台下载结果无效，未保存服务器副本。",
   platform_unsupported_target: "链接未指向单个作品，未下载。",
   platform_failed: "平台视频下载失败，未保存服务器副本。",
+  douyin_login_required: "抖音未接受当前会话，请更新抖音专用 Cookie 后重试。原链接已保留。",
+  douyin_cookies_invalid: "抖音专用 Cookie 文件不可用，请检查文件格式、域名和权限后重试。",
   platform_live_unsupported: "暂不支持归档直播或首播。",
   platform_timeout: "平台视频下载超时，未保存服务器副本。",
   youtube_login_required: "YouTube 要求登录验证，未保存服务器副本；可稍后重试，或配置自己的 YouTube 登录文件。",
@@ -266,6 +268,27 @@ function validImages(images) {
   return output;
 }
 
+function videoLanguages({ audioLanguage, subtitles }) {
+  const fields = {};
+  if (typeof audioLanguage === "string" && /^[a-z]{2,3}(?:-[a-z0-9]{1,8}){0,3}$/iu.test(audioLanguage)) {
+    fields.audioLanguage = audioLanguage;
+  }
+  if (Array.isArray(subtitles)) {
+    fields.subtitles = [];
+    for (const track of subtitles) {
+      if (!track || !["zh", "en"].includes(track.lang) || fields.subtitles.some(t => t.lang === track.lang)) continue;
+      const vtt = track.vtt;
+      if (typeof vtt !== "string" || vtt.length > 1024 * 1024 ||
+          !/^\uFEFF?WEBVTT(?:[ \t]|\r?\n)/u.test(vtt) ||
+          !/^(?:\d{2,}:)?\d\d:\d\d\.\d{3}[ \t]+-->[ \t]+(?:\d{2,}:)?\d\d:\d\d\.\d{3}/mu.test(vtt) ||
+          /^STYLE[ \t]*\r?$/mu.test(vtt) || vtt.includes("\0") ||
+          Buffer.byteLength(JSON.stringify(vtt)) > 1536 * 1024) continue;
+      fields.subtitles.push({ lang: track.lang, vtt });
+    }
+  }
+  return fields;
+}
+
 function validVideoMeta(video) {
   if (!video || typeof video !== "object") return null;
   const { file, sha256, size, durationMs, width, height, hasAudio } = video;
@@ -280,7 +303,8 @@ function validVideoMeta(video) {
   if (hasAudio ? video.audioCodec !== "aac" : video.audioCodec !== null) return null;
   return {
     file, sha256, size, durationMs, width, height, hasAudio,
-    videoCodec: "h264", audioCodec: hasAudio ? "aac" : null
+    videoCodec: "h264", audioCodec: hasAudio ? "aac" : null,
+    ...videoLanguages(video)
   };
 }
 
@@ -1011,7 +1035,9 @@ export async function openArchive({
       file: storedFile,
       sha256: digest.sha256,
       size: digest.size,
-      expectAudio: metadata.expectAudio === true
+      expectAudio: metadata.expectAudio === true,
+      audioLanguage: metadata.audioLanguage,
+      subtitles: metadata.subtitles
     };
   }
 
@@ -1226,6 +1252,8 @@ export async function openArchive({
         const title = String(result.title ?? "").slice(0, 300) || latest.link.url.hostname || "视频";
         const sourceUrl = displayUrl(result.sourceUrl ?? latest.link.raw);
         const videoMeta = validVideoMeta({
+          audioLanguage: result.audioLanguage,
+          subtitles: result.subtitles,
           file: result.file,
           sha256: result.sha256,
           size: result.size,
@@ -1988,6 +2016,7 @@ export async function openArchive({
         sourceUrl: manifest.sourceUrl,
         video: {
           url: "/api/archives/" + publication.snapshot_id + "/video",
+          ...videoLanguages(video),
           size: video.size,
           sha256: video.sha256,
           durationMs: video.durationMs,
